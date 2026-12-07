@@ -202,6 +202,7 @@ export function ProductsTab({ api }: { api: BotAPI }) {
                     open={open}
                     product={editing}
                     panels={panels.data || []}
+                    panelsReady={panels.data !== null}
                     categories={categories.data}
                     api={api}
                     onClose={() => setOpen(false)}
@@ -220,6 +221,7 @@ function ProductDialog({
     open,
     product,
     panels,
+    panelsReady,
     categories,
     api,
     onClose,
@@ -229,6 +231,7 @@ function ProductDialog({
     open: boolean
     product: BotProduct | null
     panels: BotPanel[]
+    panelsReady: boolean
     categories: BotCategory[]
     api: BotAPI
     onClose: () => void
@@ -267,9 +270,13 @@ function ProductDialog({
 
     const staleCategory = !!product && !!product.Category && !categories.some((c) => c.id === product.Category)
     const categoryChosen = categories.some((c) => c.id === form.category_id)
+    const staleLocation =
+        panelsReady && !!product && product.Location !== '/all' && !panels.some((p) => p.name_panel === product.Location)
+    const locationChosen =
+        !panelsReady || form.location === '/all' || panels.some((p) => p.name_panel === form.location)
 
     const save = async () => {
-        if (!categoryChosen) return
+        if (!categoryChosen || !locationChosen) return
         const ok = await act.run(() =>
             product ? api.put(`products/${product.id}`, form) : api.post('products', form)
         )
@@ -328,8 +335,18 @@ function ProductDialog({
                         <Input value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="۳۰ گیگ یک ماهه" />
                     </Field>
                     <Field label="سرور">
+                        {staleLocation && !locationChosen && (
+                            <p className="text-sm text-destructive">
+                                سرور قبلی این محصول در ربات حذف شده است؛ برای ذخیره یک سرور انتخاب کنید.
+                            </p>
+                        )}
                         <select className={selectClass} value={form.location} onChange={(e) => set('location', e.target.value)}>
                             <option value="/all">همه سرورها</option>
+                            {!locationChosen && form.location && (
+                                <option value={form.location} disabled>
+                                    ⚠️ سرور حذف‌شده: {form.location}
+                                </option>
+                            )}
                             {panels.map((p) => (
                                 <option key={p.id} value={p.name_panel}>
                                     {p.name_panel}
@@ -355,7 +372,15 @@ function ProductDialog({
                         </Button>
                         <Button
                             onClick={save}
-                            disabled={act.busy || !form.name || !form.volume || !form.days || !form.price || !categoryChosen}
+                            disabled={
+                                act.busy ||
+                                !form.name ||
+                                !form.volume ||
+                                !form.days ||
+                                !form.price ||
+                                !categoryChosen ||
+                                !locationChosen
+                            }
                         >
                             {act.busy && <Spinner className="ml-2" />} ذخیره
                         </Button>
