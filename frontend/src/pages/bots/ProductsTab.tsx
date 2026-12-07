@@ -27,14 +27,22 @@ export function ProductsTab({ api }: { api: BotAPI }) {
     const [catFilter, setCatFilter] = useState('')
     const act = useAction()
 
-    const catName = (id: string | null) => categories.data?.find((c) => c.id === id)?.remark || '—'
+    // A product's Category is an id in the bot's category table. If the admin
+    // deleted that category, the id is dead: show it instead of hiding it
+    // behind the same dash as "no category".
+    const catName = (id: string | null) => {
+        if (!id) return '—'
+        if (!categories.data) return '…'
+        const cat = categories.data.find((c) => c.id === id)
+        return cat ? cat.remark : '⚠️ دسته حذف‌شده'
+    }
     const shown = (products.data || []).filter((p) => !catFilter || p.Category === catFilter)
 
     if (products.loading && !products.data) return <Loading />
 
     return (
         <div className="space-y-4">
-            <ErrorBox error={products.error || act.error} />
+            <ErrorBox error={products.error || categories.error || panels.error || act.error} />
             <Card>
                 <CardHeader className="flex flex-row items-center justify-between gap-3">
                     <div>
@@ -43,6 +51,7 @@ export function ProductsTab({ api }: { api: BotAPI }) {
                     </div>
                     <Button
                         size="sm"
+                        disabled={!categories.data}
                         onClick={() => {
                             setEditing(null)
                             setOpen(true)
@@ -94,6 +103,7 @@ export function ProductsTab({ api }: { api: BotAPI }) {
                                                 <Button
                                                     size="xs"
                                                     variant="ghost"
+                                                    disabled={!categories.data}
                                                     onClick={() => {
                                                         setEditing(p)
                                                         setOpen(true)
@@ -158,7 +168,19 @@ export function ProductsTab({ api }: { api: BotAPI }) {
                                     aria-label="حذف"
                                     onClick={async () => {
                                         if (!confirm(`دسته «${c.remark}» حذف شود؟ محصولاتش بدون دسته می‌مانند.`)) return
-                                        if (await act.run(() => api.del(`categories/${c.id}`))) {
+                                        if (
+                                            await act.run(async () => {
+                                                // The bot deletes only the category row; a
+                                                // product keeps the dead id and can no longer
+                                                // be edited or shown in the shop. Clear them
+                                                // first, then the promise above is true.
+                                                const live = await api.get<BotProduct[]>('products')
+                                                for (const p of live.filter((p) => p.Category === c.id)) {
+                                                    await api.put(`products/${p.id}`, { category_id: '' })
+                                                }
+                                                await api.del(`categories/${c.id}`)
+                                            })
+                                        ) {
                                             categories.reload()
                                             products.reload()
                                         }
@@ -173,19 +195,23 @@ export function ProductsTab({ api }: { api: BotAPI }) {
                 </CardContent>
             </Card>
 
-            <ProductDialog
-                open={open}
-                product={editing}
-                panels={panels.data || []}
-                categories={categories.data || []}
-                api={api}
-                onClose={() => setOpen(false)}
-                onSaved={() => {
-                    setOpen(false)
-                    products.reload()
-                }}
-                onCategoryAdded={() => categories.reload()}
-            />
+            {/* The dialog needs the live category list: a product can only be
+                saved inside one that exists, and the id it carries may be dead. */}
+            {categories.data && (
+                <ProductDialog
+                    open={open}
+                    product={editing}
+                    panels={panels.data || []}
+                    categories={categories.data}
+                    api={api}
+                    onClose={() => setOpen(false)}
+                    onSaved={() => {
+                        setOpen(false)
+                        products.reload()
+                    }}
+                    onCategoryAdded={() => categories.reload()}
+                />
+            )}
         </div>
     )
 }
@@ -209,6 +235,10 @@ function ProductDialog({
     onSaved: () => void
     onCategoryAdded: () => void
 }) {
+    // Only a category that exists right now can be saved. A product whose
+    // category was deleted must be given a live one; otherwise the bot answers
+    // "unknown category" and the product stays invisible in the shop.
+    const liveCategory = (id: string | null) => (id && categories.some((c) => c.id === id) ? id : '')
     const initial = (): ProductForm =>
         product
             ? {
@@ -217,7 +247,7 @@ function ProductDialog({
                   volume: product.Volume_constraint,
                   days: product.Service_time,
                   price: product.price_product,
-                  category_id: product.Category || '',
+                  category_id: liveCategory(product.Category),
               }
             : { name: '', location: panels[0]?.name_panel || '/all', volume: '', days: '30', price: '', category_id: '' }
     const [form, setForm] = useState<ProductForm>(initial)
@@ -235,7 +265,11 @@ function ProductDialog({
     const set = (f: keyof ProductForm, v: string) => setForm((x) => ({ ...x, [f]: v }))
     const digits = (v: string) => v.replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[^\d]/g, '')
 
+    const staleCategory = !!product && !!product.Category && !categories.some((c) => c.id === product.Category)
+    const categoryChosen = categories.some((c) => c.id === form.category_id)
+
     const save = async () => {
+        if (!categoryChosen) return
         const ok = await act.run(() =>
             product ? api.put(`products/${product.id}`, form) : api.post('products', form)
         )
@@ -253,6 +287,11 @@ function ProductDialog({
                         exists inside one, and the shop can show the list by
                         category. */}
                     <Field label="دسته‌بندی" hint="اول دسته را انتخاب کنید؛ بدون دسته ذخیره ممکن نیست.">
+                        {staleCategory && !categoryChosen && (
+                            <p className="text-sm text-destructive">
+                                دسته‌بندی قبلی این محصول در ربات حذف شده است؛ برای ذخیره یک دسته انتخاب کنید.
+                            </p>
+                        )}
                         {categories.length === 0 ? (
                             <div className="space-y-2">
                                 <p className="text-sm text-destructive">هنوز دسته‌ای ساخته نشده؛ ابتدا یک دسته بسازید.</p>
@@ -316,7 +355,7 @@ function ProductDialog({
                         </Button>
                         <Button
                             onClick={save}
-                            disabled={act.busy || !form.name || !form.volume || !form.days || !form.price || !form.category_id}
+                            disabled={act.busy || !form.name || !form.volume || !form.days || !form.price || !categoryChosen}
                         >
                             {act.busy && <Spinner className="ml-2" />} ذخیره
                         </Button>
