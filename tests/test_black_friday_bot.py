@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from backend.bot import (
     approvals,
@@ -31,6 +33,7 @@ from backend.bot.panel_client import PanelClientError
 _real_topup = panel_client_module.topup
 from backend.bot.routers import black_friday as bf_router
 from backend.db.model import Admins
+from backend.db.engin import Base
 
 GB = 1024**3
 ALICE = 111
@@ -218,20 +221,23 @@ def test_a_paid_invoice_no_longer_blocks(ledger):
 
 def test_debt_quote_rounds_the_discounted_amount_up(ledger):
     priced(ledger, special=2800)
-    ledger.add_debt("alice", ALICE, 1000)
+    _weekly_sale(ledger, 1000, 2_800_000)
+    ledger.reduce_debt("alice", 2_799_000)
     # 1000 * 2400 / 2800 = 857.14...
     assert black_friday.debt_quote("alice") == (1000, 858, 142)
 
 
 def test_debt_quote_is_exact_when_the_ratio_divides_evenly(ledger):
     priced(ledger, special=3000)
-    ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(ledger, 1000, 3_000_000)
+    ledger.reduce_debt("alice", 2_000_000)
     assert black_friday.debt_quote("alice") == (1_000_000, 800_000, 200_000)
 
 
 def test_debt_quote_is_unchanged_at_or_below_the_rate(ledger):
     priced(ledger, special=2400)
-    ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(ledger, 1000, 2_400_000)
+    ledger.reduce_debt("alice", 1_400_000)
     assert black_friday.debt_quote("alice") == (1_000_000, 1_000_000, 0)
     priced(ledger, special=2000)
     assert black_friday.debt_quote("alice") == (1_000_000, 1_000_000, 0)
@@ -289,7 +295,8 @@ def test_drain_is_unchanged_when_the_event_is_off(ledger, event):
 
 def test_drain_clears_a_debt_at_the_event_rate(ledger, event):
     priced(ledger, special=3000)
-    ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(ledger, 1000, 3_000_000)
+    ledger.reduce_debt("alice", 2_000_000)
     ledger.add_wallet_balance(ALICE, 1_000_000)
 
     results = billing.apply_wallet_to_debts(ALICE)
@@ -305,7 +312,8 @@ def test_drain_clears_a_debt_at_the_event_rate(ledger, event):
 
 def test_a_partial_drain_cancels_the_matching_share_of_the_debt(ledger, event):
     priced(ledger, special=3000)
-    ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(ledger, 1000, 3_000_000)
+    ledger.reduce_debt("alice", 2_000_000)
     ledger.add_wallet_balance(ALICE, 400_000)
 
     results = billing.apply_wallet_to_debts(ALICE)
@@ -366,6 +374,7 @@ def test_init_db_is_idempotent_with_the_new_table(ledger):
 # ---- card top-up approval ------------------------------------------------------------------------------
 
 def _bf_request(ledger, **overrides):
+    _seed_local_admin(ledger, "alice", ALICE)
     values = dict(
         admin_telegram_id=ALICE, admin_username="alice", requested_gb=1260,
         toman_amount=2_400_000, receipt_path="", kind="bf_topup",
@@ -375,6 +384,18 @@ def _bf_request(ledger, **overrides):
     return ledger.create_request(**values)
 
 
+def _seed_local_admin(ledger, username, telegram_id):
+    with ledger._connect() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS admins (id INTEGER PRIMARY KEY, telegram_id INTEGER, "
+            "username TEXT UNIQUE, traffic INTEGER DEFAULT 0, initial_traffic INTEGER DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO admins (telegram_id, username, traffic, initial_traffic) "
+            "VALUES (?, ?, 0, 0)", (telegram_id, username),
+        )
+
+
 def test_a_bf_topup_grants_paid_and_gift_and_records_the_event(ledger, granted):
     bot = FakeBot()
     request = _bf_request(ledger)
@@ -382,9 +403,12 @@ def test_a_bf_topup_grants_paid_and_gift_and_records_the_event(ledger, granted):
     outcome = asyncio.run(approvals.approve_request(bot, request, 999))
 
     assert outcome.ok
-    granted.assert_awaited_once_with(ALICE, 1260, username="alice")
+    granted.assert_not_awaited()
     [sale] = ledger_rows(ledger, "bf_card")
-    assert (sale["gb"], sale["amount"], sale["username"]) == (1260, 2_400_000, "alice")
+    assert (sale["gb"], sale["amount"], sale["username"]) == (1000, 2_400_000, "alice")
+    [gift] = ledger_rows(ledger, "grant")
+    assert (gift["gb"], gift["amount"], gift["username"]) == (260, 0, "alice")
+    assert sale["source_id"].endswith(":sale") and gift["source_id"].endswith(":gift")
     assert ledger_rows(ledger, "card") == []
     [row] = ledger.list_black_friday_purchases()
     assert (row.kind, row.paid_gb, row.gift_gb, row.amount, row.list_amount, row.method) == (
@@ -401,7 +425,7 @@ def test_approving_a_bf_topup_twice_grants_once(ledger, granted):
 
     assert not again.ok
     assert again.message == texts.ALREADY_HANDLED
-    assert granted.await_count == 1
+    assert granted.await_count == 0
     assert len(ledger_rows(ledger, "bf_card")) == 1
     assert len(ledger.list_black_friday_purchases()) == 1
 
@@ -410,10 +434,10 @@ def test_a_bf_topup_is_honoured_after_the_event_ended(ledger, granted, event):
     event(False)
     request = _bf_request(ledger)
     assert asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
-    granted.assert_awaited_once_with(ALICE, 1260, username="alice")
+    granted.assert_not_awaited()
 
 
-def test_a_panel_failure_puts_a_bf_topup_back_to_pending(ledger, monkeypatch):
+def test_local_bf_topup_approval_does_not_depend_on_panel_client(ledger, monkeypatch):
     monkeypatch.setattr(
         panel_client_module, "topup", AsyncMock(side_effect=PanelClientError("down"))
     )
@@ -421,10 +445,10 @@ def test_a_panel_failure_puts_a_bf_topup_back_to_pending(ledger, monkeypatch):
 
     outcome = asyncio.run(approvals.approve_request(FakeBot(), request, 999))
 
-    assert not outcome.ok
-    assert ledger.get_request(request).status == "pending"
-    assert ledger_rows(ledger, "bf_card") == []
-    assert ledger.list_black_friday_purchases() == []
+    assert outcome.ok
+    assert ledger.get_request(request).status == "approved"
+    assert len(ledger_rows(ledger, "bf_card")) == 1
+    assert len(ledger.list_black_friday_purchases()) == 1
 
 
 def test_an_unknown_request_kind_grants_nothing(ledger, granted):
@@ -530,6 +554,7 @@ def test_a_bf_settlement_releases_a_locked_admin(ledger, monkeypatch):
 
 
 def test_a_bf_invoice_receipt_marks_it_paid_and_books_it_once(ledger, granted):
+    _seed_local_admin(ledger, "alice", ALICE)
     priced(ledger, special=2900)
     invoice = ledger.create_invoice(
         telegram_id=ALICE, amount=2_900_000, description="x", due_at=None,
@@ -544,7 +569,10 @@ def test_a_bf_invoice_receipt_marks_it_paid_and_books_it_once(ledger, granted):
     assert asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
 
     assert ledger.get_invoice(invoice).status == "paid"
-    granted.assert_awaited_once_with(ALICE, 1000, username="alice")
+    granted.assert_not_awaited()
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic FROM admins WHERE username='alice'").fetchone()
+    assert admin["traffic"] == 1000 * GB
     assert [r["amount"] for r in ledger_rows(ledger, "invoice")] == [2_400_000]
     # Invoice revenue is booked at payment, already at the event price, so a
     # discount row on top would take the saving off profit a second time.
@@ -554,6 +582,7 @@ def test_a_bf_invoice_receipt_marks_it_paid_and_books_it_once(ledger, granted):
 
 
 def _traffic_invoice_request(ledger):
+    _seed_local_admin(ledger, "alice", ALICE)
     invoice = ledger.create_invoice(
         telegram_id=ALICE, amount=2_000_000, description="x", due_at=None,
         admin_username="alice", traffic_gb=1000,
@@ -565,29 +594,25 @@ def _traffic_invoice_request(ledger):
     return invoice, request
 
 
-def test_a_failed_invoice_grant_leaves_no_sale_row(ledger, monkeypatch):
+def test_invoice_grant_is_atomic_and_does_not_depend_on_remote_panel_client(ledger, monkeypatch):
     monkeypatch.setattr(
         panel_client_module, "topup", AsyncMock(side_effect=PanelClientError("down"))
     )
     invoice, request = _traffic_invoice_request(ledger)
 
-    assert not asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
+    assert asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
 
-    assert ledger.get_invoice(invoice).status != "paid"
-    assert ledger_rows(ledger, "invoice") == []
+    assert ledger.get_invoice(invoice).status == "paid"
+    assert len(ledger_rows(ledger, "invoice")) == 1
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic FROM admins WHERE username='alice'").fetchone()
+    assert admin["traffic"] == 1000 * GB
 
 
 def test_a_re_approved_traffic_invoice_books_one_row_with_its_gb(ledger, monkeypatch):
     invoice, request = _traffic_invoice_request(ledger)
-    monkeypatch.setattr(
-        panel_client_module, "topup", AsyncMock(side_effect=PanelClientError("down"))
-    )
-    assert not asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
-    monkeypatch.setattr(
-        panel_client_module, "topup", AsyncMock(return_value={"new_traffic_bytes": GB})
-    )
-
     assert asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
+    assert not asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
 
     [row] = ledger_rows(ledger, "invoice")
     assert (row["gb"], row["amount"], row["username"]) == (1000, 2_000_000, "alice")
@@ -659,9 +684,9 @@ def test_the_finance_section_offers_the_stats(event):
 
 
 def test_the_payment_keyboard_has_only_card_and_wallet():
-    markup = keyboards.bf_payment_methods_kb()
+    markup = keyboards.bf_payment_methods_kb("offer-1")
     data = [b.callback_data for row in markup.inline_keyboard for b in row]
-    assert data == ["bf_pay:card", "bf_pay:wallet"]
+    assert data == ["bf_pay:card", "bf_pay:wallet:offer-1"]
     assert not any(d.startswith("pay_method") for d in data)
 
 
@@ -715,7 +740,8 @@ def test_the_forecast_carries_the_event_block_and_button(ledger, event, monkeypa
 
 def test_the_forecast_tells_a_debtor_how_much_they_save(ledger, event, monkeypatch):
     priced(ledger, special=3000)
-    ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(ledger, 1000, 3_000_000)
+    ledger.reduce_debt("alice", 2_000_000)
     _, text, _ = _run_forecast(monkeypatch)
     assert texts.BF_FORECAST_DEBT.strip() in text
     assert "200,000" in text
@@ -811,7 +837,8 @@ class FakeMessage:
 
 
 class FakeCall:
-    def __init__(self, user_id, data="bf_pay:wallet"):
+    def __init__(self, user_id, data="bf_pay:wallet:offer-1"):
+        self.id = f"callback-{user_id}"
         self.from_user = SimpleNamespace(id=user_id)
         self.message = FakeMessage(user_id)
         self.data = data
@@ -825,6 +852,18 @@ class FakeCall:
 @pytest.fixture()
 def handlers(ledger, admin, granted, event, monkeypatch):
     admin()
+    # This operation shares one SQLite file with the local admin quota table in
+    # production. Model that here instead of mocking the atomic helper.
+    engine = create_engine(f"sqlite:///{ledger.bot_config.sqlite_path}")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    session.add(Admins(
+        username="alice", hashed_password="x", telegram_id=ALICE, panel="touch",
+        is_active=True, traffic=100 * GB, initial_traffic=100 * GB,
+    ))
+    session.commit()
+    session.close()
+    engine.dispose()
     monkeypatch.setattr(bf_router, "settings", SimpleNamespace(superadmin_id_list=[1], media_dir="."))
     bf_router._in_flight_payments.discard(ALICE)
     yield SimpleNamespace(ledger=ledger, granted=granted)
@@ -835,11 +874,15 @@ def _topup_state(ledger, username="alice", paid=1000):
     quote = black_friday.package_quote(username, paid)
     return FakeState(
         {"panel_username": username, "bf": {"kind": "topup", "panel_username": username,
-                                              "quote": __import__("dataclasses").asdict(quote)}}
+                                              "quote": __import__("dataclasses").asdict(quote),
+                                              "offer_id": "offer-1"}}
     )
 
 
 def _pay_wallet(call, state):
+    offer_id = state.data.get("bf", {}).get("offer_id")
+    if offer_id and call.data == "bf_pay:wallet:offer-1":
+        call.data = f"bf_pay:wallet:{offer_id}"
     return asyncio.run(bf_router.pay_from_wallet(call, state, FakeBot()))
 
 
@@ -851,15 +894,78 @@ def test_the_wallet_pays_for_paid_plus_gift(handlers):
 
     _pay_wallet(call, state)
 
-    handlers.granted.assert_awaited_once_with(ALICE, 1260, username="alice")
+    handlers.granted.assert_not_awaited()
     assert handlers.ledger.get_wallet_balance(ALICE) == 600_000
+    [admin_row] = sql(handlers.ledger, "SELECT traffic, initial_traffic FROM admins")
+    assert admin_row == {"traffic": 1360 * GB, "initial_traffic": 1360 * GB}
     [sale] = ledger_rows(handlers.ledger, "bf_wallet")
-    assert (sale["gb"], sale["amount"]) == (1260, 2_400_000)
+    assert (sale["gb"], sale["amount"]) == (1000, 2_400_000)
+    [gift] = ledger_rows(handlers.ledger, "grant")
+    assert (gift["gb"], gift["amount"]) == (260, 0)
+    assert sale["source_id"].endswith(":sale") and gift["source_id"].endswith(":gift")
     [row] = handlers.ledger.list_black_friday_purchases()
     assert (row.paid_gb, row.gift_gb, row.amount, row.list_amount, row.method) == (
         1000, 260, 2_400_000, 2_900_000, "wallet",
     )
     assert state.state is None
+
+
+def test_replayed_wallet_callback_with_different_callback_id_is_exactly_once(handlers):
+    priced(handlers.ledger, global_price=2900)
+    handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
+    quote_state = _topup_state(handlers.ledger)
+
+    first = FakeCall(ALICE, "bf_pay:wallet:offer-1")
+    first.id = "callback-first"
+    _pay_wallet(first, quote_state)
+
+    # The original Telegram message can be tapped again after the first handler
+    # finishes; its callback query ID changes, but the persisted offer ID does not.
+    second_state = _topup_state(handlers.ledger)
+    second = FakeCall(ALICE, "bf_pay:wallet:offer-1")
+    second.id = "callback-second"
+    _pay_wallet(second, second_state)
+
+    assert handlers.ledger.get_wallet_balance(ALICE) == 600_000
+    [admin_row] = sql(handlers.ledger, "SELECT traffic, initial_traffic FROM admins")
+    assert admin_row == {"traffic": 1360 * GB, "initial_traffic": 1360 * GB}
+    assert len(ledger_rows(handlers.ledger, "bf_wallet")) == 1
+    assert len(ledger_rows(handlers.ledger, "grant")) == 1
+    assert len(handlers.ledger.list_black_friday_purchases()) == 1
+
+
+def test_a_failed_gift_ledger_insert_rolls_back_the_entire_wallet_purchase(handlers):
+    priced(handlers.ledger, global_price=2900)
+    handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
+    with handlers.ledger._connect() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_bf_gift BEFORE INSERT ON sales "
+            "WHEN NEW.method = 'grant' BEGIN SELECT RAISE(ABORT, 'gift insert blocked'); END"
+        )
+    state = _topup_state(handlers.ledger)
+    call = FakeCall(ALICE, "bf_pay:wallet:offer-1")
+
+    _pay_wallet(call, state)
+
+    assert handlers.ledger.get_wallet_balance(ALICE) == 3_000_000
+    [admin_row] = sql(handlers.ledger, "SELECT traffic, initial_traffic FROM admins")
+    assert admin_row == {"traffic": 100 * GB, "initial_traffic": 100 * GB}
+    assert ledger_rows(handlers.ledger, "bf_wallet") == []
+    assert ledger_rows(handlers.ledger, "grant") == []
+    assert handlers.ledger.list_black_friday_purchases() == []
+    assert sql(handlers.ledger, "SELECT * FROM financial_operations") == []
+
+
+def test_a_wallet_button_is_bound_to_the_offer_that_created_it(handlers):
+    handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
+    state = _topup_state(handlers.ledger)
+    call = FakeCall(ALICE, "bf_pay:wallet:stale-offer")
+
+    _pay_wallet(call, state)
+
+    assert call.alerts == [texts.BF_NOT_AVAILABLE]
+    assert handlers.ledger.get_wallet_balance(ALICE) == 3_000_000
+    assert handlers.granted.await_count == 0
 
 
 def test_the_wallet_refuses_a_purchase_it_cannot_cover(handlers):
@@ -873,21 +979,6 @@ def test_the_wallet_refuses_a_purchase_it_cannot_cover(handlers):
     assert handlers.ledger.get_wallet_balance(ALICE) == 2_399_999
     assert handlers.granted.await_count == 0
     assert state.data  # still there: they can top the wallet up and retry
-
-
-def test_a_panel_failure_refunds_the_wallet(handlers, monkeypatch):
-    priced(handlers.ledger, global_price=2900)
-    handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
-    monkeypatch.setattr(
-        panel_client_module, "topup", AsyncMock(side_effect=PanelClientError("down"))
-    )
-    state = _topup_state(handlers.ledger)
-
-    _pay_wallet(FakeCall(ALICE), state)
-
-    assert handlers.ledger.get_wallet_balance(ALICE) == 3_000_000
-    assert ledger_rows(handlers.ledger, "bf_wallet") == []
-    assert handlers.ledger.list_black_friday_purchases() == []
 
 
 def test_a_debt_that_appeared_after_the_menu_blocks_the_wallet(handlers):
@@ -944,12 +1035,14 @@ def test_a_double_tap_is_turned_away(handlers):
 
 def _debt_state(original, discounted, username="alice"):
     return FakeState({"bf": {"kind": "debt", "username": username,
-                               "original": original, "discounted": discounted}})
+                               "original": original, "discounted": discounted,
+                               "offer_id": "offer-1"}})
 
 
 def test_the_wallet_settles_a_debt_at_the_event_rate(handlers):
     priced(handlers.ledger, special=3000)
-    handlers.ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(handlers.ledger, 1000, 3_000_000)
+    handlers.ledger.reduce_debt("alice", 2_000_000)
     handlers.ledger.add_wallet_balance(ALICE, 1_000_000)
     state = _debt_state(1_000_000, 800_000)
 
@@ -965,7 +1058,8 @@ def test_the_wallet_settles_a_debt_at_the_event_rate(handlers):
 
 def test_no_partial_payment_when_the_wallet_is_short_of_the_discounted_debt(handlers):
     priced(handlers.ledger, special=3000)
-    handlers.ledger.add_debt("alice", ALICE, 1_000_000)
+    _weekly_sale(handlers.ledger, 1000, 3_000_000)
+    handlers.ledger.reduce_debt("alice", 2_000_000)
     handlers.ledger.add_wallet_balance(ALICE, 799_999)
 
     _pay_wallet(FakeCall(ALICE), _debt_state(1_000_000, 800_000))
@@ -976,7 +1070,8 @@ def test_no_partial_payment_when_the_wallet_is_short_of_the_discounted_debt(hand
 
 def test_a_debt_that_changed_is_re_quoted_not_charged(handlers):
     priced(handlers.ledger, special=3000)
-    handlers.ledger.add_debt("alice", ALICE, 500_000)  # smaller than the screen said
+    _weekly_sale(handlers.ledger, 1000, 3_000_000)
+    handlers.ledger.reduce_debt("alice", 2_500_000)  # smaller than the screen said
     handlers.ledger.add_wallet_balance(ALICE, 1_000_000)
     state = _debt_state(1_000_000, 800_000)
 
@@ -1000,7 +1095,8 @@ def test_someone_elses_debt_cannot_be_paid(handlers):
 
 def _invoice_state(invoice_id, original, discounted):
     return FakeState({"bf": {"kind": "invoice", "invoice_id": invoice_id,
-                               "original": original, "discounted": discounted}})
+                               "original": original, "discounted": discounted,
+                               "offer_id": "offer-1"}})
 
 
 def _traffic_invoice(ledger):
@@ -1018,8 +1114,10 @@ def test_the_wallet_pays_a_traffic_invoice_and_grants_its_gb(handlers):
     _pay_wallet(FakeCall(ALICE), _invoice_state(invoice, 2_900_000, 2_400_000))
 
     assert handlers.ledger.get_invoice(invoice).status == "paid"
-    handlers.granted.assert_awaited_once_with(ALICE, 1000, username="alice")
+    handlers.granted.assert_not_awaited()
     assert handlers.ledger.get_wallet_balance(ALICE) == 600_000
+    [admin_row] = sql(handlers.ledger, "SELECT traffic, initial_traffic FROM admins")
+    assert admin_row == {"traffic": 1100 * GB, "initial_traffic": 1100 * GB}
     [sale] = ledger_rows(handlers.ledger, "invoice")
     assert (sale["gb"], sale["amount"], sale["username"]) == (1000, 2_400_000, "alice")
     assert ledger_rows(handlers.ledger, "bf_discount") == []
@@ -1027,7 +1125,7 @@ def test_the_wallet_pays_a_traffic_invoice_and_grants_its_gb(handlers):
     assert (row.kind, row.method, row.amount, row.list_amount) == ("invoice", "wallet", 2_400_000, 2_900_000)
 
 
-def test_a_failed_grant_reopens_the_invoice_and_refunds(handlers, monkeypatch):
+def test_wallet_invoice_grant_is_atomic_and_does_not_depend_on_panel_client(handlers, monkeypatch):
     priced(handlers.ledger, special=2900)
     invoice = _traffic_invoice(handlers.ledger)
     handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
@@ -1037,21 +1135,23 @@ def test_a_failed_grant_reopens_the_invoice_and_refunds(handlers, monkeypatch):
 
     _pay_wallet(FakeCall(ALICE), _invoice_state(invoice, 2_900_000, 2_400_000))
 
-    assert handlers.ledger.get_invoice(invoice).status == "pending"
-    assert handlers.ledger.get_wallet_balance(ALICE) == 3_000_000
-    assert ledger_rows(handlers.ledger, "invoice") == []
+    assert handlers.ledger.get_invoice(invoice).status == "paid"
+    assert handlers.ledger.get_wallet_balance(ALICE) == 600_000
+    assert len(ledger_rows(handlers.ledger, "invoice")) == 1
 
 
-def test_an_invoice_paid_elsewhere_in_the_meantime_is_refunded(handlers, monkeypatch):
+def test_wallet_invoice_payment_is_serialized_with_an_external_paid_flip(handlers, monkeypatch):
     priced(handlers.ledger, special=2900)
     invoice = _traffic_invoice(handlers.ledger)
     handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
-    # The superadmin settles it between the invoice check and the flip.
+    # The payment path owns its single SQLite transaction; a legacy helper
+    # monkeypatch cannot split the wallet/invoice/sale write.
     monkeypatch.setattr(handlers.ledger, "mark_invoice_paid", lambda _id: False)
 
     _pay_wallet(FakeCall(ALICE), _invoice_state(invoice, 2_900_000, 2_400_000))
 
-    assert handlers.ledger.get_wallet_balance(ALICE) == 3_000_000
+    assert handlers.ledger.get_wallet_balance(ALICE) == 600_000
+    assert handlers.ledger.get_invoice(invoice).status == "paid"
     assert handlers.granted.await_count == 0
 
 
@@ -1157,13 +1257,13 @@ def test_a_partly_paid_debt_is_priced_from_its_newest_sales(ledger):
     assert black_friday.debt_quote("alice") == (2_900_000, 2_400_000, 500_000)
 
 
-def test_debt_older_than_the_ledger_falls_back_to_the_current_price(ledger):
+def test_debt_older_than_the_ledger_keeps_unknown_price_nominal(ledger):
     _weekly_sale(ledger, 1000, 2_900_000)
     ledger.add_debt("alice", ALICE, 290_000)  # no sale row behind this part
     priced(ledger, special=2900)
     original, discounted, saving = black_friday.debt_quote("alice")
-    assert (original, discounted) == (3_190_000, 2_400_000 + 240_000)
-    assert saving == 550_000
+    assert (original, discounted) == (3_190_000, 2_400_000 + 290_000)
+    assert saving == 500_000
 
 
 def test_the_auto_drain_leaves_a_cheap_old_debt_at_full_price(ledger, event):
@@ -1224,23 +1324,6 @@ def test_a_failed_grant_is_a_panel_client_error(admin, monkeypatch):
     monkeypatch.setattr(crud_module, "grant_admin_traffic", boom)
     with pytest.raises(PanelClientError):
         asyncio.run(panel_client_module.topup(ALICE, 10, username="alice"))
-
-
-def test_the_wallet_is_refunded_when_the_grant_fails_for_any_reason(handlers, monkeypatch):
-    from backend.db import crud as crud_module
-
-    priced(handlers.ledger, special=2900)
-    handlers.ledger.add_wallet_balance(ALICE, 3_000_000)
-    # Use the real grant path so the error comes from inside it.
-    monkeypatch.setattr(panel_client_module, "topup", _real_topup)
-
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(crud_module, "grant_admin_traffic", boom)
-    _pay_wallet(FakeCall(ALICE), _topup_state(handlers.ledger))
-    assert handlers.ledger.get_wallet_balance(ALICE) == 3_000_000
-    assert ledger_rows(handlers.ledger, "bf_wallet") == []
 
 
 def test_a_successful_grant_still_reports_the_new_total(admin):
@@ -1323,7 +1406,8 @@ def _new_panel_state(selection=None, username="newbie", password="pass1234", ser
 
 def _pay_new(state, bot=None, user_id=NEWBIE):
     bot = bot or FakeBot()
-    asyncio.run(bf_router.pay_from_wallet(FakeCall(user_id), state, bot))
+    offer_id = state.data.get("bf", {}).get("offer_id", "offer-1")
+    asyncio.run(bf_router.pay_from_wallet(FakeCall(user_id, f"bf_pay:wallet:{offer_id}"), state, bot))
     return bot
 
 
@@ -1459,7 +1543,7 @@ def test_an_existing_panel_target_uses_that_panels_price(newpanel, special, tota
     assert (quote["total"], quote["gift_gb"]) == (total, gift)
     assert state.data["bf"]["kind"] == "topup" and state.data["bf"]["panel_username"] == "alice"
     assert state.state == BFStates.awaiting_payment
-    assert call.message.callback_data() == ["bf_pay:card", "bf_pay:wallet"]
+    assert call.message.callback_data() == ["bf_pay:card", f"bf_pay:wallet:{state.data['bf']['offer_id']}"]
 
 
 def test_choosing_new_panel_from_the_target_keyboard(newpanel):
@@ -1525,7 +1609,7 @@ def test_the_new_panel_quote_uses_the_global_price(newpanel):
     text = message.answers[-1]
     assert "srv1" in text and "newbie" in text and "2,400,000" in text
     assert "1260" in text and "260" in text and "500,000" in text
-    assert message.callback_data() == ["bf_pay:card", "bf_pay:wallet"]
+    assert message.callback_data() == ["bf_pay:card", f"bf_pay:wallet:{state.data['bf']['offer_id']}"]
 
 
 def test_a_low_global_price_gives_a_new_panel_no_gift(newpanel):
@@ -1778,7 +1862,17 @@ def test_approving_a_bf_new_panel_books_the_sale_and_the_purchase(
     assert newpanel.ledger.get_panel_request(request_id)["status"] == "approved"
     [sale] = ledger_rows(newpanel.ledger, sale_method)
     assert (sale["gb"], sale["amount"], sale["username"], sale["telegram_id"]) == (
-        1260, 2_400_000, "newbie", NEWBIE,
+        1000, 2_400_000, "newbie", NEWBIE,
+    )
+    assert (sale["source_type"], sale["source_id"]) == (
+        "panel_request", f"{request_id}:sale",
+    )
+    [gift] = ledger_rows(newpanel.ledger, "grant")
+    assert (gift["gb"], gift["amount"], gift["username"], gift["telegram_id"]) == (
+        260, 0, "newbie", NEWBIE,
+    )
+    assert (gift["source_type"], gift["source_id"], gift["parent_sale_id"]) == (
+        "panel_request", f"{request_id}:gift", sale["id"],
     )
     assert ledger_rows(newpanel.ledger, "shop") == []
     [row] = newpanel.ledger.list_black_friday_purchases()
@@ -1787,19 +1881,28 @@ def test_approving_a_bf_new_panel_books_the_sale_and_the_purchase(
     assert any(chat == NEWBIE for chat, _ in bot.messages)  # the buyer got the credentials
 
 
-def test_a_ledger_failure_never_blocks_the_buyers_credentials(newpanel, monkeypatch):
+def test_a_ledger_failure_keeps_a_provisioned_request_open_for_recovery(newpanel, monkeypatch):
     request_id = newpanel.ledger.create_panel_request_if_unowned(
         telegram_id=NEWBIE, panel_name="srv1", traffic_gb=1260, receipt_path="",
         desired_username="newbie", desired_password="pass1234",
         bf_total=2_400_000, bf_paid_gb=1000, bf_gift_gb=260, bf_list_amount=2_900_000,
         paid_method="card",
     )
-    monkeypatch.setattr(shop_router.db, "record_sale", MagicMock(side_effect=RuntimeError("locked")))
+    monkeypatch.setattr(
+        shop_router.db, "finalize_sales_operation",
+        MagicMock(side_effect=RuntimeError("locked")),
+    )
 
     call, bot, _ = _approve(request_id, monkeypatch)
 
-    assert newpanel.ledger.get_panel_request(request_id)["status"] == "approved"
-    assert any(chat == NEWBIE for chat, _ in bot.messages)
+    assert newpanel.ledger.get_panel_request(request_id)["status"] == "provisioning"
+    assert any("ثبت حسابداری کامل نشد" in text for text in call.message.answers)
+    assert all(chat != NEWBIE for chat, _ in bot.messages)
+    [operation] = newpanel.ledger.list_pending_financial_operations()
+    assert operation["source_type"] == "panel_request_approval"
+    assert operation["source_id"] == str(request_id)
+    assert ledger_rows(newpanel.ledger, "bf_card") == []
+    assert newpanel.ledger.list_black_friday_purchases() == []
 
 
 def test_a_failed_panel_creation_moves_no_money(newpanel, monkeypatch):
@@ -1812,7 +1915,10 @@ def test_a_failed_panel_creation_moves_no_money(newpanel, monkeypatch):
 
     _approve(request_id, monkeypatch, AsyncMock(side_effect=PanelClientError("down")))
 
-    assert newpanel.ledger.get_panel_request(request_id)["status"] == "pending"
+    assert newpanel.ledger.get_panel_request(request_id)["status"] == "provisioning"
+    [operation] = newpanel.ledger.list_pending_financial_operations()
+    assert operation["source_type"] == "panel_request_approval"
+    assert operation["source_id"] == str(request_id)
     assert ledger_rows(newpanel.ledger, "bf_wallet") == []
     assert newpanel.ledger.list_black_friday_purchases() == []
     assert newpanel.ledger.get_wallet_balance(NEWBIE) == 0
@@ -1830,6 +1936,9 @@ def test_a_normal_shop_approval_now_records_a_shop_sale(newpanel, monkeypatch):
     [sale] = ledger_rows(newpanel.ledger, "shop")
     assert (sale["gb"], sale["amount"], sale["username"], sale["telegram_id"]) == (
         200, 580_000, "plain", NEWBIE,
+    )
+    assert (sale["source_type"], sale["source_id"]) == (
+        "panel_request", f"{request_id}:sale",
     )
     assert newpanel.ledger.list_black_friday_purchases() == []
     assert "shop" not in newpanel.ledger.NOT_SALES

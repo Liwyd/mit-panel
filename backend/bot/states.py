@@ -74,7 +74,10 @@ class DeductWallet(StatesGroup):
 
 class NewInvoice(StatesGroup):
     target = State()
+    kind = State()
     amount = State()
+    sold_gb = State()
+    source_grant = State()
     description = State()
     due = State()
     panel = State()

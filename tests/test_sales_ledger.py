@@ -6,6 +6,7 @@ would append rows to the panel's real data volume.
 """
 
 import pytest
+from concurrent.futures import ThreadPoolExecutor
 
 
 def _clear_backfill_flag(db) -> None:
@@ -135,7 +136,7 @@ def test_settlements_are_recorded_but_stay_out_of_a_panels_history(ledger):
     everything = ledger.list_sales_since("1970-01-01T00:00:00+00:00")
     assert {s.method for s in everything} == {"weekly", "settlement"}
     assert ledger.NOT_SALES == (
-        "grant", "settlement", "wallet_charge", "bf_discount", "debt_waiver"
+        "grant", "grant_reversal", "settlement", "wallet_charge", "bf_discount", "debt_waiver"
     )
 
 
@@ -222,6 +223,207 @@ def test_wallet_topup_rolls_back_every_local_change_on_insufficient_wallet(ledge
         admin = conn.execute("SELECT traffic, initial_traffic FROM admins WHERE username='alice'").fetchone()
         assert tuple(admin) == (0, 0)
         assert not conn.execute("SELECT 1 FROM financial_operations").fetchone()
+
+
+def test_concurrent_replays_of_same_offer_apply_only_one_topup(ledger):
+    _create_admin(ledger)
+    ledger.add_wallet_balance(111, 200_000)
+    kwargs = dict(
+        telegram_id=111, username="alice", paid_gb=100, amount=200_000,
+        method="wallet", source_type="wallet_offer", source_id="race-offer",
+        wallet_debit=True,
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: ledger.complete_topup_purchase(**kwargs), range(2)))
+    assert sorted(result["replayed"] for result in results) == [False, True]
+    assert ledger.get_wallet_balance(111) == 0
+    assert len(ledger.list_sales_since("")) == 1
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic FROM admins WHERE username='alice'").fetchone()
+    assert admin["traffic"] == 100 * 1024**3
+
+
+def test_ledger_failure_after_quota_update_rolls_back_wallet_and_quota(ledger, monkeypatch):
+    _create_admin(ledger)
+    ledger.add_wallet_balance(111, 200_000)
+    original = ledger._record_sale_conn
+
+    def fail_after_sale_insert(conn, **kwargs):
+        original(conn, **kwargs)
+        raise RuntimeError("injected ledger write failure")
+
+    monkeypatch.setattr(ledger, "_record_sale_conn", fail_after_sale_insert)
+    with pytest.raises(RuntimeError, match="injected"):
+        ledger.complete_topup_purchase(
+            telegram_id=111, username="alice", paid_gb=100, amount=200_000,
+            method="wallet", source_type="wallet_offer", source_id="rollback-offer",
+            wallet_debit=True,
+        )
+    assert ledger.get_wallet_balance(111) == 200_000
+    assert ledger.list_sales_since("") == []
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic, initial_traffic FROM admins WHERE username='alice'").fetchone()
+        assert tuple(admin) == (0, 0)
+        assert not conn.execute("SELECT 1 FROM financial_operations").fetchone()
+
+
+def test_topup_rejects_wrong_owner_and_misconfigured_credit(ledger):
+    _create_admin(ledger)
+    kwargs = dict(
+        telegram_id=999, username="alice", paid_gb=10, amount=20_000,
+        method="wallet", source_type="wallet_offer", source_id="wrong-owner",
+        wallet_debit=True,
+    )
+    with pytest.raises(ValueError, match="not owned"):
+        ledger.complete_topup_purchase(**kwargs)
+    with pytest.raises(ValueError, match="delayed-payment credit"):
+        ledger.complete_topup_purchase(
+            **{**kwargs, "telegram_id": 111, "method": "weekly", "wallet_debit": False,
+              "source_type": "weekly_topup", "source_id": "old-mode",
+              "credit_debt": True}
+        )
+    assert ledger.list_sales_since("") == []
+
+
+def test_prepaid_wallet_topup_remains_available_in_consumption_mode(ledger):
+    _create_admin(ledger)
+    ledger.set_weekly_mode("alice", "consumption")
+    ledger.add_wallet_balance(111, 20_000)
+    result = ledger.complete_topup_purchase(
+        telegram_id=111, username="alice", paid_gb=10, amount=20_000,
+        method="wallet", source_type="wallet_offer", source_id="prepaid-consumption",
+        wallet_debit=True,
+    )
+    assert result["debt"] == 0
+    assert ledger.get_wallet_balance(111) == 0
+    assert ledger.list_sales_since("")[0].method == "wallet"
+
+
+def test_manual_free_grant_is_atomic_and_source_stable(ledger):
+    _create_admin(ledger)
+    kwargs = dict(
+        username="alice", amount_gb=10, source_type="manual_grant",
+        source_id="manual-offer-1", actor_telegram_id=999,
+    )
+    first = ledger.grant_admin_traffic(**kwargs)
+    replay = ledger.grant_admin_traffic(**kwargs)
+    assert first["replayed"] is False and replay["replayed"] is True
+    assert first["telegram_id"] == 111
+    [grant] = ledger.list_sales_since("")
+    assert (grant.method, grant.gb, grant.amount, grant.telegram_id) == (
+        "grant", 10, 0, 111
+    )
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic, initial_traffic FROM admins WHERE username='alice'").fetchone()
+    assert tuple(admin) == (10 * 1024**3, 10 * 1024**3)
+
+
+def test_cash_receipt_is_idempotent_source_data_not_method_inference(ledger):
+    from backend.bot import profit
+
+    kwargs = dict(
+        source_type="topup_request", source_id="receipt-1", amount=50_000,
+        telegram_id=111, username="alice", channel="card_receipt",
+        created_at="2026-12-02T12:00:00+00:00",
+    )
+    assert ledger.record_cash_receipt(**kwargs) is True
+    assert ledger.record_cash_receipt(**kwargs) is False
+    with pytest.raises(ValueError, match="conflicting cash receipt"):
+        ledger.record_cash_receipt(**{**kwargs, "amount": 50_001})
+    [receipt] = ledger.list_cash_receipts_since("")
+    bucket = profit._new_bucket()
+    profit._add_cash(bucket, receipt)
+    figures = profit._figures(bucket, 0)
+    assert figures["cash_received_recorded"] == 50_000
+    assert figures["cash_receipts_complete"] is False
+
+
+def test_concurrent_card_approval_commits_quota_cash_and_ledger_once(ledger):
+    _create_admin(ledger)
+    request_id = ledger.create_request(
+        admin_telegram_id=111, admin_username="alice", requested_gb=25,
+        toman_amount=50_000, receipt_path="receipt.jpg",
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: ledger.approve_topup_receipt(request_id, 999), range(2)))
+    assert sum(result is not None for result in results) == 1
+    assert ledger.get_request(request_id).status == "approved"
+    assert ledger.get_wallet_balance(111) == 0
+    [sale] = ledger.list_sales_since("")
+    assert (sale.method, sale.gb, sale.amount) == ("card", 25, 50_000)
+    [receipt] = ledger.list_cash_receipts_since("")
+    assert (receipt["amount"], receipt["channel"]) == (50_000, "card_receipt")
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic,initial_traffic FROM admins WHERE username='alice'").fetchone()
+    assert tuple(admin) == (25 * 1024**3, 25 * 1024**3)
+
+
+def test_card_approval_cash_write_failure_rolls_back_quota_and_request(ledger, monkeypatch):
+    _create_admin(ledger)
+    request_id = ledger.create_request(
+        admin_telegram_id=111, admin_username="alice", requested_gb=25,
+        toman_amount=50_000, receipt_path="receipt.jpg",
+    )
+
+    def fail_cash(*_args, **_kwargs):
+        raise RuntimeError("injected receipt persistence failure")
+
+    monkeypatch.setattr(ledger, "_record_cash_receipt_conn", fail_cash)
+    with pytest.raises(RuntimeError, match="receipt persistence"):
+        ledger.approve_topup_receipt(request_id, 999)
+    assert ledger.get_request(request_id).status == "pending"
+    assert ledger.list_sales_since("") == []
+    assert ledger.list_cash_receipts_since("") == []
+    with ledger._connect() as conn:
+        admin = conn.execute("SELECT traffic,initial_traffic FROM admins WHERE username='alice'").fetchone()
+    assert tuple(admin) == (0, 0)
+
+
+def test_concurrent_wallet_receipt_approval_then_wallet_purchase(ledger):
+    _create_admin(ledger)
+    request_id = ledger.create_request(
+        admin_telegram_id=111, admin_username="alice", requested_gb=0,
+        toman_amount=200_000, receipt_path="receipt.jpg", kind="wallet",
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: ledger.approve_wallet_deposit(request_id, 999), range(2)))
+    assert sum(result is not None for result in results) == 1
+    assert ledger.get_request(request_id).status == "approved"
+    assert ledger.get_wallet_balance(111) == 200_000
+    assert len(ledger.list_cash_receipts_since("")) == 1
+
+    purchase = ledger.complete_topup_purchase(
+        telegram_id=111, username="alice", paid_gb=100, amount=200_000,
+        method="wallet", source_type="wallet_offer", source_id="deposit-spend",
+        wallet_debit=True,
+    )
+    assert purchase["replayed"] is False
+    assert ledger.get_wallet_balance(111) == 0
+    assert [(sale.method, sale.gb, sale.amount) for sale in ledger.list_sales_since("")] == [
+        ("wallet_charge", 0.0, 200_000), ("wallet", 100.0, 200_000)
+    ]
+    # The card receipt is cash once; spending the credited wallet is not a
+    # second cash receipt.
+    [receipt] = ledger.list_cash_receipts_since("")
+    assert (receipt["amount"], receipt["purpose"]) == (200_000, "wallet_deposit")
+
+
+def test_wallet_receipt_failure_after_status_update_rolls_back_everything(ledger, monkeypatch):
+    request_id = ledger.create_request(
+        admin_telegram_id=111, admin_username="alice", requested_gb=0,
+        toman_amount=200_000, receipt_path="receipt.jpg", kind="wallet",
+    )
+
+    def fail_cash(*_args, **_kwargs):
+        raise RuntimeError("injected wallet cash persistence failure")
+
+    monkeypatch.setattr(ledger, "_record_cash_receipt_conn", fail_cash)
+    with pytest.raises(RuntimeError, match="wallet cash persistence"):
+        ledger.approve_wallet_deposit(request_id, 999)
+    assert ledger.get_request(request_id).status == "pending"
+    assert ledger.get_wallet_balance(111) == 0
+    assert ledger.list_sales_since("") == []
+    assert ledger.list_cash_receipts_since("") == []
 
 
 def test_to_jalali_turns_nowruz_into_the_first_of_the_year(ledger):

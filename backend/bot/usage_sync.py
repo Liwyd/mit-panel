@@ -363,6 +363,7 @@ def _issue_invoice(admin, charged_bytes: int, debt_bytes: int) -> int | None:
         due_at=due_at_for("today"),
         admin_username=admin.username,
         traffic_gb=bytes_to_gb(debt_bytes),
+        billing_kind="usage_traffic",
     )
 
 

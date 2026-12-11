@@ -321,6 +321,7 @@ def settle(conn: sqlite3.Connection, admin_id: int, stamp: str, now: datetime,
             conn, telegram_id=int(admin["telegram_id"]), amount=result.amount,
             description=description, due_at=due_at, admin_username=acct["username"],
             week_stamp=stamp, usage_gb=bytes_to_gb(result.billable),
+            billing_kind="usage_traffic",
         )
         result.due_at = due_at
     conn.execute("UPDATE admins SET traffic = ? WHERE id = ?", (result.traffic_after, admin_id))

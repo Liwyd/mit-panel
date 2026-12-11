@@ -182,10 +182,10 @@ async def finish_deduct(message: Message, state: FSMContext, bot: Bot) -> None:
 async def invoice_for_user(call: CallbackQuery, state: FSMContext) -> None:
     """Jump straight into the invoice flow with the target already filled in."""
     target = int(call.data.split(":", 1)[1])
-    await state.set_state(NewInvoice.amount)
+    await state.set_state(NewInvoice.kind)
     await state.update_data(invoice_target=target)
     await call.answer()
-    await call.message.answer(texts.ASK_INVOICE_AMOUNT, reply_markup=keyboards.cancel_kb())
+    await call.message.answer(texts.ASK_INVOICE_KIND, reply_markup=keyboards.invoice_kind_kb())
 
 
 @router.callback_query(F.data.startswith("usr_delinv:"))

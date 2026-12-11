@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from hashlib import sha256
 from html import escape
 from zoneinfo import ZoneInfo
 
@@ -47,11 +48,20 @@ class Bill:
     invoice_id: int | None = None
     username: str | None = None  # the panel, for weekly credit
     description: str | None = None
+    revision: str | None = None
 
     @property
     def key(self) -> str:
         """Stable reference for callback data."""
         return f"i:{self.invoice_id}" if self.kind == "invoice" else f"w:{self.username}"
+
+    @property
+    def confirmation_key(self) -> str:
+        if self.kind == "invoice":
+            return self.key
+        snapshot = f"{self.username}:{self.telegram_id}:{self.amount}:{self.revision or ''}"
+        token = sha256(snapshot.encode()).hexdigest()[:12]
+        return f"w:{token}"
 
     def days_overdue(self, now: datetime | None = None) -> int | None:
         """Whole days past the deadline (0 means it passed today), or None if not late."""
@@ -109,6 +119,7 @@ def open_bills(telegram_id: int | None = None, now: datetime | None = None) -> l
                 due=_parse(debt.get("overdue_since")) or next_settlement(now),
                 last_warned=_parse(debt.get("last_warned_at")),
                 username=debt["username"],
+                revision=debt["updated_at"],
             )
         )
     return bills
@@ -131,6 +142,11 @@ def find(key: str) -> Bill | None:
     return next((b for b in open_bills() if b.key == key), None)
 
 
+def find_confirmation(key: str) -> Bill | None:
+    """Resolve the exact debt/invoice snapshot shown on a confirmation card."""
+    return next((b for b in open_bills() if b.confirmation_key == key), None)
+
+
 def mark_warned(bill: Bill) -> None:
     if bill.kind == "invoice":
         db.mark_invoice_warned(bill.invoice_id)
@@ -151,12 +167,11 @@ def confirm_delete_text(bill: Bill) -> str:
     )
 
 
-def write_off(bill: Bill) -> tuple[str, str] | None:
+def write_off(bill: Bill, *, source_id: str | int | None = None) -> tuple[str, str] | None:
     """Cancel a debt and say so to both sides; None if it is already gone.
 
-    Returns (what the superadmin is told, what the customer is told). Not a
-    payment, so nothing goes in the ledger — but the customer is told anyway,
-    or the last thing they hear stays a reminder saying they still owe it."""
+    Returns (what the superadmin is told, what the customer is told). Weekly
+    waivers reverse previously recognized credit-sale revenue in the ledger."""
     if bill.kind == "invoice":
         if not db.cancel_invoice(bill.invoice_id):
             return None
@@ -164,16 +179,22 @@ def write_off(bill: Bill) -> tuple[str, str] | None:
             texts.BILL_DELETED_INVOICE.format(id=bill.invoice_id),
             texts.BILL_WRITTEN_OFF_INVOICE_CUSTOMER.format(id=bill.invoice_id),
         )
-    # Zeroing the debt also clears its overdue stamp, so a panel that buys on
-    # credit again starts clean instead of being chased for this one.
-    db.clear_debt(bill.username)
+    # A write-off is a negative recognized-revenue event, not a payment. Keep
+    # the debt zeroing and discount ledger row atomic and source-identified.
+    waived = db.waive_weekly_debt(
+        telegram_id=bill.telegram_id, username=bill.username,
+        source_type="weekly_debt_waiver",
+        source_id=source_id or bill.confirmation_key,
+    )
+    if waived <= 0:
+        return None
     return (
         texts.BILL_DELETED_WEEKLY.format(username=bill.username),
         texts.BILL_WRITTEN_OFF_WEEKLY_CUSTOMER.format(username=bill.username),
     )
 
 
-def mark_paid(bill: Bill) -> tuple[str, str] | None:
+def mark_paid(bill: Bill, *, source_id: str | int | None = None) -> tuple[str, str] | None:
     """Settle a bill with money the superadmin received outside the bot.
 
     Unlike a write-off this is money in, so it goes into the ledger the same way
@@ -181,18 +202,22 @@ def mark_paid(bill: Bill) -> tuple[str, str] | None:
     customer is told), or None if the bill was already settled or cancelled in
     the meantime."""
     if bill.kind == "invoice":
-        if not db.mark_invoice_paid(bill.invoice_id):
-            return None
-        # Paid outside the bot, so nothing was granted here; the panel and any
-        # billed usage still belong in the ledger.
-        panel, sold_gb = db.invoice_ledger_fields(db.get_invoice(bill.invoice_id), grants_gb=False)
-        db.record_sale(
+        invoice = db.get_invoice(bill.invoice_id)
+        panel, sold_gb = db.invoice_ledger_fields(invoice, grants_gb=False)
+        revenue_class = db.invoice_revenue_class(invoice, grants_gb=False)
+        if not db.mark_invoice_paid_and_record_sale(
+            bill.invoice_id,
             telegram_id=bill.telegram_id,
             username=panel,
             gb=sold_gb,
             amount=bill.amount,
-            method="invoice",
-        )
+            source_type="manual_invoice_payment",
+            source_id=source_id or bill.invoice_id,
+            revenue_class=revenue_class,
+            cash_received_amount=bill.amount,
+            cash_channel="manual_confirmed",
+        ):
+            return None
         return (
             texts.BILL_MARKED_PAID_INVOICE.format(id=bill.invoice_id),
             texts.INVOICE_PAID_CUSTOMER.format(id=bill.invoice_id),
@@ -201,19 +226,22 @@ def mark_paid(bill: Bill) -> tuple[str, str] | None:
     # What is owed now, not what the card showed: the wallet may have chipped in
     # since, or another purchase on credit added to it.
     owed = db.get_debt(bill.username)
-    if owed <= 0:
+    if owed <= 0 or bill.telegram_id is None:
         return None
-    db.reduce_debt(bill.username, owed)
-    db.record_sale(
+    remaining, applied, excess = db.settle_weekly_debt(
         telegram_id=bill.telegram_id,
         username=bill.username,
-        gb=0,
-        amount=owed,
-        method=db.SETTLEMENT_METHOD,
+        payment_amount=bill.amount,
+        source_type="manual_weekly_payment",
+        source_id=source_id or bill.confirmation_key,
+        cash_received_amount=bill.amount,
+        cash_channel="manual_confirmed",
     )
+    if applied <= 0:
+        return None
     return (
-        texts.BILL_MARKED_PAID_WEEKLY.format(username=bill.username, amount=owed),
-        texts.BILL_MARKED_PAID_WEEKLY_CUSTOMER.format(username=bill.username, amount=owed),
+        texts.BILL_MARKED_PAID_WEEKLY.format(username=bill.username, amount=applied),
+        texts.BILL_MARKED_PAID_WEEKLY_CUSTOMER.format(username=bill.username, amount=applied),
     )
 
 

@@ -226,13 +226,14 @@ def payment_methods_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def bf_payment_methods_kb() -> InlineKeyboardMarkup:
+def bf_payment_methods_kb(offer_id: str | None = None) -> InlineKeyboardMarkup:
     """Black Friday takes a card receipt or the wallet and nothing else: no
     delayed and no consumption credit, so this is its own keyboard with its own
     callbacks and is never mixed with payment_methods_kb()."""
     kb = InlineKeyboardBuilder()
     kb.button(text=texts.BTN_PAY_CARD, callback_data="bf_pay:card")
-    kb.button(text=texts.BTN_PAY_WALLET, callback_data="bf_pay:wallet")
+    wallet_callback = f"bf_pay:wallet:{offer_id}" if offer_id else "bf_pay:wallet"
+    kb.button(text=texts.BTN_PAY_WALLET, callback_data=wallet_callback)
     kb.adjust(1)
     return kb.as_markup()
 
@@ -322,6 +323,25 @@ def invoice_due_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def invoice_grant_source_kb(grants: list[dict]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for grant in grants:
+        date = str(grant.get("created_at") or "")[:10]
+        label = f"ردیف هدیه #{grant['id']} · {grant['gb']:g} گیگ · {date}"
+        kb.button(text=label, callback_data=f"invoice_grant:{grant['id']}")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def invoice_kind_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_INVOICE_DELIVERED_TRAFFIC, callback_data="invoice_kind:delivered_traffic")
+    kb.button(text=texts.BTN_INVOICE_NONTRAFFIC, callback_data="invoice_kind:nontraffic_service")
+    kb.button(text=texts.BTN_INVOICE_EXISTING_DEBT, callback_data="invoice_kind:weekly_debt")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
 def pay_invoice_kb(invoice_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text=texts.BTN_PAY_INVOICE, callback_data=f"pay_invoice:{invoice_id}")
@@ -353,7 +373,7 @@ def bills_delete_kb(items) -> InlineKeyboardMarkup:
 
 def confirm_bill_delete_kb(bill) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text=texts.BTN_CONFIRM_DELETE, callback_data=f"billdelok:{bill.key}")
+    kb.button(text=texts.BTN_CONFIRM_DELETE, callback_data=f"billdelok:{bill.confirmation_key}")
     kb.button(text=texts.BTN_KEEP, callback_data="billdel_no")
     kb.adjust(1)
     return kb.as_markup()
@@ -373,7 +393,7 @@ def bills_mark_paid_kb(items) -> InlineKeyboardMarkup:
 
 def confirm_bill_paid_kb(bill) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text=texts.BTN_CONFIRM_MARK_PAID, callback_data=f"billpaidok:{bill.key}")
+    kb.button(text=texts.BTN_CONFIRM_MARK_PAID, callback_data=f"billpaidok:{bill.confirmation_key}")
     kb.button(text=texts.BTN_KEEP, callback_data="billpaid_no")
     kb.adjust(1)
     return kb.as_markup()
