@@ -87,9 +87,18 @@ def jalali_month_length(year: int, month: int) -> int:
 
 
 def day_of(stamp: str):
-    """The Tehran calendar day a stored UTC timestamp falls on."""
+    """The Tehran calendar day a stored UTC timestamp falls on.
+
+    Ledger timestamps are UTC. Older SQLite paths used ``datetime('now')``
+    and therefore wrote naive UTC values, while newer paths write an explicit
+    UTC offset. Treating a naive value as the server's local timezone makes
+    report dates change when the same database is opened on another host.
+    """
     try:
-        return datetime.fromisoformat(stamp).astimezone(TEHRAN).date()
+        parsed = datetime.fromisoformat(stamp)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(TEHRAN).date()
     except Exception:
         return None
 

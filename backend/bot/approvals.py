@@ -15,9 +15,10 @@ from aiogram import Bot
 from backend.bot import black_friday, texts
 from backend.bot import db
 from backend.bot import access_lock
-from backend.bot.billing import apply_wallet_to_debts
-from backend.bot.panel_client import PanelClientError
+# Kept as a module attribute for integrations/tests that patch the legacy
+# external grant seam. Invoice approval itself is now database-atomic.
 from backend.bot import panel_client
+from backend.bot.billing import apply_wallet_to_debts
 from backend.bot.units import bytes_to_gb
 from backend.db import crud
 from backend.db.engin import sessionLocal
@@ -73,225 +74,155 @@ async def approve_request(bot: Bot, request_id: int, reviewer_id: int) -> Outcom
     req = db.get_request(request_id)
     if req is None:
         return Outcome(False, texts.NOT_FOUND, alert=True)
-    # The atomic pending -> approved flip is the double-credit guard: nothing
-    # below can run twice for the same receipt, however it was approved.
-    if not db.mark_reviewed(request_id, status="approved", reviewed_by=reviewer_id):
+    if req.status != "pending":
         return Outcome(False, texts.ALREADY_HANDLED, alert=True)
-
-    # Clean up receipt file after successful status change
-    if req.receipt_path:
+    if req.kind == "invoice":
         try:
-            os.unlink(req.receipt_path)
-        except OSError:
-            pass
-
-    customer = req.admin_telegram_id
-
-    if req.kind == "wallet":
-        db.add_wallet_balance(customer, req.toman_amount)
-        db.record_sale(
-            telegram_id=customer,
-            username=None,
-            gb=0,
-            amount=req.toman_amount,
-            method=db.WALLET_CHARGE_METHOD,
-        )
-        # Newly arrived money clears any outstanding weekly debt immediately.
-        apply_wallet_to_debts(customer)
-        await _maybe_unlock(bot, None, customer)
-        await _tell(
-            bot,
-            customer,
-            texts.WALLET_CHARGED_ADMIN.format(
-                amount=req.toman_amount, balance=db.get_wallet_balance(customer)
-            ),
-        )
+            approved = db.approve_invoice_receipt(request_id, reviewer_id)
+        except ValueError as exc:
+            return Outcome(False, f"{texts.PANEL_ERROR_TOAST} ({exc})", alert=True)
+        if approved is None:
+            return Outcome(False, texts.INVOICE_ALREADY_PAID, alert=True, finished=True)
+        if req.receipt_path:
+            try:
+                os.unlink(req.receipt_path)
+            except OSError:
+                pass
+        invoice = approved["invoice"]
+        if invoice["traffic_gb"] > 0:
+            await _tell(
+                bot, req.admin_telegram_id,
+                texts.USAGE_SYNC_PAID_CUSTOMER.format(
+                    added_gb=approved["sale_gb"],
+                    new_balance_gb=bytes_to_gb(approved["new_traffic_bytes"]),
+                ),
+            )
+        else:
+            await _tell(
+                bot, req.admin_telegram_id,
+                texts.INVOICE_PAID_CUSTOMER.format(id=req.invoice_id),
+            )
+        await _maybe_unlock(bot, invoice["admin_username"], req.admin_telegram_id)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
-    if req.kind == "invoice":
-        if not db.mark_invoice_paid(req.invoice_id):
-            return Outcome(False, texts.INVOICE_ALREADY_PAID, alert=True, finished=True)
-
-        invoice = db.get_invoice(req.invoice_id) if req.invoice_id else None
-        # An invoice raised by the usage sync buys GB back for one panel. Paying
-        # it has to credit that panel, or the reseller is left in debt with an
-        # invoice marked paid and no way to sell configs again.
-        grants_gb = bool(invoice and invoice.admin_username and invoice.traffic_gb > 0)
-        if grants_gb:
+    if req.kind == "wallet":
+        approved = db.approve_wallet_deposit(request_id, reviewer_id)
+        if approved is None:
+            return Outcome(False, texts.ALREADY_HANDLED, alert=True)
+        if req.receipt_path:
             try:
-                await panel_client.topup(
-                    customer, invoice.traffic_gb, username=invoice.admin_username
-                )
-            except PanelClientError as exc:
-                # Money was taken but nothing was credited: undo both records
-                # so the receipt can be approved again rather than vanishing.
-                db.revert_invoice_to_pending(invoice.id)
-                db.revert_to_pending(request_id)
-                return Outcome(False, f"{texts.PANEL_ERROR_TOAST} ({exc})", alert=True)
-
-        # Booked only now that nothing can revert this approval, so a failed
-        # grant followed by a re-approval cannot count the payment twice. An
-        # invoice is booked under its panel with the GB it sold (see
-        # db.invoice_ledger_fields), so the profit report can cost it.
-        panel, sold_gb = db.invoice_ledger_fields(invoice, grants_gb)
-        db.record_sale(
-            telegram_id=customer,
-            username=panel,
-            gb=sold_gb,
-            amount=req.toman_amount,
-            method="invoice",
-        )
-
-        # Paid at the Black Friday rate: note it for the event's stats, now that
-        # nothing can still revert this approval. Only requests raised by the
-        # event's flow carry a credit amount. No ledger discount row: invoice
-        # revenue is booked at payment, already at the event price.
-        if req.bf_credit_amount:
-            if req.bf_credit_amount - req.toman_amount > 0:
-                black_friday.record_purchase(
-                    telegram_id=customer,
-                    username=invoice.admin_username if invoice else None,
-                    kind=black_friday.PURCHASE_INVOICE,
-                    amount=req.toman_amount,
-                    list_amount=req.bf_credit_amount,
-                    method=black_friday.METHOD_CARD,
-                )
-
+                os.unlink(req.receipt_path)
+            except OSError:
+                pass
+        apply_wallet_to_debts(req.admin_telegram_id)
+        balance = db.get_wallet_balance(req.admin_telegram_id)
         await _tell(
-            bot,
-            customer,
-            texts.USAGE_SYNC_PAID_CUSTOMER
-            if grants_gb
-            else texts.INVOICE_PAID_CUSTOMER.format(id=req.invoice_id),
+            bot, req.admin_telegram_id,
+            texts.WALLET_DEPOSIT_APPROVED.format(amount=req.toman_amount, balance=balance),
         )
-        await _maybe_unlock(bot, invoice.admin_username if invoice else None, customer)
+        await _maybe_unlock(bot, None, req.admin_telegram_id)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
     if req.kind == "settlement":
-        # Pay down by what the receipt covers instead of wiping the debt: it may
-        # have grown since they started paying, or shrunk as the wallet chipped
-        # in. Anything beyond what was owed lands in their wallet, not nowhere.
-        owed = db.get_debt(req.admin_username)
-        remaining = db.reduce_debt(req.admin_username, req.toman_amount)
-        excess = max(0, req.toman_amount - owed)
-        if excess:
-            db.add_wallet_balance(customer, excess)
-        # Only what actually went against the debt: the excess is wallet credit.
-        applied = min(owed, req.toman_amount)
-        if applied > 0:
-            db.record_sale(
-                telegram_id=customer,
-                username=req.admin_username,
-                gb=0,
-                amount=applied,
-                method=db.SETTLEMENT_METHOD,
+        try:
+            remaining, applied, excess = db.settle_weekly_debt(
+                telegram_id=req.admin_telegram_id, username=req.admin_username,
+                payment_amount=req.toman_amount, source_type="settlement_request",
+                source_id=str(request_id), cash_received_amount=req.toman_amount,
+                request_id=request_id, reviewer_id=reviewer_id,
             )
-
+        except ValueError as exc:
+            return Outcome(False, f"{texts.PANEL_ERROR_TOAST} ({exc})", alert=True)
+        if req.receipt_path:
+            try:
+                os.unlink(req.receipt_path)
+            except OSError:
+                pass
         if remaining > 0:
             text = texts.SETTLEMENT_PARTIAL_ADMIN.format(
-                username=req.admin_username, paid=req.toman_amount, remaining=remaining
+                username=req.admin_username, paid=applied, remaining=remaining
             )
         elif excess:
             text = texts.SETTLEMENT_APPROVED_WITH_CREDIT.format(
-                username=req.admin_username,
-                excess=excess,
-                balance=db.get_wallet_balance(customer),
+                username=req.admin_username, excess=excess,
+                balance=db.get_wallet_balance(req.admin_telegram_id),
             )
         else:
             text = texts.SETTLEMENT_APPROVED_ADMIN.format(username=req.admin_username)
-        await _tell(bot, customer, text)
+        await _tell(bot, req.admin_telegram_id, text)
         await _maybe_unlock(bot, req.admin_username)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
     if req.kind == black_friday.KIND_SETTLEMENT:
-        # Paid at the event rate for a debt that may have moved since the
-        # receipt was sent: settle_debt re-reads what is owed, retires no more
-        # than that, and puts any money it could not apply into the wallet.
-        paid = req.toman_amount
-        result = black_friday.settle_debt(
-            customer, req.admin_username, paid, req.bf_credit_amount or 0,
-            black_friday.METHOD_CARD,
-        )
-        text = texts.BF_SETTLEMENT_APPROVED_ADMIN.format(
-            paid=paid, username=req.admin_username, cancelled=result.cancelled
-        )
-        if result.remaining > 0:
-            text += texts.BF_SETTLEMENT_REMAINING.format(remaining=result.remaining)
-        if result.excess:
-            text += texts.BF_SETTLEMENT_EXCESS.format(
-                excess=result.excess, balance=db.get_wallet_balance(customer)
+        try:
+            result = db.settle_black_friday_debt(
+                telegram_id=req.admin_telegram_id, username=req.admin_username,
+                paid=req.toman_amount, credit=req.bf_credit_amount or 0,
+                method=black_friday.METHOD_CARD,
+                source_type="bf_settlement_request", source_id=str(request_id),
+                cash_received_amount=req.toman_amount,
+                request_id=request_id, reviewer_id=reviewer_id,
             )
-        await _tell(bot, customer, text)
+        except ValueError as exc:
+            return Outcome(False, f"{texts.PANEL_ERROR_TOAST} ({exc})", alert=True)
+        if req.receipt_path:
+            try:
+                os.unlink(req.receipt_path)
+            except OSError:
+                pass
+        text = texts.BF_SETTLEMENT_APPROVED_ADMIN.format(
+            paid=req.toman_amount, username=req.admin_username,
+            cancelled=result["cancelled"],
+        )
+        if result["remaining"] > 0:
+            text += texts.BF_SETTLEMENT_REMAINING.format(remaining=result["remaining"])
+        if result["excess"]:
+            text += texts.BF_SETTLEMENT_EXCESS.format(
+                excess=result["excess"], balance=db.get_wallet_balance(req.admin_telegram_id)
+            )
+        await _tell(bot, req.admin_telegram_id, text)
         await _maybe_unlock(bot, req.admin_username)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
-    if req.kind not in ("topup", black_friday.KIND_TOPUP):
-        # A kind this code does not know must not fall through to granting
-        # traffic. Put it back so it is neither lost nor half-handled.
-        logger.error("request #%s has an unknown kind %r", request_id, req.kind)
-        db.revert_to_pending(request_id)
-        return Outcome(False, texts.PANEL_ERROR_TOAST, alert=True)
-
-    try:
-        result = await panel_client.topup(customer, req.requested_gb, username=req.admin_username)
-    except PanelClientError as exc:
-        db.revert_to_pending(request_id)
-        return Outcome(False, f"{texts.PANEL_ERROR_TOAST} ({exc})", alert=True)
-
-    if req.kind == black_friday.KIND_TOPUP:
-        # Same grant as a normal top-up, at the price locked into the request —
-        # honoured even if the event has ended since.
+    if req.kind in ("topup", black_friday.KIND_TOPUP):
+        try:
+            approved = db.approve_topup_receipt(request_id, reviewer_id)
+        except ValueError as exc:
+            return Outcome(False, f"{texts.PANEL_ERROR_TOAST} ({exc})", alert=True)
+        if approved is None:
+            return Outcome(False, texts.ALREADY_HANDLED, alert=True)
+        if req.receipt_path:
+            try:
+                os.unlink(req.receipt_path)
+            except OSError:
+                pass
         db.clear_warning_bucket(req.admin_username)
-        db.record_sale(
-            telegram_id=customer,
-            username=req.admin_username,
-            gb=req.requested_gb,
-            amount=req.toman_amount,
-            method=db.BF_CARD_METHOD,
-        )
-        paid_gb = req.bf_paid_gb if req.bf_paid_gb is not None else req.requested_gb
-        gift_gb = req.bf_gift_gb or 0.0
-        black_friday.record_purchase(
-            telegram_id=customer,
-            username=req.admin_username,
-            kind=black_friday.PURCHASE_TOPUP,
-            paid_gb=paid_gb,
-            gift_gb=gift_gb,
-            amount=req.toman_amount,
-            list_amount=req.bf_credit_amount or req.toman_amount,
-            method=black_friday.METHOD_CARD,
-        )
-        await _tell(
-            bot,
-            customer,
-            texts.BF_TOPUP_APPROVED_ADMIN.format(
-                paid_gb=paid_gb,
-                gift_part=texts.BF_GIFT_PART.format(gift_gb=gift_gb) if gift_gb else "",
-                added_gb=req.requested_gb,
-                new_balance_gb=bytes_to_gb(result.get("new_traffic_bytes")),
-            ),
-        )
+        if req.kind == black_friday.KIND_TOPUP:
+            gift_gb = approved["gift_gb"]
+            await _tell(
+                bot, req.admin_telegram_id,
+                texts.BF_TOPUP_APPROVED_ADMIN.format(
+                    paid_gb=approved["paid_gb"],
+                    gift_part=texts.BF_GIFT_PART.format(gift_gb=gift_gb) if gift_gb else "",
+                    added_gb=req.requested_gb,
+                    new_balance_gb=bytes_to_gb(approved["new_traffic_bytes"]),
+                ),
+            )
+        else:
+            await _tell(
+                bot, req.admin_telegram_id,
+                texts.REQUEST_APPROVED_ADMIN.format(
+                    added_gb=req.requested_gb,
+                    new_balance_gb=bytes_to_gb(approved["new_traffic_bytes"]),
+                ),
+            )
+        await _maybe_unlock(bot, req.admin_username, req.admin_telegram_id)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
-    # A successful top-up rearms the low-traffic warnings for this panel.
-    db.clear_warning_bucket(req.admin_username)
-    db.record_sale(
-        telegram_id=customer,
-        username=req.admin_username,
-        gb=req.requested_gb,
-        amount=req.toman_amount,
-        method="card",
-    )
-    await _tell(
-        bot,
-        customer,
-        texts.REQUEST_APPROVED_ADMIN.format(
-            added_gb=req.requested_gb,
-            new_balance_gb=bytes_to_gb(result.get("new_traffic_bytes")),
-        ),
-    )
-    return Outcome(True, texts.APPROVED_TOAST, finished=True)
-
+    # All recognized kinds are handled above with their ledger effects in one
+    # SQLite transaction. Unknown kinds are left pending for a code update.
+    logger.error("request #%s has an unknown kind %r", request_id, req.kind)
+    return Outcome(False, texts.PANEL_ERROR_TOAST, alert=True)
 
 async def reject_request(
     bot: Bot, request_id: int, reviewer_id: int, reason: str | None = None

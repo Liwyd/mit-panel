@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react'
 import { useChartTip } from './useChartTip'
+import { signedBarGeometry, signedBarScale } from './rankedBarsScale'
 
 /**
- * Horizontal ranked bars: a label, a thin bar growing from the start edge, the
- * value at the tip. In an RTL page the start edge is the right one, so the
- * bars read from right to left naturally. The width is relative to the
- * largest row. Each row is its own tooltip target.
+ * Horizontal ranked bars: a label, a signed bar growing from a shared zero
+ * axis, and the value at the tip. Each row is its own tooltip target. Using a
+ * shared axis keeps negative adjustments visible instead of collapsing them
+ * to zero width.
  */
 export interface RankedRow {
     key: string
@@ -21,7 +22,7 @@ export interface RankedRow {
 
 export function RankedBars({ rows, ariaLabel }: { rows: RankedRow[]; ariaLabel: string }) {
     const { containerRef, bind, element } = useChartTip()
-    const max = Math.max(1, ...rows.map((r) => r.value))
+    const scale = signedBarScale(rows.map((row) => row.value))
 
     return (
         <div ref={containerRef} className="relative">
@@ -37,14 +38,22 @@ export function RankedBars({ rows, ariaLabel }: { rows: RankedRow[]; ariaLabel: 
                             <span className="min-w-0">{row.label}</span>
                             <span className="shrink-0 font-bold">{row.display}</span>
                         </div>
-                        <div className="mt-1.5 h-2 w-full rounded-full bg-muted-foreground/10">
+                        <div className="relative mt-1.5 h-2 w-full rounded-full bg-muted-foreground/10" dir="ltr">
                             <div
-                                className="h-full rounded-full"
-                                style={{
-                                    width: `${row.value > 0 ? Math.max(1.5, (row.value / max) * 100) : 0}%`,
-                                    background: row.color,
-                                }}
+                                aria-hidden="true"
+                                className="absolute inset-y-0 w-px bg-muted-foreground/40"
+                                style={{ left: `${scale.zeroPercent}%` }}
                             />
+                            {row.value !== 0 && (
+                                <div
+                                    className="absolute inset-y-0 rounded-full"
+                                    style={{
+                                        left: `${signedBarGeometry(row.value, scale).leftPercent}%`,
+                                        width: `${signedBarGeometry(row.value, scale).widthPercent}%`,
+                                        background: row.color,
+                                    }}
+                                />
+                            )}
                         </div>
                     </li>
                 ))}

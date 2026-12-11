@@ -67,6 +67,10 @@ def test_bf_discount_reduces_revenue_and_is_reported_positive(ledger, cost):
     m = month()
     assert m["revenue"] == 800_000
     assert m["bf_discount"] == 200_000
+    assert m["traffic_revenue_gross"] == 1_000_000
+    assert m["traffic_discount"] == 200_000
+    assert m["traffic_revenue_net"] == 800_000
+    assert m["avg_price_per_gb"] == 1600
     assert m["profit"] == 800_000 - 500_000
 
 
@@ -103,12 +107,12 @@ def test_two_admins_at_different_prices_have_different_margins(ledger, cost):
     m = month()
     rows = {r["username"]: r for r in m["per_admin"]}
     assert rows["rich"]["avg_price_per_gb"] == 2900
-    assert rows["cheap"]["avg_price_per_gb"] == 2000
+    assert rows["cheap"]["avg_price_per_gb"] == 1900
     assert rows["rich"]["profit"] == 1_900_000
     assert rows["cheap"]["revenue"] == 1_900_000
     assert rows["cheap"]["profit"] == 900_000
     assert [r["username"] for r in m["per_admin"]] == ["rich", "cheap"]
-    assert m["avg_price_per_gb"] == pytest.approx(2450)
+    assert m["avg_price_per_gb"] == pytest.approx(2400)
 
 
 def test_rows_without_a_panel_are_grouped_under_a_dash(ledger, cost):
@@ -150,6 +154,11 @@ def test_unknown_gb_revenue_counts_as_revenue_with_no_cost(ledger, cost):
     m = month()
     assert m["unknown_gb_revenue"] == 300_000
     assert m["revenue"] == 1_300_000
+    row = next(r for r in m["per_admin"] if r["username"] == "alice")
+    assert row["unknown_gb_revenue"] == 300_000
+    assert row["traffic_revenue_gross"] == 1_000_000
+    assert row["traffic_revenue_net"] == 1_000_000
+    assert row["traffic_revenue_net"] + row["unknown_gb_revenue"] == row["revenue"]
     assert m["cost"] == 500_000
     # The average only looks at rows that know their GB.
     assert m["avg_price_per_gb"] == 2000

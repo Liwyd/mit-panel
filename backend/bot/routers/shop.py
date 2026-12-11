@@ -394,35 +394,59 @@ async def shop_get_receipt(message: Message, state: FSMContext, bot: Bot) -> Non
             pass
 
 
-def _record_panel_sale(req: dict, username: str) -> None:
-    """Book an approved panel purchase in the sales ledger.
+def _panel_sale_payload(req: dict, username: str) -> tuple[dict, list[dict], dict | None]:
+    """Freeze the approved panel purchase amount and its ledger rows."""
+    source_type = "panel_request"
+    if req.get("bf_total"):
+        wallet = req.get("paid_method") == black_friday.METHOD_WALLET
+        paid_gb = req.get("bf_paid_gb") or 0.0
+        gift_gb = req.get("bf_gift_gb") or 0.0
+        amount = int(req["bf_total"])
+        method = db.BF_WALLET_METHOD if wallet else db.BF_CARD_METHOD
+        rows = [{
+            "telegram_id": req["telegram_id"], "username": username,
+            "gb": paid_gb, "amount": amount, "method": method,
+            "source_type": source_type, "source_id": f"{req['id']}:sale",
+        }]
+        if gift_gb > 0:
+            rows.append({
+                "telegram_id": req["telegram_id"], "username": username,
+                "gb": gift_gb, "amount": 0, "method": db.GRANT_METHOD,
+                "source_type": source_type, "source_id": f"{req['id']}:gift",
+                "parent_sale_id": None,
+            })
+        payload = {
+            "request_id": req["id"], "telegram_id": req["telegram_id"],
+            "username": username, "panel_name": req["panel_name"],
+            "traffic_gb": req["traffic_gb"], "bf_total": amount,
+            "bf_paid_gb": paid_gb, "bf_gift_gb": gift_gb,
+            "bf_list_amount": int(req.get("bf_list_amount") or amount),
+            "paid_method": req.get("paid_method"),
+            "cash_received_amount": 0 if wallet else amount,
+        }
+        bf_purchase = {
+            "kind": black_friday.PURCHASE_NEW_PANEL, "paid_gb": paid_gb,
+            "gift_gb": gift_gb, "amount": amount,
+            "list_amount": int(req.get("bf_list_amount") or amount),
+            "method": black_friday.METHOD_WALLET if wallet else black_friday.METHOD_CARD,
+        }
+        return payload, rows, bf_purchase
 
-    The panel already exists and the buyer has paid, so a ledger problem is only
-    logged: it must never stop the buyer from being told their panel is ready."""
-    try:
-        if req.get("bf_total"):
-            wallet = req.get("paid_method") == black_friday.METHOD_WALLET
-            db.record_sale(
-                telegram_id=req["telegram_id"], username=username, gb=req["traffic_gb"],
-                amount=int(req["bf_total"]),
-                method=db.BF_WALLET_METHOD if wallet else db.BF_CARD_METHOD,
-            )
-            black_friday.record_purchase(
-                telegram_id=req["telegram_id"], username=username,
-                kind=black_friday.PURCHASE_NEW_PANEL,
-                paid_gb=req.get("bf_paid_gb") or 0.0, gift_gb=req.get("bf_gift_gb") or 0.0,
-                amount=int(req["bf_total"]),
-                list_amount=int(req.get("bf_list_amount") or req["bf_total"]),
-                method=black_friday.METHOD_WALLET if wallet else black_friday.METHOD_CARD,
-            )
-            return
-        price_per_gb = _resolve_price(req["panel_name"], req.get("referral_code_id"))
-        db.record_sale(
-            telegram_id=req["telegram_id"], username=username, gb=req["traffic_gb"],
-            amount=int(req["traffic_gb"] * price_per_gb), method="shop",
-        )
-    except Exception:
-        logger.exception("could not record the sale of panel request %s", req.get("id"))
+    price_per_gb = _resolve_price(req["panel_name"], req.get("referral_code_id"))
+    amount = int(req["traffic_gb"] * price_per_gb)
+    rows = [{
+        "telegram_id": req["telegram_id"], "username": username,
+        "gb": req["traffic_gb"], "amount": amount, "method": "shop",
+        "source_type": source_type, "source_id": f"{req['id']}:sale",
+    }]
+    payload = {
+        "request_id": req["id"], "telegram_id": req["telegram_id"],
+        "username": username, "panel_name": req["panel_name"],
+        "traffic_gb": req["traffic_gb"], "amount": amount,
+        "price_per_gb": price_per_gb, "referral_code_id": req.get("referral_code_id"),
+        "cash_received_amount": amount,
+    }
+    return payload, rows, None
 
 
 # ── 7. Superadmin approves ───────────────────────────────────────────────
@@ -443,11 +467,29 @@ async def panel_request_approve(call: CallbackQuery, bot: Bot) -> None:
         await call.answer(texts.ALREADY_HANDLED, show_alert=True)
         return
 
-    await call.answer()
-
     # Use user-provided credentials
     username = req.get("desired_username") or f"shop_{req['telegram_id']}"
     password = req.get("desired_password") or uuid.uuid4().hex[:12]
+    try:
+        operation_payload, ledger_rows, bf_purchase = _panel_sale_payload(req, username)
+        operation_claimed = db.claim_financial_operation(
+            "panel_request_approval", request_id, payload=operation_payload
+        )
+    except Exception:
+        logger.exception("could not claim accounting operation for panel request %s", request_id)
+        await call.answer(texts.ALREADY_HANDLED, show_alert=True)
+        await call.message.answer(
+            f"⚠️ درخواست {request_id}: ثبت عملیات مالی ممکن نشد؛ پنل ایجاد نشد."
+        )
+        return
+    if not operation_claimed:
+        await call.answer(texts.ALREADY_HANDLED, show_alert=True)
+        await call.message.answer(
+            f"⚠️ درخواست {request_id} قبلاً وارد فرایند ایجاد شده است. وضعیت عملیات مالی را بررسی کنید."
+        )
+        return
+
+    await call.answer()
 
     try:
         from backend.bot import panel_client
@@ -460,15 +502,44 @@ async def panel_request_approve(call: CallbackQuery, bot: Bot) -> None:
             telegram_id=req["telegram_id"],
         )
     except Exception as exc:
-        logger.error(f"Shop panel creation failed for request {request_id}: {exc}")
-        db.release_panel_request_claim(request_id)
-        await call.message.answer(f"❌ Failed to create panel: {exc}")
+        # A timeout can happen after the remote service created the panel. Keep
+        # both durable claims pending so another approval cannot duplicate it;
+        # the operator must verify the remote state before recovery.
+        logger.error("Shop panel creation outcome is uncertain for request %s: %s", request_id, exc)
+        await call.message.answer(
+            f"⚠️ نتیجهٔ ایجاد پنل برای درخواست {request_id} نامشخص است. "
+            "درخواست برای جلوگیری از ایجاد تکراری در وضعیت بررسی باقی ماند؛ "
+            "پیش از تلاش دوباره، پنل مقصد را بررسی کنید."
+        )
         return
 
-    # Mark approved
+    try:
+        db.finalize_sales_operation(
+            "panel_request_approval", request_id, ledger_rows,
+            expected_payload=operation_payload, bf_purchase=bf_purchase,
+            result={"provisioned": True, "request_id": request_id},
+            cash_received_amount=operation_payload["cash_received_amount"],
+            cash_channel="card_receipt",
+        )
+    except Exception:
+        # The external panel exists. Retain the pending operation and request
+        # status for manual reconciliation; never silently deliver an
+        # unaccounted sale as an approved request.
+        logger.critical(
+            "Panel request %s was provisioned but accounting finalization failed",
+            request_id, exc_info=True,
+        )
+        await call.message.answer(
+            f"⚠️ پنل درخواست {request_id} ایجاد شد، اما ثبت حسابداری کامل نشد. "
+            "عملیات برای تطبیق دستی باز مانده است."
+        )
+        return
+
     if not db.mark_panel_request_reviewed(request_id, "approved", call.from_user.id):
-        logger.critical("Provisioned panel for request %s but could not mark it approved", request_id)
-    _record_panel_sale(req, username)
+        logger.critical(
+            "Provisioned and recorded panel request %s but could not mark it approved",
+            request_id,
+        )
     db.ensure_user(req["telegram_id"])
     db.set_user_linked(req["telegram_id"], True)
     metadata = db.ensure_panel_metadata(req["telegram_id"], [username])
@@ -572,32 +643,21 @@ async def panel_request_reject_finish(message: Message, state: FSMContext, bot: 
         await message.answer(texts.ALREADY_HANDLED)
         return
 
-    if not db.mark_panel_request_reviewed(
-        request_id, "rejected", message.from_user.id, reason or None
-    ):
+    rejection = db.reject_panel_request_and_refund(
+        request_id, message.from_user.id, reason or None
+    )
+    if rejection is None:
         await message.answer(texts.ALREADY_HANDLED)
         return
 
-    # A Black Friday purchase paid from the wallet already took the money; the
-    # status flip above happens once, so this refund can happen only once too.
-    refunded = 0
+    refunded = int(rejection.get("refunded", 0))
     refund_failed = False
-    if req.get("paid_method") == black_friday.METHOD_WALLET and req.get("bf_total"):
-        try:
-            db.add_wallet_balance(req["telegram_id"], int(req["bf_total"]))
-            refunded = int(req["bf_total"])
-        except Exception:
-            logger.critical(
-                "could not refund %s toman to %s for rejected panel request %s",
-                req["bf_total"], req["telegram_id"], request_id, exc_info=True,
-            )
-            refund_failed = True
 
     # Notify buyer
     buyer_text = texts.SHOP_REQUEST_REJECTED.format(reason=reason or "بدون علت")
     if refunded:
         buyer_text += texts.BF_NEW_REJECT_REFUND.format(
-            amount=refunded, balance=db.get_wallet_balance(req["telegram_id"])
+            amount=refunded, balance=rejection["wallet_balance"]
         )
     try:
         await bot.send_message(req["telegram_id"], buyer_text)

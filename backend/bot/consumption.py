@@ -422,7 +422,8 @@ def _issue_ordinary_deficit(conn, admin_id: int, price: float) -> int | None:
             return None
         invoice_id = db.insert_invoice(
             conn, telegram_id=admin["telegram_id"], amount=amount,
-            admin_username=admin["username"], traffic_gb=bytes_to_gb(debt), due_at=due_at_for("today"),
+            admin_username=admin["username"], traffic_gb=bytes_to_gb(debt),
+            billing_kind="usage_traffic", due_at=due_at_for("today"),
             description=texts.USAGE_SYNC_INVOICE.format(
                 extra_gb=f"{bytes_to_gb(pending):.1f}", debt_gb=f"{bytes_to_gb(debt):.1f}",
             ),

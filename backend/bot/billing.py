@@ -35,16 +35,7 @@ def apply_wallet_to_debts(
             if entry:
                 results.append(entry)
             continue
-        paid = db.drain_wallet(telegram_id, debt["amount"])
-        if paid <= 0:
-            continue
-        remaining = db.reduce_debt(debt["username"], paid)
-        db.record_sale(
-            telegram_id=telegram_id,
-            username=debt["username"],
-            gb=0,
-            amount=paid,
-            method=db.SETTLEMENT_METHOD,
-        )
-        results.append({"username": debt["username"], "paid": paid, "remaining": remaining})
+        entry = db.drain_wallet_into_weekly_debt(telegram_id, debt["username"])
+        if entry:
+            results.append(entry)
     return results

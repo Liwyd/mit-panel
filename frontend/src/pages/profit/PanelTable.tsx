@@ -10,19 +10,24 @@ import { Num } from './parts'
 
 const PAGE_SIZE = 10
 
-type SortKey = 'username' | 'gb_sold' | 'avg_price_per_gb' | 'revenue' | 'cost' | 'profit' | 'margin'
+type SortKey = 'username' | 'gb_sold' | 'avg_price_per_gb' | 'revenue' | 'traffic_revenue_gross' | 'traffic_discount' | 'traffic_revenue_net' | 'service_revenue' | 'unknown_gb_revenue' | 'cost' | 'profit' | 'margin'
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
     { key: 'username', label: 'پنل', numeric: false },
     { key: 'gb_sold', label: 'گیگ فروخته‌شده', numeric: true },
-    { key: 'avg_price_per_gb', label: 'میانگین قیمت هر گیگ', numeric: true },
-    { key: 'revenue', label: 'درآمد', numeric: true },
+    { key: 'avg_price_per_gb', label: 'میانگین وزنی قیمت هر گیگ', numeric: true },
+    { key: 'revenue', label: 'درآمد خالص فروش', numeric: true },
+    { key: 'traffic_revenue_gross', label: 'فروش ترافیک ثبت‌شده (پیش از تعدیلات)', numeric: true },
+    { key: 'traffic_discount', label: 'تخفیف ترافیکی', numeric: true },
+    { key: 'traffic_revenue_net', label: 'درآمد خالص ترافیک', numeric: true },
+    { key: 'service_revenue', label: 'درآمد خدمات بدون ترافیک', numeric: true },
+    { key: 'unknown_gb_revenue', label: 'درآمد بدون حجم ثبت‌شده', numeric: true },
     { key: 'cost', label: 'هزینه', numeric: true },
     { key: 'profit', label: 'سود', numeric: true },
-    { key: 'margin', label: 'حاشیه سود', numeric: true },
+    { key: 'margin', label: 'حاشیه سود ناخالص', numeric: true },
 ]
 
-const displayName = (row: ProfitAdminRow) => (row.username === '—' ? 'بدون پنل (نگهداری ربات، فاکتور آزاد)' : row.username)
+const displayName = (row: ProfitAdminRow) => (row.username === '—' ? 'بدون پنل / تخصیص‌نیافته' : row.username)
 
 export function PanelTable({ rows }: { rows: ProfitAdminRow[] }) {
     const [query, setQuery] = useState('')
@@ -111,11 +116,26 @@ export function PanelTable({ rows }: { rows: ProfitAdminRow[] }) {
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.gb_sold)}</Num>
                             </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end" title="درآمد خالص ترافیک همین دوره (درآمد فروش‌های حجم‌دار منهای تخفیف ترافیکی ثبت‌شده) تقسیم بر گیگ فروخته‌شده؛ تخفیف ممکن است به خریدهای دوره‌های قبل مربوط باشد">
                                 {row.avg_price_per_gb === null ? '—' : <Num>{fa(row.avg_price_per_gb)}</Num>}
                             </TableCell>
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.revenue)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.traffic_revenue_gross)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.traffic_discount)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.traffic_revenue_net)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.service_revenue)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.unknown_gb_revenue)}</Num>
                             </TableCell>
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.cost)}</Num>

@@ -183,14 +183,14 @@ def debt_parts(username: str, amount: int) -> list[tuple[int, Fraction | None]]:
     first, so what is still owed is the newest of those sales. Walking them
     newest-first gives the real price of every toman still owed — the price on
     the day of the sale, not today's, which may be higher (that would discount
-    a debt below the event rate) or lower. Anything older than the ledger is
-    priced at the panel's current price, the only figure left.
+    a debt below the event rate) or lower. If the retained ledger rows do not
+    cover all the debt, the remaining portion is unpriced and stays unchanged.
 
     Returns [(toman, price per GB or None if unknown)].
     """
     parts: list[tuple[int, Fraction | None]] = []
     remaining = amount
-    for sale in db.list_weekly_sales_for(username):
+    for sale in db.list_weekly_sales_for(username, limit=None):
         if remaining <= 0:
             break
         if sale.amount <= 0 or not sale.gb or sale.gb <= 0:
@@ -199,8 +199,7 @@ def debt_parts(username: str, amount: int) -> list[tuple[int, Fraction | None]]:
         parts.append((take, Fraction(sale.amount) / Fraction(str(sale.gb))))
         remaining -= take
     if remaining > 0:
-        current = db.get_effective_price(username)
-        parts.append((remaining, Fraction(str(current)) if current and current > 0 else None))
+        parts.append((remaining, None))
     return parts
 
 
@@ -320,44 +319,34 @@ class DebtSettlement:
 
 
 def settle_debt(
-    telegram_id: int, username: str, paid: int, credit: int, method: str
+    telegram_id: int, username: str, paid: int, credit: int, method: str,
+    *, source_id: str | int | None = None,
 ) -> DebtSettlement:
-    """Apply `paid` toman (already taken from the customer) against a debt it was
-    quoted to clear in full as `credit` toman.
+    """Settle an event quote inside one source-identified database transaction.
 
-    The debt is read again here, not trusted from the quote: the wallet's
-    auto-drain or another payment may have shrunk it since. We only retire what
-    is still owed, charge pro rata for that, and put the rest of the money into
-    the wallet, so the customer never loses money and the debt never goes
-    negative. `credit` <= 0 means "no quote": the money is treated 1:1.
+    The wallet balance (or card receipt), debt, settlement/discount ledger rows,
+    and Black Friday statistics must commit together. `source_id` is the stable
+    payment offer/receipt identity so a retry returns the original result.
     """
-    owed = db.get_debt(username)
-    credit = credit if credit and credit > 0 else paid
-    cancelled = min(owed, credit)
-    if cancelled >= credit:
-        applied = paid
+    if source_id is None or not str(source_id).strip():
+        raise ValueError("a stable Black Friday settlement source ID is required")
+    if method == METHOD_WALLET:
+        result = db.settle_black_friday_wallet_debt(
+            telegram_id=telegram_id, username=username, paid=paid,
+            credit=credit, source_id=source_id,
+        )
+    elif method == METHOD_CARD:
+        result = db.settle_black_friday_debt(
+            telegram_id=telegram_id, username=username, paid=paid,
+            credit=credit, method=method, source_type="bf_card_wallet_flow",
+            source_id=source_id, cash_received_amount=paid,
+        )
     else:
-        applied = min(paid, math.ceil(Fraction(cancelled * paid, credit)))
-    excess = paid - applied
-
-    remaining = db.reduce_debt(username, cancelled) if cancelled > 0 else owed
-    if excess > 0:
-        db.add_wallet_balance(telegram_id, excess)
-    if applied > 0:
-        db.record_sale(
-            telegram_id=telegram_id, username=username, gb=0,
-            amount=applied, method=db.SETTLEMENT_METHOD,
-        )
-    discount = max(0, cancelled - applied)
-    if discount > 0:
-        record_discount(telegram_id=telegram_id, username=username, discount=discount)
-        record_purchase(
-            telegram_id=telegram_id, username=username, kind=PURCHASE_SETTLEMENT,
-            amount=applied, list_amount=cancelled, method=method,
-        )
+        raise ValueError("unsupported Black Friday settlement method")
     return DebtSettlement(
-        cancelled=cancelled, applied=applied, excess=excess,
-        remaining=remaining, discount=discount,
+        cancelled=result["cancelled"], applied=result["applied"],
+        excess=result["excess"], remaining=result["remaining"],
+        discount=result["discount"],
     )
 
 
@@ -372,17 +361,12 @@ def drain_wallet_into_debt(telegram_id: int, debt: dict) -> dict | None:
     original, needed, _ = debt_quote(username)
     if original <= 0:
         return None
-    paid = db.drain_wallet(telegram_id, needed)
-    if paid <= 0:
-        return None
-    # Paying all of the event-rate amount retires all of it; part of it retires
-    # the same share of the debt, rounded up in the customer's favour only up to
-    # what is owed.
-    credit = original if paid >= needed else min(
-        original, math.ceil(Fraction(paid * original, needed))
+    result = db.drain_wallet_into_black_friday_debt(
+        telegram_id=telegram_id, username=username, original=original, needed=needed,
     )
-    result = settle_debt(telegram_id, username, paid, credit, METHOD_WALLET)
-    return {"username": username, "paid": paid, "remaining": result.remaining}
+    if result is None:
+        return None
+    return {key: result[key] for key in ("username", "paid", "remaining")}
 
 
 def has_debt_saving(username: str) -> bool:

@@ -3,6 +3,9 @@ force-join channel, admin creation, panel creation, and per-admin pricing."""
 
 from __future__ import annotations
 
+import math
+import logging
+
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -45,6 +48,7 @@ from backend.utils import mitseller
 router = Router(name="admin_settings")
 router.message.filter(SuperadminFilter())
 router.callback_query.filter(SuperadminFilter())
+logger = logging.getLogger(__name__)
 
 
 _SECTIONS = {
@@ -223,37 +227,49 @@ async def get_grant_username(message: Message, state: FSMContext) -> None:
 
 @router.message(GrantTraffic.amount, ~F.text.in_(ALL_MENU_TEXTS))
 async def finish_grant(message: Message, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    username = data.get("grant_username")
+    if not username:
+        await message.answer(texts.ASK_GRANT_USERNAME, reply_markup=keyboards.cancel_kb())
+        return
     raw = (message.text or "").strip().replace(",", ".")
     try:
         amount = float(raw)
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             raise ValueError
-    except ValueError:
+    except ValueError as exc:
         await message.answer(texts.INVALID_AMOUNT_GB)
         return
 
-    data = await state.get_data()
-    await state.clear()
-    username = data["grant_username"]
-
     try:
-        result = await panel_client.grant(username, amount)
-    except PanelClientError as exc:
+        result = db.grant_admin_traffic(
+            username=username,
+            amount_gb=amount,
+            source_type="manual_grant",
+            source_id=f"{message.chat.id}:{message.message_id}",
+            actor_telegram_id=message.from_user.id,
+        )
+    except ValueError as exc:
+        if "traffic quantity" in str(exc):
+            await message.answer(texts.INVALID_AMOUNT_GB)
+        else:
+            logger.warning("manual traffic grant rejected for %s: %s", username, exc)
+            await message.answer(
+                texts.GRANT_FAILED.format(error="درخواست تکراری یا نامعتبر است"),
+                reply_markup=superadmin_kb(message.from_user.id),
+            )
+        return
+    except Exception:
+        logger.exception("manual traffic grant failed for %s", username)
         await message.answer(
-            texts.GRANT_FAILED.format(error=exc), reply_markup=superadmin_kb(message.from_user.id)
+            texts.GRANT_FAILED.format(error="خطای داخلی"),
+            reply_markup=superadmin_kb(message.from_user.id),
         )
         return
 
+    await state.clear()
     new_gb = bytes_to_gb(result.get("new_traffic_bytes"))
     db.clear_warning_bucket(username)
-    # No money changed hands, but it still belongs in the panel's history.
-    db.record_sale(
-        telegram_id=result.get("telegram_id"),
-        username=username,
-        gb=amount,
-        amount=0,
-        method=db.GRANT_METHOD,
-    )
     await message.answer(
         texts.GRANT_SUCCESS.format(added_gb=amount, username=username, new_gb=new_gb),
         reply_markup=superadmin_kb(message.from_user.id),
@@ -285,8 +301,31 @@ async def invoice_target(message: Message, state: FSMContext) -> None:
         await message.answer(texts.ASK_INVOICE_TARGET)
         return
     await state.update_data(invoice_target=int(raw))
+    await state.set_state(NewInvoice.kind)
+    await message.answer(texts.ASK_INVOICE_KIND, reply_markup=keyboards.invoice_kind_kb())
+
+
+@router.callback_query(F.data.startswith("invoice_kind:"), NewInvoice.kind)
+async def invoice_kind(call: CallbackQuery, state: FSMContext) -> None:
+    kind = call.data.split(":", 1)[1]
+    if kind == "weekly_debt":
+        await state.clear()
+        await call.answer()
+        await call.message.answer(
+            texts.INVOICE_DEBT_COLLECTION_GUIDE,
+            reply_markup=superadmin_kb(call.from_user.id),
+        )
+        return
+    if kind not in ("delivered_traffic", "nontraffic_service"):
+        await call.answer("نوع فاکتور نامعتبر است.", show_alert=True)
+        return
+    await state.update_data(
+        invoice_billing_kind=kind,
+        invoice_sold_gb=0.0 if kind == "nontraffic_service" else None,
+    )
     await state.set_state(NewInvoice.amount)
-    await message.answer(texts.ASK_INVOICE_AMOUNT, reply_markup=keyboards.cancel_kb())
+    await call.answer()
+    await call.message.answer(texts.ASK_INVOICE_AMOUNT, reply_markup=keyboards.cancel_kb())
 
 
 @router.message(NewInvoice.amount, ~F.text.in_(ALL_MENU_TEXTS))
@@ -296,6 +335,30 @@ async def invoice_amount(message: Message, state: FSMContext) -> None:
         await message.answer(texts.INVALID_WALLET_AMOUNT)
         return
     await state.update_data(invoice_amount=int(raw))
+    data = await state.get_data()
+    if data.get("invoice_billing_kind") == "delivered_traffic":
+        await state.set_state(NewInvoice.sold_gb)
+        await message.answer(texts.ASK_INVOICE_SOLD_GB, reply_markup=keyboards.cancel_kb())
+        return
+    await state.set_state(NewInvoice.description)
+    await message.answer(texts.ASK_INVOICE_DESCRIPTION, reply_markup=keyboards.cancel_kb())
+
+
+_INVOICE_GB_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+@router.message(NewInvoice.sold_gb, ~F.text.in_(ALL_MENU_TEXTS))
+async def invoice_sold_gb(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip().translate(_INVOICE_GB_DIGITS)
+    raw = raw.replace(",", "").replace("٬", "").replace("٫", ".")
+    try:
+        sold_gb = float(raw)
+    except ValueError:
+        sold_gb = 0.0
+    if not math.isfinite(sold_gb) or sold_gb <= 0:
+        await message.answer(texts.ASK_INVOICE_SOLD_GB)
+        return
+    await state.update_data(invoice_sold_gb=sold_gb)
     await state.set_state(NewInvoice.description)
     await message.answer(texts.ASK_INVOICE_DESCRIPTION, reply_markup=keyboards.cancel_kb())
 
@@ -351,17 +414,89 @@ async def invoice_panel(call: CallbackQuery, state: FSMContext, bot: Bot) -> Non
     await _finish_invoice(call, state, bot, data, data["invoice_due_key"], selected_admin)
 
 
-async def _finish_invoice(call, state, bot, data, due_key, selected_admin) -> None:
+@router.callback_query(F.data.startswith("invoice_grant:"), NewInvoice.source_grant)
+async def invoice_grant_source(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    try:
+        source_grant_sale_id = int(call.data.split(":", 1)[1])
+    except (TypeError, ValueError):
+        await call.answer(texts.INVOICE_NO_MATCHING_GRANT, show_alert=True)
+        return
+    username = data.get("invoice_panel_username")
+    with sessionLocal() as session:
+        selected_admin = crud.get_owned_admin(session, data["invoice_target"], username)
+    if not selected_admin:
+        await call.answer(texts.NOT_LINKED_RETRY, show_alert=True)
+        return
+    matching = [
+        row for row in db.list_unreclassified_grants(
+            username, sold_gb=float(data["invoice_sold_gb"])
+        )
+        if int(row["id"]) == source_grant_sale_id
+        and math.isclose(
+            float(row["gb"]), float(data["invoice_sold_gb"]), rel_tol=0, abs_tol=1e-6
+        )
+    ]
+    if not matching:
+        await state.clear()
+        await call.answer(texts.INVOICE_NO_MATCHING_GRANT, show_alert=True)
+        return
+    await call.answer()
+    due_key = data["invoice_due_key"]
+    await state.clear()
+    await _finish_invoice(
+        call, state, bot, data, due_key, selected_admin,
+        source_grant_sale_id=source_grant_sale_id,
+    )
+
+
+async def _finish_invoice(
+    call, state, bot, data, due_key, selected_admin, *, source_grant_sale_id=None
+) -> None:
     due_at = due_at_for(due_key)
     target_id = data["invoice_target"]
+    billing_kind = data["invoice_billing_kind"]
+    if billing_kind == "delivered_traffic" and source_grant_sale_id is None:
+        if not selected_admin:
+            await call.message.answer(texts.INVOICE_NO_MATCHING_GRANT)
+            return
+        sold_gb = float(data.get("invoice_sold_gb") or 0)
+        candidates = [
+            row for row in db.list_unreclassified_grants(
+                selected_admin.username, sold_gb=sold_gb
+            )
+            if math.isclose(float(row["gb"]), sold_gb, rel_tol=0, abs_tol=1e-6)
+        ]
+        if not candidates:
+            await call.message.answer(texts.INVOICE_NO_MATCHING_GRANT)
+            return
+        await state.update_data(
+            **data,
+            invoice_due_key=due_key,
+            invoice_panel_username=selected_admin.username,
+        )
+        await state.set_state(NewInvoice.source_grant)
+        await call.message.answer(
+            texts.ASK_INVOICE_GRANT_SOURCE,
+            reply_markup=keyboards.invoice_grant_source_kb(candidates),
+        )
+        return
     was_customer = db.has_billing_account(target_id)
-    invoice_id = db.create_invoice(
-        telegram_id=target_id,
-        amount=data["invoice_amount"],
-        description=data["invoice_description"],
-        due_at=due_at,
-        admin_username=selected_admin.username if selected_admin else None,
-    )
+    try:
+        invoice_id = db.create_invoice(
+            telegram_id=target_id,
+            amount=data["invoice_amount"],
+            description=data["invoice_description"],
+            due_at=due_at,
+            admin_username=selected_admin.username if selected_admin else None,
+            sold_gb=float(data.get("invoice_sold_gb") or 0),
+            billing_kind=billing_kind,
+            source_grant_sale_id=source_grant_sale_id,
+        )
+    except ValueError:
+        logger.warning("could not create invoice for selected source grant %s", source_grant_sale_id)
+        await call.message.answer(texts.INVOICE_NO_MATCHING_GRANT)
+        return
 
     delivered = True
     try:
@@ -370,6 +505,13 @@ async def _finish_invoice(call, state, bot, data, due_key, selected_admin) -> No
             texts.INVOICE_FOR_CUSTOMER.format(
                 id=invoice_id,
                 amount=data["invoice_amount"],
+                volume_line=(
+                    texts.INVOICE_VOLUME_DELIVERED_LINE.format(
+                        sold_gb=data["invoice_sold_gb"]
+                    )
+                    if data["invoice_billing_kind"] == "delivered_traffic"
+                    else texts.INVOICE_VOLUME_NONE_LINE
+                ),
                 description=data["invoice_description"],
                 due=describe_due(due_at),
             ),
@@ -383,6 +525,12 @@ async def _finish_invoice(call, state, bot, data, due_key, selected_admin) -> No
             id=invoice_id,
             telegram_id=target_id,
             amount=data["invoice_amount"],
+            kind=(
+                texts.INVOICE_KIND_DELIVERED_TRAFFIC
+                if data["invoice_billing_kind"] == "delivered_traffic"
+                else texts.INVOICE_KIND_NONTRAFFIC
+            ),
+            sold_gb=(data.get("invoice_sold_gb") or 0),
             due=describe_due(due_at),
         ),
         reply_markup=superadmin_kb(call.from_user.id),
@@ -579,7 +727,7 @@ async def confirm_bill_delete(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("billdelok:"))
 async def do_bill_delete(call: CallbackQuery, bot: Bot) -> None:
-    bill = bills.find(call.data.split(":", 1)[1])
+    bill = bills.find_confirmation(call.data.split(":", 1)[1])
     if bill is None:
         await call.answer(texts.WARNING_BILL_GONE, show_alert=True)
         return
@@ -656,7 +804,7 @@ async def confirm_bill_paid(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("billpaidok:"))
 async def do_bill_paid(call: CallbackQuery, bot: Bot) -> None:
-    bill = bills.find(call.data.split(":", 1)[1])
+    bill = bills.find_confirmation(call.data.split(":", 1)[1])
     settled = bills.mark_paid(bill) if bill is not None else None
     if settled is None:
         await call.answer(texts.WARNING_BILL_GONE, show_alert=True)
@@ -965,23 +1113,39 @@ async def finish_grant_wallet(message: Message, state: FSMContext, bot: Bot) -> 
     await state.clear()
     target_id, amount = data["target_telegram_id"], int(raw)
 
-    db.add_wallet_balance(target_id, amount)
-    db.record_sale(
-        telegram_id=target_id, username=None, gb=0, amount=amount, method=db.WALLET_CHARGE_METHOD
-    )
-    apply_wallet_to_debts(target_id)
-    balance = db.get_wallet_balance(target_id)
-
-    await message.answer(
-        texts.GRANT_WALLET_SUCCESS.format(telegram_id=target_id, balance=balance),
-        reply_markup=superadmin_kb(message.from_user.id),
-    )
     try:
-        await bot.send_message(
-            target_id, texts.WALLET_CHARGED_ADMIN.format(amount=amount, balance=balance)
+        result = db.grant_wallet_balance(
+            target_id,
+            amount,
+            source_type="manual_wallet_adjustment",
+            source_id=f"{message.chat.id}:{message.message_id}",
+            actor_telegram_id=message.from_user.id,
         )
     except Exception:
-        pass
+        logger.exception("manual wallet credit failed for target %s", target_id)
+        await message.answer(
+            "⚠️ افزایش اعتبار کیف پول ثبت نشد. لطفاً وضعیت را بررسی کنید.",
+            reply_markup=superadmin_kb(message.from_user.id),
+        )
+        return
+
+    if not result.get("replayed"):
+        apply_wallet_to_debts(target_id)
+    balance = result["wallet_balance"]
+
+    await message.answer(
+        texts.GRANT_WALLET_SUCCESS.format(
+            telegram_id=target_id, amount=amount, balance=balance
+        ),
+        reply_markup=superadmin_kb(message.from_user.id),
+    )
+    if not result.get("replayed"):
+        try:
+            await bot.send_message(
+                target_id, texts.WALLET_CHARGED_ADMIN.format(amount=amount, balance=balance)
+            )
+        except Exception:
+            logger.info("could not notify user %s about admin wallet adjustment", target_id)
 
 
 @router.message(F.text == texts.BTN_SYNC_TELEGRAM_IDS)

@@ -80,9 +80,10 @@ def test_writing_off_a_weekly_debt_zeros_it_and_notifies_the_customer(ledger):
 
     assert done == texts.BILL_DELETED_WEEKLY.format(username="alice")
     assert notice == texts.BILL_WRITTEN_OFF_WEEKLY_CUSTOMER.format(username="alice")
-    # Nothing was paid, so nothing goes in the ledger — but the debt is gone
-    # and its overdue stamp with it.
-    assert ledger.list_sales_since("1970-01-01T00:00:00+00:00") == []
+    # The debt was already recognized as weekly revenue, so waiving it records
+    # a negative adjustment while clearing the debt.
+    [sale] = ledger.list_sales_since("1970-01-01T00:00:00+00:00")
+    assert (sale.method, sale.amount) == (ledger.DEBT_WAIVER_METHOD, -30_000)
     assert bills.open_bills(111) == []
 
 
@@ -131,6 +132,23 @@ def test_recording_a_weekly_payment_settles_the_real_balance_and_counts_as_incom
         ("alice", 20_000, ledger.SETTLEMENT_METHOD)
     ]
     assert bills.open_bills(111) == []
+
+
+def test_a_later_weekly_debt_has_a_new_confirmation_identity(ledger):
+    ledger.add_debt("alice", 111, 30_000)
+    first = next(b for b in bills.open_bills(111) if b.kind == "weekly")
+    first_confirmation = first.confirmation_key
+    assert bills.mark_paid(first) is not None
+
+    ledger.add_debt("alice", 111, 12_000)
+    second = next(b for b in bills.open_bills(111) if b.kind == "weekly")
+    assert second.confirmation_key != first_confirmation
+    assert bills.find_confirmation(first_confirmation) is None
+    assert bills.mark_paid(second) is not None
+    rows = ledger.list_sales_since("")
+    assert [(row.amount, row.method) for row in rows] == [
+        (30_000, ledger.SETTLEMENT_METHOD), (12_000, ledger.SETTLEMENT_METHOD)
+    ]
 
 
 def test_recording_an_invoice_payment_settles_it_and_counts_as_income(ledger):

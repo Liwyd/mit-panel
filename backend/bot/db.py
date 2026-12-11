@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import os
 import logging
+import json
+import hashlib
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -151,6 +154,63 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             )
             """
+        )
+        # Stable source references make retried financial producers
+        # idempotent without guessing from username, amount, volume or time.
+        _ensure_column(conn, "sales", "source_type", "TEXT")
+        _ensure_column(conn, "sales", "source_id", "TEXT")
+        _ensure_column(conn, "sales", "parent_sale_id", "INTEGER")
+        _ensure_column(conn, "sales", "source_event_at", "TEXT")
+        _ensure_column(conn, "sales", "revenue_class", "TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS invoice_grant_reclassifications ("
+            "invoice_id INTEGER PRIMARY KEY, source_grant_sale_id INTEGER NOT NULL UNIQUE, "
+            "grant_reversal_sale_id INTEGER NOT NULL UNIQUE, invoice_sale_id INTEGER NOT NULL UNIQUE, "
+            "applied_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS invoice_grant_reservations ("
+            "source_grant_sale_id INTEGER PRIMARY KEY, invoice_id INTEGER NOT NULL UNIQUE, "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sales_source_keys ("
+            "source_type TEXT NOT NULL, source_id TEXT NOT NULL, sale_id INTEGER NOT NULL, "
+            "PRIMARY KEY (source_type, source_id))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS financial_operations ("
+            "source_type TEXT NOT NULL, source_id TEXT NOT NULL, status TEXT NOT NULL, "
+            "payload TEXT NOT NULL DEFAULT '{}', "
+            "result TEXT, "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+            "PRIMARY KEY (source_type, source_id))"
+        )
+        _ensure_column(conn, "financial_operations", "payload", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "financial_operations", "result", "TEXT")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS financial_cash_receipts ("
+            "source_type TEXT NOT NULL, source_id TEXT NOT NULL, amount INTEGER NOT NULL, "
+            "telegram_id INTEGER, username TEXT, channel TEXT NOT NULL, "
+            "purpose TEXT NOT NULL DEFAULT 'sale', created_at TEXT NOT NULL, "
+            "PRIMARY KEY (source_type, source_id))"
+        )
+        _ensure_column(conn, "financial_cash_receipts", "purpose", "TEXT NOT NULL DEFAULT 'sale'")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS financial_reconciliations ("
+            "correction_id TEXT PRIMARY KEY, source_type TEXT NOT NULL, source_id INTEGER NOT NULL, "
+            "sale_id INTEGER NOT NULL UNIQUE, original_gb REAL NOT NULL, corrected_gb REAL NOT NULL, "
+            "grant_sale_id INTEGER UNIQUE, applied_at TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'applied', rolled_back_at TEXT, "
+            "UNIQUE (source_type, source_id))"
+        )
+        _ensure_column(conn, "financial_reconciliations", "status", "TEXT NOT NULL DEFAULT 'applied'")
+        _ensure_column(conn, "financial_reconciliations", "rolled_back_at", "TEXT")
+        conn.execute(
+            "INSERT OR IGNORE INTO sales_source_keys (source_type, source_id, sale_id) "
+            "SELECT source_type, source_id, MIN(id) FROM sales "
+            "WHERE source_type IS NOT NULL AND source_id IS NOT NULL "
+            "GROUP BY source_type, source_id"
         )
         conn.execute(
             """
@@ -420,6 +480,9 @@ def init_db() -> None:
         # nothing (traffic_gb stays 0), but the profit report must still cost
         # it. Older invoices carry 0.
         _ensure_column(conn, "invoices", "usage_gb", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "invoices", "sold_gb", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "invoices", "billing_kind", "TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        _ensure_column(conn, "invoices", "source_grant_sale_id", "INTEGER")
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS ux_invoices_admin_week
@@ -719,6 +782,342 @@ def mark_reviewed(
             (status, reviewed_by, now, reason, request_id),
         )
         return cur.rowcount == 1
+
+
+def approve_invoice_receipt(request_id: int, reviewer_id: int) -> dict | None:
+    """Atomically approve an invoice receipt, pay its invoice, and book it."""
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        request = conn.execute(
+            "SELECT * FROM topup_requests WHERE id = ? AND status = 'pending'",
+            (request_id,),
+        ).fetchone()
+        if not request or request["kind"] != "invoice" or not request["invoice_id"]:
+            return None
+        invoice = conn.execute(
+            "SELECT * FROM invoices WHERE id = ? AND status = 'pending'",
+            (request["invoice_id"],),
+        ).fetchone()
+        if not invoice:
+            return None
+        # The receipt row is untrusted input.  Pin it to the invoice owner and
+        # face value before touching status, quota, ledger, or cash.  A BF
+        # request may pay less only when it carries the invoice face amount as
+        # its locked credit quote; a bare short receipt is never a discount.
+        if int(invoice["telegram_id"]) != int(request["admin_telegram_id"]):
+            raise ValueError("invoice receipt belongs to another Telegram account")
+        face = invoice["amount"]
+        paid = request["toman_amount"]
+        if isinstance(face, bool) or not isinstance(face, int) or face <= 0:
+            raise ValueError("invoice face amount is invalid")
+        if isinstance(paid, bool) or not isinstance(paid, int) or paid <= 0:
+            raise ValueError("invoice receipt amount is invalid")
+        locked_credit = request["bf_credit_amount"]
+        if locked_credit is None:
+            if paid != face:
+                raise ValueError("invoice receipt amount does not match invoice")
+        else:
+            if (isinstance(locked_credit, bool) or not isinstance(locked_credit, int)
+                    or locked_credit != face or paid > face):
+                raise ValueError("invalid locked Black Friday invoice discount")
+        grants = bool(invoice["admin_username"] and invoice["traffic_gb"] > 0)
+        billing_kind = invoice["billing_kind"]
+        if grants:
+            gb = float(invoice["traffic_gb"])
+            revenue_class = "traffic"
+        elif billing_kind == "delivered_traffic":
+            gb, revenue_class = float(invoice["sold_gb"]), "traffic"
+        elif billing_kind == "nontraffic_service":
+            gb, revenue_class = 0.0, "service"
+        else:
+            gb = float(invoice["usage_gb"] or 0.0)
+            revenue_class = "traffic" if gb > 0 else "legacy_unknown"
+        new_traffic_bytes = None
+        if grants:
+            admin = conn.execute(
+                "SELECT id, traffic FROM admins WHERE telegram_id = ? AND username = ?",
+                (request["admin_telegram_id"], invoice["admin_username"]),
+            ).fetchone()
+            if not admin:
+                raise ValueError("panel is not owned by the invoice recipient")
+            bytes_to_grant = int(gb * 1024**3)
+            if bytes_to_grant <= 0 or int(admin["traffic"] or 0) + bytes_to_grant > 2**63 - 1:
+                raise ValueError("invoice traffic quantity exceeds the supported range")
+            conn.execute(
+                "UPDATE admins SET traffic = COALESCE(traffic, 0) + ?, "
+                "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
+                (bytes_to_grant, bytes_to_grant, admin["id"]),
+            )
+            new_traffic_bytes = int(admin["traffic"] or 0) + bytes_to_grant
+        conn.execute(
+            "UPDATE topup_requests SET status = 'approved', reviewed_by = ?, reviewed_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (reviewer_id, now, request_id),
+        )
+        conn.execute(
+            "UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status = 'pending'",
+            (now, invoice["id"]),
+        )
+        _book_invoice_sale_conn(
+            conn, invoice=invoice, telegram_id=request["admin_telegram_id"],
+            username=invoice["admin_username"], gb=gb, amount=paid,
+            source_type="invoice", source_id=str(invoice["id"]), created_at=now,
+            revenue_class=revenue_class,
+        )
+        _record_cash_receipt_conn(
+            conn, source_type="topup_request", source_id=str(request_id),
+            amount=request["toman_amount"], telegram_id=request["admin_telegram_id"],
+            username=invoice["admin_username"], channel="card_receipt", created_at=now,
+        )
+        if request["bf_credit_amount"] and request["bf_credit_amount"] > request["toman_amount"]:
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id, username, kind, paid_gb, gift_gb, amount, list_amount, method, created_at) "
+                "VALUES (?, ?, 'invoice', 0, 0, ?, ?, 'card', ?)",
+                (request["admin_telegram_id"], invoice["admin_username"],
+                 request["toman_amount"], request["bf_credit_amount"], now),
+            )
+        result = dict(request)
+        result.update({"invoice": dict(invoice), "sale_gb": gb, "revenue_class": revenue_class,
+                       "new_traffic_bytes": new_traffic_bytes})
+        return result
+
+
+def approve_topup_receipt(request_id: int, reviewer_id: int) -> dict | None:
+    """Approve a card top-up and commit local quota, ledger, and cash together."""
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        request = conn.execute(
+            "SELECT * FROM topup_requests WHERE id = ? AND status = 'pending'",
+            (request_id,),
+        ).fetchone()
+        if not request or request["kind"] not in ("topup", "bf_topup"):
+            return None
+        if not request["admin_username"]:
+            return None
+        admin = conn.execute(
+            "SELECT id, traffic, initial_traffic FROM admins "
+            "WHERE telegram_id = ? AND username = ?",
+            (request["admin_telegram_id"], request["admin_username"]),
+        ).fetchone()
+        if not admin:
+            raise ValueError("panel is not owned by the receipt account")
+        if conn.execute(
+            "SELECT 1 FROM metered_accounts WHERE admin_id = ? AND enabled = 1 LIMIT 1",
+            (admin["id"],),
+        ).fetchone():
+            raise ValueError("metered panels cannot receive ordinary traffic purchases")
+        is_bf = request["kind"] == "bf_topup"
+        paid_gb = float(request["bf_paid_gb"] if is_bf and request["bf_paid_gb"] is not None
+                        else request["requested_gb"])
+        gift_gb = float((request["bf_gift_gb"] or 0.0) if is_bf else 0.0)
+        total_gb = float(request["requested_gb"])
+        if not (math.isfinite(paid_gb) and paid_gb > 0 and math.isfinite(gift_gb) and gift_gb >= 0):
+            raise ValueError("receipt traffic quantity is invalid")
+        if abs(paid_gb + gift_gb - total_gb) > 0.01:
+            raise ValueError("paid and gift traffic do not match the approved request")
+        bytes_to_grant = int(total_gb * 1024**3)
+        if bytes_to_grant <= 0 or int(admin["traffic"] or 0) + bytes_to_grant > 2**63 - 1:
+            raise ValueError("traffic quantity exceeds the supported integer range")
+        conn.execute(
+            "UPDATE topup_requests SET status = 'approved', reviewed_by = ?, reviewed_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (reviewer_id, now, request_id),
+        )
+        conn.execute(
+            "UPDATE admins SET traffic = COALESCE(traffic, 0) + ?, "
+            "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
+            (bytes_to_grant, bytes_to_grant, admin["id"]),
+        )
+        source_type = "topup_request"
+        if is_bf:
+            paid_method = BF_CARD_METHOD
+            sale_id = f"{request_id}:sale"
+        else:
+            paid_method = "card"
+            sale_id = str(request_id)
+        _record_sale_conn(
+            conn, telegram_id=request["admin_telegram_id"], username=request["admin_username"],
+            gb=paid_gb, amount=request["toman_amount"], method=paid_method,
+            source_type=source_type, source_id=sale_id, created_at=now,
+            source_event_at=now, revenue_class="traffic",
+        )
+        if gift_gb > 0:
+            parent = conn.execute(
+                "SELECT sale_id FROM sales_source_keys WHERE source_type = ? AND source_id = ?",
+                (source_type, sale_id),
+            ).fetchone()
+            _record_sale_conn(
+                conn, telegram_id=request["admin_telegram_id"], username=request["admin_username"],
+                gb=gift_gb, amount=0, method=GRANT_METHOD, source_type=source_type,
+                source_id=f"{request_id}:gift", parent_sale_id=parent["sale_id"],
+                created_at=now, source_event_at=now, revenue_class="adjustment",
+            )
+        _record_cash_receipt_conn(
+            conn, source_type=source_type, source_id=f"{request_id}:cash",
+            amount=request["toman_amount"], telegram_id=request["admin_telegram_id"],
+            username=request["admin_username"], channel="card_receipt", created_at=now,
+        )
+        if is_bf:
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id, username, kind, paid_gb, gift_gb, amount, list_amount, method, created_at) "
+                "VALUES (?, ?, 'topup', ?, ?, ?, ?, 'card', ?)",
+                (request["admin_telegram_id"], request["admin_username"], paid_gb, gift_gb,
+                 request["toman_amount"], request["bf_credit_amount"] or request["toman_amount"], now),
+            )
+        result = dict(request)
+        result.update({
+            "new_traffic_bytes": int(admin["traffic"] or 0) + bytes_to_grant,
+            "paid_gb": paid_gb, "gift_gb": gift_gb,
+        })
+        return result
+
+
+def approve_wallet_deposit(request_id: int, reviewer_id: int) -> dict | None:
+    """Approve a wallet receipt and record wallet funding plus cash atomically."""
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        request = conn.execute(
+            "SELECT * FROM topup_requests WHERE id = ? AND status = 'pending' AND kind = 'wallet'",
+            (request_id,),
+        ).fetchone()
+        if not request:
+            return None
+        conn.execute(
+            "UPDATE topup_requests SET status='approved', reviewed_by=?, reviewed_at=? "
+            "WHERE id=? AND status='pending'",
+            (reviewer_id, now, request_id),
+        )
+        conn.execute(
+            "INSERT INTO wallets (telegram_id, balance, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(telegram_id) DO UPDATE SET balance=balance+excluded.balance, "
+            "updated_at=excluded.updated_at",
+            (request["admin_telegram_id"], request["toman_amount"], now),
+        )
+        _record_sale_conn(
+            conn, telegram_id=request["admin_telegram_id"], username=None, gb=0,
+            amount=request["toman_amount"], method=WALLET_CHARGE_METHOD,
+            source_type="topup_request", source_id=f"{request_id}:wallet_charge",
+            created_at=now, source_event_at=now, revenue_class="adjustment",
+        )
+        _record_cash_receipt_conn(
+            conn, source_type="topup_request", source_id=f"{request_id}:wallet_charge",
+            amount=request["toman_amount"], telegram_id=request["admin_telegram_id"],
+            username=request["admin_username"], channel="card_receipt",
+            created_at=now, purpose="wallet_deposit",
+        )
+        result = dict(request)
+        result["wallet_balance"] = int(conn.execute(
+            "SELECT balance FROM wallets WHERE telegram_id = ?",
+            (request["admin_telegram_id"],),
+        ).fetchone()["balance"])
+        return result
+
+
+def pay_invoice_from_wallet(
+    *, invoice_id: int, telegram_id: int, amount: int, list_amount: int,
+    source_id: str | int,
+) -> dict:
+    """Pay a BF invoice from wallet, granting/bookkeeping within one transaction."""
+    if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0
+           for value in (amount, list_amount)):
+        raise ValueError("invoice payment amounts must be positive integer Toman values")
+    if not source_id or not str(source_id).strip():
+        raise ValueError("invoice payment requires a stable offer identity")
+    source_id = str(source_id)
+    source_type = "bf_wallet_invoice"
+    now = datetime.now(timezone.utc).isoformat()
+    payload = _operation_payload({
+        "invoice_id": invoice_id, "telegram_id": telegram_id,
+        "amount": amount, "list_amount": list_amount,
+    })
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations WHERE source_type=? AND source_id=?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError("Black Friday invoice offer changed")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError("incomplete Black Friday invoice payment")
+            result = json.loads(operation["result"])
+            result["replayed"] = True
+            return result
+        invoice = conn.execute(
+            "SELECT * FROM invoices WHERE id=? AND status='pending'", (invoice_id,)
+        ).fetchone()
+        if not invoice or int(invoice["telegram_id"]) != telegram_id:
+            raise ValueError("invoice is no longer payable by this account")
+        wallet = conn.execute(
+            "UPDATE wallets SET balance=balance-?,updated_at=? WHERE telegram_id=? AND balance>=?",
+            (amount, now, telegram_id, amount),
+        )
+        if wallet.rowcount != 1:
+            raise ValueError("wallet balance is insufficient")
+        grants = bool(invoice["admin_username"] and invoice["traffic_gb"] > 0)
+        new_traffic = None
+        if grants:
+            admin = conn.execute(
+                "SELECT id,telegram_id,traffic FROM admins WHERE username=?",
+                (invoice["admin_username"],),
+            ).fetchone()
+            if not admin or admin["telegram_id"] is None or int(admin["telegram_id"]) != telegram_id:
+                raise ValueError("panel is not owned by the invoice recipient")
+            bytes_to_grant = int(float(invoice["traffic_gb"]) * 1024**3)
+            if bytes_to_grant <= 0 or int(admin["traffic"] or 0) + bytes_to_grant > 2**63 - 1:
+                raise ValueError("invoice traffic quantity exceeds the supported range")
+            conn.execute(
+                "UPDATE admins SET traffic=COALESCE(traffic,0)+?, "
+                "initial_traffic=COALESCE(initial_traffic,0)+? WHERE id=?",
+                (bytes_to_grant, bytes_to_grant, admin["id"]),
+            )
+            new_traffic = int(admin["traffic"] or 0) + bytes_to_grant
+            gb = float(invoice["traffic_gb"])
+        elif invoice["billing_kind"] == "delivered_traffic":
+            gb = float(invoice["sold_gb"])
+        elif invoice["billing_kind"] == "nontraffic_service":
+            gb = 0.0
+        else:
+            gb = float(invoice["usage_gb"] or 0.0)
+        revenue_class = (
+            "service" if invoice["billing_kind"] == "nontraffic_service"
+            else "traffic" if gb > 0 else "legacy_unknown"
+        )
+        conn.execute(
+            "UPDATE invoices SET status='paid',paid_at=? WHERE id=? AND status='pending'",
+            (now, invoice_id),
+        )
+        sale_id = _book_invoice_sale_conn(
+            conn, invoice=invoice, telegram_id=telegram_id,
+            username=invoice["admin_username"], gb=gb, amount=amount,
+            source_type="invoice", source_id=str(invoice_id), created_at=now,
+            revenue_class=revenue_class,
+        )
+        conn.execute(
+            "INSERT INTO black_friday_purchases "
+            "(telegram_id,username,kind,paid_gb,gift_gb,amount,list_amount,method,created_at) "
+            "VALUES (?,?, 'invoice',0,0,?,?, 'wallet',?)",
+            (telegram_id, invoice["admin_username"], amount, list_amount, now),
+        )
+        result = {
+            "wallet_balance": int(conn.execute(
+                "SELECT balance FROM wallets WHERE telegram_id=?", (telegram_id,)
+            ).fetchone()["balance"]),
+            "new_traffic_bytes": new_traffic, "sale_id": sale_id, "replayed": False,
+        }
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
 
 
 def revert_to_pending(request_id: int) -> None:
@@ -1294,6 +1693,9 @@ class Invoice:
     # week_stamp), so a re-run can find last Friday's invoice instead of
     # raising a duplicate.
     week_stamp: str | None = None
+    sold_gb: float = 0.0
+    billing_kind: str = "legacy_unknown"
+    source_grant_sale_id: int | None = None
 
 
 def create_invoice(
@@ -1306,12 +1708,16 @@ def create_invoice(
     traffic_gb: float = 0.0,
     week_stamp: str | None = None,
     usage_gb: float = 0.0,
+    sold_gb: float = 0.0,
+    billing_kind: str = "legacy_unknown",
+    source_grant_sale_id: int | None = None,
 ) -> int:
     with _connect() as conn:
         return insert_invoice(
             conn, telegram_id=telegram_id, amount=amount, description=description,
             due_at=due_at, admin_username=admin_username, traffic_gb=traffic_gb,
-            week_stamp=week_stamp, usage_gb=usage_gb,
+            week_stamp=week_stamp, usage_gb=usage_gb, sold_gb=sold_gb,
+            billing_kind=billing_kind, source_grant_sale_id=source_grant_sale_id,
         )
 
 
@@ -1326,18 +1732,65 @@ def insert_invoice(
     traffic_gb: float = 0.0,
     week_stamp: str | None = None,
     usage_gb: float = 0.0,
+    sold_gb: float = 0.0,
+    billing_kind: str = "legacy_unknown",
+    source_grant_sale_id: int | None = None,
 ) -> int:
+    if billing_kind not in ("legacy_unknown", "delivered_traffic", "nontraffic_service", "usage_traffic"):
+        raise ValueError("unsupported invoice billing kind")
+    for value in (traffic_gb, usage_gb, sold_gb):
+        if not math.isfinite(float(value)) or float(value) < 0:
+            raise ValueError("invoice traffic quantities must be finite and nonnegative")
+    if billing_kind == "delivered_traffic" and (sold_gb <= 0 or source_grant_sale_id is None):
+        raise ValueError("delivered-traffic invoice must link a previously recorded grant")
+    if billing_kind == "nontraffic_service" and (
+        sold_gb != 0 or traffic_gb != 0 or usage_gb != 0 or source_grant_sale_id is not None
+    ):
+        raise ValueError("nontraffic service invoice cannot declare traffic or a grant source")
+    if billing_kind == "delivered_traffic" and (traffic_gb != 0 or usage_gb != 0):
+        raise ValueError("delivered-traffic invoice cannot also grant or bill usage GB")
+    if billing_kind == "usage_traffic" and (sold_gb != 0 or source_grant_sale_id is not None):
+        raise ValueError("usage invoice cannot claim a delivered-traffic grant source")
+    if billing_kind == "legacy_unknown" and (sold_gb != 0 or source_grant_sale_id is not None):
+        raise ValueError("legacy-unknown invoice cannot declare sold traffic")
     now = datetime.now(timezone.utc).isoformat()
+    if billing_kind == "delivered_traffic":
+        grant = conn.execute(
+            "SELECT id, telegram_id, username, gb, method FROM sales WHERE id = ?",
+            (source_grant_sale_id,),
+        ).fetchone()
+        if (not grant or grant["method"] != GRANT_METHOD or grant["username"] != admin_username
+                or abs(float(grant["gb"]) - float(sold_gb)) > 0.00001):
+            raise ValueError("selected grant does not match panel and declared GB")
+        if grant["telegram_id"] is not None and int(grant["telegram_id"]) != int(telegram_id):
+            raise ValueError("selected grant belongs to another Telegram account")
+        owner = conn.execute(
+            "SELECT telegram_id FROM admins WHERE username = ?", (admin_username,)
+        ).fetchone() if _table_exists(conn, "admins") else None
+        if not owner or owner["telegram_id"] is None or int(owner["telegram_id"]) != int(telegram_id):
+            raise ValueError("panel is not currently owned by this invoice recipient")
+        if conn.execute(
+            "SELECT 1 FROM invoice_grant_reclassifications WHERE source_grant_sale_id = ?",
+            (source_grant_sale_id,),
+        ).fetchone():
+            raise ValueError("selected grant was already reclassified")
     cur = conn.execute(
         """
         INSERT INTO invoices
             (telegram_id, amount, description, due_at, status, created_at,
-             admin_username, traffic_gb, week_stamp, usage_gb)
-        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+             admin_username, traffic_gb, week_stamp, usage_gb, sold_gb, billing_kind,
+             source_grant_sale_id)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (telegram_id, amount, description, due_at, now, admin_username, traffic_gb,
-         week_stamp, usage_gb),
+         week_stamp, usage_gb, sold_gb, billing_kind, source_grant_sale_id),
     )
+    if billing_kind == "delivered_traffic":
+        conn.execute(
+            "INSERT INTO invoice_grant_reservations (source_grant_sale_id, invoice_id, created_at) "
+            "VALUES (?, ?, ?)",
+            (source_grant_sale_id, cur.lastrowid, now),
+        )
     return cur.lastrowid
 
 
@@ -1353,8 +1806,121 @@ def invoice_ledger_fields(invoice: "Invoice | None", grants_gb: bool) -> tuple[s
     """
     if invoice is None:
         return None, 0.0
-    gb = invoice.traffic_gb if grants_gb else (invoice.usage_gb or 0.0)
+    if grants_gb:
+        gb = invoice.traffic_gb
+    elif invoice.billing_kind == "delivered_traffic":
+        gb = invoice.sold_gb
+    elif invoice.billing_kind == "nontraffic_service":
+        gb = 0.0
+    else:
+        gb = invoice.usage_gb or 0.0
     return (invoice.admin_username or None), float(gb or 0.0)
+
+
+def invoice_revenue_class(invoice: "Invoice | None", grants_gb: bool) -> str:
+    if invoice is None:
+        return "legacy_unknown"
+    if invoice.billing_kind == "nontraffic_service":
+        return "service"
+    if grants_gb or invoice.billing_kind in ("delivered_traffic", "usage_traffic"):
+        return "traffic"
+    if invoice.usage_gb > 0:
+        return "traffic"
+    return "legacy_unknown"
+
+
+def list_unreclassified_grants(
+    username: str, *, sold_gb: float | None = None, limit: int = 50,
+) -> list[dict]:
+    """Eligible existing free grants for exact manual invoice reclassification."""
+    limit = max(1, min(int(limit), 50))
+    with _connect() as conn:
+        query = (
+            "SELECT s.id, s.username, s.gb, s.source_type, s.source_id, s.created_at "
+            "FROM sales s LEFT JOIN invoice_grant_reclassifications r "
+            "ON r.source_grant_sale_id = s.id "
+            "LEFT JOIN invoice_grant_reservations q ON q.source_grant_sale_id = s.id "
+            "JOIN admins a ON a.username = s.username AND a.telegram_id = s.telegram_id "
+            "WHERE s.username = ? AND s.method = ? AND s.gb > 0 "
+            "AND r.source_grant_sale_id IS NULL AND q.source_grant_sale_id IS NULL "
+        )
+        params: list = [username, GRANT_METHOD]
+        if sold_gb is not None:
+            if not math.isfinite(float(sold_gb)) or float(sold_gb) <= 0:
+                return []
+            query += "AND ABS(s.gb - ?) <= 0.00001 "
+            params.append(float(sold_gb))
+        query += "ORDER BY julianday(s.created_at) DESC, s.id DESC LIMIT ?"
+        params.append(limit)
+        rows = conn.execute(query, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _book_invoice_sale_conn(
+    conn: sqlite3.Connection, *, invoice, telegram_id: int | None,
+    username: str | None, gb: float, amount: int, created_at: str,
+    source_type: str, source_id: str | int, revenue_class: str,
+) -> int:
+    parent_sale_id = None
+    if invoice["billing_kind"] == "delivered_traffic":
+        grant_id = invoice["source_grant_sale_id"]
+        reservation = conn.execute(
+            "SELECT invoice_id FROM invoice_grant_reservations WHERE source_grant_sale_id = ?",
+            (grant_id,),
+        ).fetchone()
+        grant = conn.execute(
+            "SELECT telegram_id, username, gb, method FROM sales WHERE id = ?", (grant_id,)
+        ).fetchone()
+        if (not reservation or int(reservation["invoice_id"]) != int(invoice["id"])
+                or not grant or grant["method"] != GRANT_METHOD
+                or grant["username"] != username
+                or abs(float(grant["gb"]) - float(gb)) > 0.00001):
+            raise ValueError("invoice grant reservation no longer matches its source")
+        owner = conn.execute(
+            "SELECT telegram_id FROM admins WHERE username = ?", (username,)
+        ).fetchone() if _table_exists(conn, "admins") else None
+        if (not owner or owner["telegram_id"] is None
+                or int(owner["telegram_id"]) != int(invoice["telegram_id"])
+                or grant["telegram_id"] is not None
+                and int(grant["telegram_id"]) != int(invoice["telegram_id"])):
+            raise ValueError("invoice panel ownership changed after grant selection")
+        if conn.execute(
+            "SELECT 1 FROM invoice_grant_reclassifications WHERE invoice_id = ? OR source_grant_sale_id = ?",
+            (invoice["id"], grant_id),
+        ).fetchone():
+            raise ValueError("source grant has already been reclassified")
+        _record_sale_conn(
+            conn, telegram_id=telegram_id, username=username, gb=-float(gb), amount=0,
+            method=GRANT_REVERSAL_METHOD,
+            source_type="invoice_grant_reversal", source_id=str(invoice["id"]),
+            parent_sale_id=int(grant_id), created_at=created_at,
+            source_event_at=created_at, revenue_class="adjustment",
+        )
+        parent_sale_id = int(grant_id)
+    _record_sale_conn(
+        conn, telegram_id=telegram_id, username=username, gb=gb, amount=amount,
+        method="invoice", source_type=source_type, source_id=str(source_id),
+        parent_sale_id=parent_sale_id, created_at=created_at,
+        source_event_at=created_at, revenue_class=revenue_class,
+    )
+    sale = conn.execute(
+        "SELECT sale_id FROM sales_source_keys WHERE source_type = ? AND source_id = ?",
+        (source_type, str(source_id)),
+    ).fetchone()
+    if parent_sale_id is not None:
+        conn.execute(
+            "INSERT INTO invoice_grant_reclassifications "
+            "(invoice_id, source_grant_sale_id, grant_reversal_sale_id, invoice_sale_id, applied_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (invoice["id"], parent_sale_id,
+             conn.execute("SELECT sale_id FROM sales_source_keys WHERE source_type='invoice_grant_reversal' AND source_id=?",
+                          (str(invoice["id"]),)).fetchone()["sale_id"],
+             sale["sale_id"], created_at),
+        )
+        conn.execute(
+            "DELETE FROM invoice_grant_reservations WHERE invoice_id = ?", (invoice["id"],)
+        )
+    return int(sale["sale_id"])
 
 
 def get_invoice(invoice_id: int) -> Invoice | None:
@@ -1415,12 +1981,48 @@ def mark_invoice_paid(invoice_id: int) -> bool:
         return cur.rowcount == 1
 
 
+def mark_invoice_paid_and_record_sale(
+    invoice_id: int, *, telegram_id: int | None, username: str | None,
+    gb: float, amount: int, source_type: str, source_id: str | int,
+    revenue_class: str | None = None, cash_received_amount: int = 0,
+    cash_channel: str = "manual_confirmed",
+) -> bool:
+    """Mark an invoice paid and write its sale row in the same transaction."""
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        invoice = conn.execute(
+            "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+        if not invoice or invoice["status"] != "pending":
+            return False
+        conn.execute(
+            "UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status = 'pending'",
+            (now, invoice_id),
+        )
+        _book_invoice_sale_conn(
+            conn, invoice=invoice, telegram_id=telegram_id, username=username,
+            gb=gb, amount=amount, source_type=source_type, source_id=str(source_id),
+            created_at=now, revenue_class=revenue_class or invoice_revenue_class(invoice, False),
+        )
+        if cash_received_amount:
+            _record_cash_receipt_conn(
+                conn, source_type=source_type, source_id=str(source_id),
+                amount=cash_received_amount, telegram_id=telegram_id,
+                username=username, channel=cash_channel, created_at=now,
+            )
+        return True
+
+
 def cancel_invoice(invoice_id: int) -> bool:
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             "UPDATE invoices SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
             (invoice_id,),
         )
+        if cur.rowcount == 1:
+            conn.execute("DELETE FROM invoice_grant_reservations WHERE invoice_id = ?", (invoice_id,))
         return cur.rowcount == 1
 
 
@@ -1730,6 +2332,155 @@ def create_panel_request_if_unowned(
         return cur.lastrowid
 
 
+def create_wallet_panel_request_if_unowned(
+    *, telegram_id: int, panel_name: str, traffic_gb: float, receipt_path: str,
+    desired_username: str | None = None, desired_password: str | None = None,
+    bf_total: int, bf_paid_gb: float, bf_gift_gb: float, bf_list_amount: int,
+    source_id: str | int,
+) -> int | None:
+    """Debit a wallet and create a BF panel request in one idempotent tx.
+
+    The offer id is the durable identity of the callback.  A repeated callback
+    returns the already-created request without charging the wallet again.  A
+    pending request for a different offer is rejected before any debit.
+    """
+    if isinstance(bf_total, bool) or not isinstance(bf_total, int) or bf_total <= 0:
+        raise ValueError("wallet panel price must be a positive integer Toman value")
+    if not source_id or not str(source_id).strip():
+        raise ValueError("wallet panel payment requires a stable offer identity")
+    try:
+        traffic_gb = float(traffic_gb)
+        bf_paid_gb = float(bf_paid_gb)
+        bf_gift_gb = float(bf_gift_gb)
+    except (TypeError, ValueError):
+        raise ValueError("wallet panel traffic quantities are invalid") from None
+    if (not math.isfinite(traffic_gb) or traffic_gb <= 0
+            or not math.isfinite(bf_paid_gb) or bf_paid_gb <= 0
+            or not math.isfinite(bf_gift_gb) or bf_gift_gb < 0
+            or abs(bf_paid_gb + bf_gift_gb - traffic_gb) > 0.01):
+        raise ValueError("wallet panel traffic quantities are inconsistent")
+    if (isinstance(bf_list_amount, bool) or not isinstance(bf_list_amount, int)
+            or bf_list_amount < bf_total):
+        raise ValueError("wallet panel list price is invalid")
+    if (not isinstance(panel_name, str) or not isinstance(desired_username, str)
+            or not isinstance(desired_password, str)
+            or not panel_name or not desired_username or not desired_password):
+        raise ValueError("wallet panel request is missing panel credentials")
+    source_type, source_id = "bf_wallet_panel", str(source_id)
+    now = datetime.now(timezone.utc).isoformat()
+    payload = _operation_payload({
+        "telegram_id": telegram_id, "panel_name": panel_name,
+        "traffic_gb": traffic_gb, "desired_username": desired_username,
+        "password_sha256": hashlib.sha256(desired_password.encode("utf-8")).hexdigest(),
+        "bf_total": bf_total,
+        "bf_paid_gb": bf_paid_gb, "bf_gift_gb": bf_gift_gb,
+        "bf_list_amount": bf_list_amount,
+    })
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations "
+            "WHERE source_type=? AND source_id=?", (source_type, source_id)
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError("Black Friday panel offer changed")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError("incomplete Black Friday panel payment")
+            request_id = int(json.loads(operation["result"])["request_id"])
+            current = conn.execute(
+                "SELECT status FROM panel_requests WHERE id=?", (request_id,)
+            ).fetchone()
+            # A callback replay after review must not present a rejected or
+            # approved request as a fresh successful checkout.
+            return request_id if current and current["status"] in ("pending", "provisioning") else None
+
+        existing = conn.execute(
+            "SELECT id FROM panel_requests WHERE telegram_id=? "
+            "AND status IN ('pending','provisioning') LIMIT 1", (telegram_id,)
+        ).fetchone()
+        if existing:
+            return None
+        debit = conn.execute(
+            "UPDATE wallets SET balance=balance-?,updated_at=? "
+            "WHERE telegram_id=? AND balance>=?",
+            (bf_total, now, telegram_id, bf_total),
+        )
+        if debit.rowcount != 1:
+            raise ValueError("wallet balance is insufficient")
+        cur = conn.execute(
+            "INSERT INTO panel_requests "
+            "(telegram_id,panel_name,traffic_gb,receipt_path,desired_username,desired_password,"
+            "bf_total,bf_paid_gb,bf_gift_gb,bf_list_amount,paid_method) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (telegram_id, panel_name, traffic_gb, receipt_path, desired_username,
+             desired_password, bf_total, bf_paid_gb, bf_gift_gb, bf_list_amount, "wallet"),
+        )
+        result = {"request_id": int(cur.lastrowid), "wallet_balance": int(conn.execute(
+            "SELECT balance FROM wallets WHERE telegram_id=?", (telegram_id,)
+        ).fetchone()["balance"])}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result["request_id"]
+
+
+def reject_panel_request_and_refund(
+    request_id: int, reviewed_by: int, reason: str | None = None,
+) -> dict | None:
+    """Reject a pending panel request and refund a BF wallet payment atomically."""
+    now = datetime.now(timezone.utc).isoformat()
+    source_type, source_id = "panel_request_rejection", str(request_id)
+    payload = _operation_payload({"request_id": request_id, "reviewed_by": reviewed_by,
+                                  "reason": reason})
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        request = conn.execute(
+            "SELECT * FROM panel_requests WHERE id=? AND status='pending'", (request_id,)
+        ).fetchone()
+        if not request:
+            return None
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations "
+            "WHERE source_type=? AND source_id=?", (source_type, source_id)
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError("conflicting panel rejection")
+            return json.loads(operation["result"]) if operation["result"] else None
+        refunded = 0
+        if request["paid_method"] == "wallet" and request["bf_total"]:
+            refunded = int(request["bf_total"])
+            conn.execute(
+                "INSERT INTO wallets (telegram_id,balance,updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(telegram_id) DO UPDATE SET balance=balance+excluded.balance, "
+                "updated_at=excluded.updated_at",
+                (request["telegram_id"], refunded, now),
+            )
+        changed = conn.execute(
+            "UPDATE panel_requests SET status='rejected',reject_reason=?,reviewed_at=?,"
+            "reviewed_by=? WHERE id=? AND status='pending'",
+            (reason, now, reviewed_by, request_id),
+        )
+        if changed.rowcount != 1:
+            raise RuntimeError("panel request changed while rejecting and refunding")
+        wallet = conn.execute(
+            "SELECT balance FROM wallets WHERE telegram_id=?", (request["telegram_id"],)
+        ).fetchone()
+        result = {"request_id": request_id, "refunded": refunded,
+                  "wallet_balance": int(wallet["balance"]) if wallet else 0}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
 def set_panel_request_bf(
     request_id: int, *, total: int, paid_gb: float, gift_gb: float,
     list_amount: int, paid_method: str,
@@ -2030,6 +2781,7 @@ WALLET_CHARGE_METHOD = "wallet_charge"
 # Traffic the superadmin handed over without charging: part of a panel's
 # history, but not a sale.
 GRANT_METHOD = "grant"
+GRANT_REVERSAL_METHOD = "grant_reversal"
 # Black Friday purchases: real takings, kept apart from "card"/"wallet" so the
 # event can be reported on its own.
 BF_CARD_METHOD = "bf_card"
@@ -2037,10 +2789,13 @@ BF_WALLET_METHOD = "bf_wallet"
 # What a Black Friday settlement waived: a negative ledger row so profit can be
 # worked out, never takings.
 BF_DISCOUNT_METHOD = "bf_discount"
+# A debt explicitly waived by the superadmin; it reverses recognized credit
+# revenue just like an event discount, but carries no settlement payment.
+DEBT_WAIVER_METHOD = "debt_waiver"
 # Ledger entries that are payments rather than sales, kept out of the takings.
 PAYMENT_METHODS = (SETTLEMENT_METHOD, WALLET_CHARGE_METHOD)
 # Everything in the ledger that isn't takings.
-NOT_SALES = (GRANT_METHOD, *PAYMENT_METHODS, BF_DISCOUNT_METHOD)
+NOT_SALES = (GRANT_METHOD, GRANT_REVERSAL_METHOD, *PAYMENT_METHODS, BF_DISCOUNT_METHOD, DEBT_WAIVER_METHOD)
 
 
 @dataclass
@@ -2052,37 +2807,1148 @@ class Sale:
     amount: int
     method: str
     created_at: str
+    source_type: str | None = None
+    source_id: str | None = None
+    parent_sale_id: int | None = None
+    source_event_at: str | None = None
+    revenue_class: str = "legacy_unknown"
 
 
 def record_sale(
-    *, telegram_id: int | None, username: str | None, gb: float, amount: int, method: str
-) -> None:
+    *, telegram_id: int | None, username: str | None, gb: float, amount: int, method: str,
+    source_type: str | None = None, source_id: str | int | None = None,
+    parent_sale_id: int | None = None, source_event_at: str | None = None,
+    created_at: str | None = None, revenue_class: str | None = None,
+) -> bool:
+    """Append one ledger row, optionally guarded by a stable source identity.
+
+    Source IDs are exact references to durable source events. Rows without
+    them retain the historical append behavior; no value-based deduplication
+    is attempted because identical purchases can be legitimate.
+    """
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _record_sale_conn(
+            conn, telegram_id=telegram_id, username=username, gb=gb, amount=amount,
+            method=method, source_type=source_type, source_id=source_id,
+            parent_sale_id=parent_sale_id, source_event_at=source_event_at,
+            created_at=created_at, revenue_class=revenue_class,
+        )
+
+
+def _record_sale_conn(
+    conn: sqlite3.Connection, *, telegram_id: int | None, username: str | None,
+    gb: float, amount: int, method: str, source_type: str | None = None,
+    source_id: str | int | None = None, parent_sale_id: int | None = None,
+    source_event_at: str | None = None, created_at: str | None = None,
+    revenue_class: str | None = None,
+) -> bool:
+    if (source_type is None) != (source_id is None):
+        raise ValueError("source_type and source_id must be supplied together")
+    source_id = str(source_id) if source_id is not None else None
+    if revenue_class is None:
+        revenue_class = "traffic" if gb > 0 else (
+            "adjustment" if method in NOT_SALES else "legacy_unknown"
+        )
+    if revenue_class not in ("traffic", "service", "adjustment", "legacy_unknown"):
+        raise ValueError("unsupported sales revenue class")
+    now = datetime.now(timezone.utc).isoformat()
+    if source_type is not None:
+        existing = conn.execute(
+            "SELECT s.telegram_id, s.username, s.gb, s.amount, s.method, s.parent_sale_id, "
+            "s.revenue_class "
+            "FROM sales_source_keys k JOIN sales s ON s.id = k.sale_id "
+            "WHERE k.source_type = ? AND k.source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if existing:
+            requested = (telegram_id, username, gb, amount, method, parent_sale_id, revenue_class)
+            recorded = tuple(existing)
+            if recorded != requested:
+                raise ValueError(
+                    f"conflicting sales payload for source {source_type}:{source_id}"
+                )
+            return False
+    cur = conn.execute(
+        "INSERT INTO sales (telegram_id, username, gb, amount, method, created_at, "
+        "source_type, source_id, parent_sale_id, source_event_at, revenue_class) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (telegram_id, username, gb, amount, method, created_at or now, source_type,
+         source_id, parent_sale_id, source_event_at, revenue_class),
+    )
+    if source_type is not None:
+        conn.execute(
+            "INSERT INTO sales_source_keys (source_type, source_id, sale_id) VALUES (?, ?, ?)",
+            (source_type, source_id, cur.lastrowid),
+        )
+    return True
+
+
+def _record_cash_receipt_conn(
+    conn: sqlite3.Connection, *, source_type: str, source_id: str | int,
+    amount: int, telegram_id: int | None, username: str | None,
+    channel: str, created_at: str | None = None, purpose: str = "sale",
+) -> bool:
+    if not source_type or not str(source_id).strip():
+        raise ValueError("cash receipt requires a stable source identity")
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        raise ValueError("cash receipt amount must be a positive integer")
+    if channel not in ("card_receipt", "manual_confirmed"):
+        raise ValueError("unsupported cash receipt channel")
+    if purpose not in ("sale", "wallet_deposit", "settlement"):
+        raise ValueError("unsupported cash receipt purpose")
+    source_id = str(source_id)
+    existing = conn.execute(
+        "SELECT amount, telegram_id, username, channel, purpose FROM financial_cash_receipts "
+        "WHERE source_type = ? AND source_id = ?",
+        (source_type, source_id),
+    ).fetchone()
+    expected = (amount, telegram_id, username, channel, purpose)
+    if existing:
+        if tuple(existing) != expected:
+            raise ValueError(f"conflicting cash receipt for {source_type}:{source_id}")
+        return False
+    conn.execute(
+        "INSERT INTO financial_cash_receipts "
+        "(source_type, source_id, amount, telegram_id, username, channel, purpose, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (source_type, source_id, amount, telegram_id, username, channel, purpose,
+         created_at or datetime.now(timezone.utc).isoformat()),
+    )
+    return True
+
+
+def record_cash_receipt(
+    *, source_type: str, source_id: str | int, amount: int,
+    telegram_id: int | None, username: str | None, channel: str,
+    created_at: str | None = None, purpose: str = "sale",
+) -> bool:
+    """Record independently verified external money received, once."""
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _record_cash_receipt_conn(
+            conn, source_type=source_type, source_id=source_id, amount=amount,
+            telegram_id=telegram_id, username=username, channel=channel,
+            created_at=created_at, purpose=purpose,
+        )
+
+
+def list_cash_receipts_since(stamp: str) -> list[dict]:
+    with _connect() as conn:
+        if stamp:
+            rows = conn.execute(
+                "SELECT * FROM financial_cash_receipts "
+                "WHERE julianday(created_at) >= julianday(?) ORDER BY julianday(created_at), source_type, source_id",
+                (stamp,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM financial_cash_receipts "
+                "ORDER BY julianday(created_at), source_type, source_id"
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def complete_topup_purchase(
+    *, telegram_id: int, username: str, paid_gb: float, gift_gb: float = 0,
+    amount: int, method: str, source_type: str, source_id: str | int,
+    wallet_debit: bool = False, credit_debt: bool = False,
+    bf_purchase: dict | None = None, cash_received_amount: int = 0,
+    cash_channel: str = "card_receipt",
+) -> dict:
+    """Atomically grant local quota, settle its funding, and book the ledger.
+
+    The MIT Panel grant is a local `admins` update, not a remote Marzban call.
+    Keeping that update with wallet/debt and sales rows in one SQLite transaction
+    removes the crash window between provisioning and accounting. A repeated
+    exact source event returns the stored result; reusing an event ID with a
+    changed payload is rejected.
+    """
+    try:
+        paid_gb, gift_gb = float(paid_gb), float(gift_gb)
+    except (TypeError, ValueError):
+        raise ValueError("traffic quantities must be numeric") from None
+    if not (math.isfinite(paid_gb) and paid_gb > 0 and math.isfinite(gift_gb) and gift_gb >= 0):
+        raise ValueError("paid GB must be positive and gift GB nonnegative")
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        raise ValueError("sale amount must be a positive integer Toman amount")
+    if not username or not source_type or source_id is None or not str(source_id).strip():
+        raise ValueError("panel username and stable source identity are required")
+    if method not in ("wallet", "weekly", BF_CARD_METHOD, BF_WALLET_METHOD):
+        raise ValueError("unsupported local topup payment method")
+    if (wallet_debit, credit_debt) not in ((False, False), (True, False), (False, True)):
+        raise ValueError("topup funding mode is invalid")
+    if credit_debt and method != "weekly":
+        raise ValueError("credit debt is only valid for weekly sales")
+    if (method == "weekly") != credit_debt:
+        raise ValueError("weekly sales must create and record receivable debt")
+    if wallet_debit and method not in ("wallet", BF_WALLET_METHOD):
+        raise ValueError("wallet debit is only valid for wallet purchases")
+    if (method in ("wallet", BF_WALLET_METHOD)) != wallet_debit:
+        raise ValueError("wallet purchases must debit the wallet atomically")
+    if cash_received_amount:
+        if isinstance(cash_received_amount, bool) or not isinstance(cash_received_amount, int) or cash_received_amount != amount:
+            raise ValueError("cash receipt must match the full card-funded sale")
+        if method != BF_CARD_METHOD:
+            raise ValueError("only a card-funded BF sale can record cash here")
+    elif cash_channel != "card_receipt":
+        raise ValueError("cash channel requires a receipt amount")
+    if gift_gb and method not in (BF_CARD_METHOD, BF_WALLET_METHOD):
+        raise ValueError("gift traffic is only valid for Black Friday purchases")
+
+    source_id = str(source_id)
+    stamp = datetime.now(timezone.utc).isoformat()
+    payload = {
+        "telegram_id": int(telegram_id), "username": username, "paid_gb": paid_gb,
+        "gift_gb": gift_gb, "amount": amount, "method": method,
+        "wallet_debit": wallet_debit, "credit_debt": credit_debt,
+        "bf_purchase": bf_purchase, "cash_received_amount": cash_received_amount,
+        "cash_channel": cash_channel,
+    }
+    encoded = _operation_payload(payload)
+    bytes_to_grant = int((paid_gb + gift_gb) * 1024**3)
+    if bytes_to_grant <= 0 or bytes_to_grant > 2**63 - 1:
+        raise ValueError("traffic quantity exceeds the supported integer range")
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status, payload, result FROM financial_operations "
+            "WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != encoded:
+                raise ValueError(f"conflicting intent for {source_type}:{source_id}")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError(f"incomplete local topup operation {source_type}:{source_id}")
+            result = json.loads(operation["result"])
+            result["replayed"] = True
+            return result
+
+        admin = conn.execute(
+            "SELECT id, traffic, initial_traffic FROM admins "
+            "WHERE telegram_id = ? AND username = ?",
+            (telegram_id, username),
+        ).fetchone()
+        if admin is None:
+            raise ValueError("panel is not owned by this Telegram account")
+        if conn.execute(
+            "SELECT 1 FROM metered_accounts WHERE admin_id = ? AND enabled = 1 LIMIT 1",
+            (admin["id"],),
+        ).fetchone():
+            raise ValueError("metered panels cannot receive ordinary traffic purchases")
+        if credit_debt and conn.execute(
+            "SELECT 1 FROM observer_admins WHERE admin_username = ? LIMIT 1", (username,)
+        ).fetchone():
+            raise ValueError("observer panels cannot receive traffic purchases")
+
+        weekly_mode = conn.execute(
+            "SELECT enabled, mode FROM weekly_payment WHERE username = ?", (username,)
+        ).fetchone()
+        if credit_debt:
+            mode = weekly_mode
+            if not mode or not mode["enabled"] or (mode["mode"] or "delayed") != "delayed":
+                raise ValueError("delayed-payment credit is not enabled for this panel")
+        if wallet_debit:
+            wallet = conn.execute(
+                "UPDATE wallets SET balance = balance - ?, updated_at = ? "
+                "WHERE telegram_id = ? AND balance >= ?",
+                (amount, stamp, telegram_id, amount),
+            )
+            if wallet.rowcount != 1:
+                raise ValueError("wallet balance is insufficient")
+        if credit_debt:
+            conn.execute(
+                "INSERT INTO debts (username, telegram_id, amount, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(username) DO UPDATE SET amount = amount + excluded.amount, "
+                "telegram_id = excluded.telegram_id, updated_at = excluded.updated_at",
+                (username, telegram_id, amount, stamp),
+            )
+
+        conn.execute(
+            "UPDATE admins SET traffic = COALESCE(traffic, 0) + ?, "
+            "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
+            (bytes_to_grant, bytes_to_grant, admin["id"]),
+        )
+        new_traffic = int(admin["traffic"] or 0) + bytes_to_grant
+        sale_key = f"{source_id}:sale"
+        _record_sale_conn(
+            conn, telegram_id=telegram_id, username=username, gb=paid_gb, amount=amount,
+            method=method, source_type=source_type, source_id=sale_key, source_event_at=stamp,
+            created_at=stamp,
+        )
+        sale = conn.execute(
+            "SELECT sale_id AS id FROM sales_source_keys WHERE source_type = ? AND source_id = ?",
+            (source_type, sale_key),
+        ).fetchone()
+        if gift_gb > 0:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=gift_gb, amount=0,
+                method=GRANT_METHOD, source_type=source_type, source_id=f"{source_id}:gift",
+                parent_sale_id=sale["id"], source_event_at=stamp, created_at=stamp,
+            )
+        if bf_purchase:
+            expected_bf = {"paid_gb": paid_gb, "gift_gb": gift_gb, "amount": amount}
+            if any(bf_purchase.get(key) != value for key, value in expected_bf.items()):
+                raise ValueError("Black Friday purchase details do not match the topup")
+            if bf_purchase.get("kind") not in ("topup", "new_panel"):
+                raise ValueError("unsupported Black Friday purchase kind")
+            if bf_purchase.get("method") not in ("card", "wallet"):
+                raise ValueError("unsupported Black Friday purchase method")
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id, username, kind, paid_gb, gift_gb, amount, list_amount, method, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (telegram_id, username, bf_purchase["kind"], paid_gb, gift_gb, amount,
+                 int(bf_purchase["list_amount"]), bf_purchase["method"], stamp),
+            )
+        if cash_received_amount:
+            _record_cash_receipt_conn(
+                conn, source_type=source_type, source_id=source_id,
+                amount=cash_received_amount, telegram_id=telegram_id,
+                username=username, channel=cash_channel, created_at=stamp,
+            )
+
+        wallet_row = conn.execute(
+            "SELECT balance FROM wallets WHERE telegram_id = ?", (telegram_id,)
+        ).fetchone()
+        debt_row = conn.execute("SELECT amount FROM debts WHERE username = ?", (username,)).fetchone()
+        result = {
+            "new_traffic_bytes": new_traffic,
+            "wallet_balance": int(wallet_row["balance"]) if wallet_row else 0,
+            "debt": int(debt_row["amount"]) if debt_row else 0,
+            "sale_id": int(sale["id"]), "replayed": False,
+        }
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type, source_id, status, payload, result, created_at, updated_at) "
+            "VALUES (?, ?, 'completed', ?, ?, ?, ?)",
+            (source_type, source_id, encoded, json.dumps(result, sort_keys=True), stamp, stamp),
+        )
+        return result
+
+
+def grant_admin_traffic(
+    *, username: str, amount_gb: float, source_type: str, source_id: str | int,
+    actor_telegram_id: int | None = None,
+) -> dict:
+    """Grant manual traffic and record its free-volume ledger row atomically."""
+    try:
+        amount_gb = float(amount_gb)
+    except (TypeError, ValueError):
+        raise ValueError("traffic quantity must be numeric") from None
+    if not math.isfinite(amount_gb) or amount_gb <= 0:
+        raise ValueError("traffic quantity must be finite and positive")
+    if not username or not source_type or source_id is None or not str(source_id).strip():
+        raise ValueError("panel username and stable grant identity are required")
+    source_id = str(source_id)
+    bytes_to_grant = int(amount_gb * 1024**3)
+    if bytes_to_grant <= 0 or bytes_to_grant > 2**63 - 1:
+        raise ValueError("traffic quantity exceeds the supported integer range")
+    payload = _operation_payload({"username": username, "amount_gb": amount_gb,
+                                  "actor_telegram_id": actor_telegram_id})
     now = datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status, payload, result FROM financial_operations "
+            "WHERE source_type = ? AND source_id = ?", (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError(f"conflicting grant intent for {source_type}:{source_id}")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError(f"incomplete local grant {source_type}:{source_id}")
+            result = json.loads(operation["result"])
+            result["replayed"] = True
+            return result
+        admin = conn.execute(
+            "SELECT id, telegram_id, traffic FROM admins WHERE username = ?", (username,)
+        ).fetchone()
+        if not admin:
+            raise ValueError("panel does not exist")
+        if int(admin["traffic"] or 0) + bytes_to_grant > 2**63 - 1:
+            raise ValueError("traffic quantity exceeds the supported integer range")
         conn.execute(
-            "INSERT INTO sales (telegram_id, username, gb, amount, method, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (telegram_id, username, gb, amount, method, now),
+            "UPDATE admins SET traffic = COALESCE(traffic, 0) + ?, "
+            "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
+            (bytes_to_grant, bytes_to_grant, admin["id"]),
         )
+        _record_sale_conn(
+            conn, telegram_id=admin["telegram_id"], username=username, gb=amount_gb,
+            amount=0, method=GRANT_METHOD, source_type=source_type,
+            source_id=source_id, created_at=now, source_event_at=now,
+            revenue_class="adjustment",
+        )
+        result = {"new_traffic_bytes": int(admin["traffic"] or 0) + bytes_to_grant,
+                  "telegram_id": admin["telegram_id"],
+                  "replayed": False}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type, source_id, status, payload, result, created_at, updated_at) "
+            "VALUES (?, ?, 'completed', ?, ?, ?, ?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
+def grant_wallet_balance(
+    telegram_id: int, amount: int, *, source_type: str,
+    source_id: str | int, actor_telegram_id: int,
+) -> dict:
+    """Apply an administrative wallet credit with its nonrevenue ledger row."""
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        raise ValueError("wallet credit must be a positive integer Toman amount")
+    if not source_type or source_id is None or not str(source_id).strip():
+        raise ValueError("wallet credit requires a stable source identity")
+    source_id = str(source_id)
+    now = datetime.now(timezone.utc).isoformat()
+    payload = _operation_payload({"telegram_id": telegram_id, "amount": amount,
+                                  "actor_telegram_id": actor_telegram_id})
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations WHERE source_type=? AND source_id=?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError(f"conflicting wallet credit intent {source_type}:{source_id}")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError("incomplete administrative wallet credit")
+            result = json.loads(operation["result"])
+            result["replayed"] = True
+            return result
+        conn.execute(
+            "INSERT INTO wallets (telegram_id,balance,updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(telegram_id) DO UPDATE SET balance=balance+excluded.balance, "
+            "updated_at=excluded.updated_at",
+            (telegram_id, amount, now),
+        )
+        _record_sale_conn(
+            conn, telegram_id=telegram_id, username=None, gb=0, amount=amount,
+            method=WALLET_CHARGE_METHOD, source_type=source_type,
+            source_id=source_id, created_at=now, source_event_at=now,
+            revenue_class="adjustment",
+        )
+        result = {"wallet_balance": int(conn.execute(
+            "SELECT balance FROM wallets WHERE telegram_id=?", (telegram_id,)
+        ).fetchone()["balance"]), "replayed": False}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
+def record_sales_batch(rows: list[dict]) -> int:
+    """Append related ledger rows in one SQLite transaction.
+
+    If any source conflicts or an insert fails, the whole batch rolls back.
+    """
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return sum(_record_sale_conn(conn, **row) for row in rows)
+
+
+def _operation_payload(payload: dict | None) -> str:
+    return json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
+
+
+def claim_financial_operation(
+    source_type: str, source_id: str | int, *, payload: dict | None = None
+) -> bool:
+    """Durably claim one external financial operation before side effects."""
+    now = datetime.now(timezone.utc).isoformat()
+    encoded = _operation_payload(payload)
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO financial_operations "
+            "(source_type, source_id, status, payload, created_at, updated_at) "
+            "VALUES (?, ?, 'pending', ?, ?, ?)",
+            (source_type, str(source_id), encoded, now, now),
+        )
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                "SELECT payload FROM financial_operations WHERE source_type = ? AND source_id = ?",
+                (source_type, str(source_id)),
+            ).fetchone()
+            if existing and existing["payload"] != encoded:
+                raise ValueError(f"conflicting intent for {source_type}:{source_id}")
+        return cur.rowcount == 1
+
+
+def list_pending_financial_operations() -> list[dict]:
+    """Read-only recovery queue; pending means external outcome is uncertain."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT source_type, source_id, payload, created_at, updated_at "
+            "FROM financial_operations WHERE status = 'pending' ORDER BY created_at"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def finish_financial_operation(
+    source_type: str, source_id: str | int, *, status: str = "completed"
+) -> bool:
+    if status not in ("completed", "failed"):
+        raise ValueError("financial operation status must be completed or failed")
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE financial_operations SET status = ?, updated_at = ? "
+            "WHERE source_type = ? AND source_id = ? AND status = 'pending'",
+            (status, now, source_type, str(source_id)),
+        )
+        return cur.rowcount == 1
+
+
+def finalize_sale_operation(
+    *, telegram_id: int | None, username: str | None, gb: float, amount: int, method: str,
+    source_type: str, source_id: str | int, revenue_class: str | None = None,
+    expected_payload: dict | None = None,
+) -> bool:
+    """Atomically append the sale row and complete its claimed operation."""
+    source_id = str(source_id)
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status, payload FROM financial_operations WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if not operation or operation["status"] != "pending":
+            raise ValueError("financial operation is not pending")
+        if expected_payload is not None and operation["payload"] != _operation_payload(expected_payload):
+            raise ValueError(f"conflicting intent for {source_type}:{source_id}")
+        inserted = _record_sale_conn(
+            conn, telegram_id=telegram_id, username=username, gb=gb, amount=amount,
+            method=method, source_type=source_type, source_id=source_id,
+            created_at=now, source_event_at=now, revenue_class=revenue_class,
+        )
+        conn.execute(
+            "UPDATE financial_operations SET status = 'completed', updated_at = ? "
+            "WHERE source_type = ? AND source_id = ? AND status = 'pending'",
+            (now, source_type, source_id),
+        )
+        return inserted
+
+
+def finalize_sales_operation(
+    source_type: str, source_id: str | int, rows: list[dict], *,
+    expected_payload: dict, bf_purchase: dict | None = None,
+    result: dict | None = None, cash_received_amount: int = 0,
+    cash_channel: str = "card_receipt",
+) -> tuple[int, bool]:
+    """Finalize externally provisioned, related ledger rows atomically.
+
+    The operation must have been claimed with the same immutable payload. All
+    ledger rows, optional BF stats, and operation completion share one SQLite
+    transaction, so a retry cannot leave only half of a paid/gift pair.
+    """
+    if not rows:
+        raise ValueError("at least one ledger row is required")
+    source_id = str(source_id)
+    encoded = _operation_payload(expected_payload)
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status, payload FROM financial_operations "
+            "WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if not operation or operation["status"] != "pending":
+            raise ValueError("financial operation is not pending")
+        if operation["payload"] != encoded:
+            raise ValueError(f"conflicting intent for {source_type}:{source_id}")
+        inserted = 0
+        for row in rows:
+            prepared = dict(row)
+            if prepared.get("method") == GRANT_METHOD and prepared.get("parent_sale_id") is None:
+                grant_source = str(prepared.get("source_id", ""))
+                if grant_source.endswith(":gift"):
+                    paid_source = grant_source[:-5] + ":sale"
+                    parent = conn.execute(
+                        "SELECT sale_id FROM sales_source_keys "
+                        "WHERE source_type = ? AND source_id = ?",
+                        (prepared.get("source_type"), paid_source),
+                    ).fetchone()
+                    if parent:
+                        prepared["parent_sale_id"] = parent["sale_id"]
+            inserted += _record_sale_conn(conn, **prepared)
+        if bf_purchase:
+            required = {"kind", "paid_gb", "gift_gb", "amount", "list_amount", "method"}
+            if not required.issubset(bf_purchase):
+                raise ValueError("Black Friday purchase metadata is incomplete")
+            if bf_purchase["kind"] not in ("topup", "new_panel"):
+                raise ValueError("unsupported Black Friday purchase kind")
+            if bf_purchase["method"] not in ("card", "wallet"):
+                raise ValueError("unsupported Black Friday purchase method")
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id, username, kind, paid_gb, gift_gb, amount, list_amount, method, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (expected_payload.get("telegram_id"), expected_payload.get("username"),
+                 bf_purchase["kind"], bf_purchase["paid_gb"], bf_purchase["gift_gb"],
+                 bf_purchase["amount"], bf_purchase["list_amount"], bf_purchase["method"], now),
+            )
+        if cash_received_amount:
+            _record_cash_receipt_conn(
+                conn, source_type=source_type, source_id=f"{source_id}:cash",
+                amount=cash_received_amount,
+                telegram_id=expected_payload.get("telegram_id"),
+                username=expected_payload.get("username"),
+                channel=cash_channel, created_at=now,
+            )
+        conn.execute(
+            "UPDATE financial_operations SET status = 'completed', result = ?, updated_at = ? "
+            "WHERE source_type = ? AND source_id = ? AND status = 'pending'",
+            (_operation_payload(result), now, source_type, source_id),
+        )
+        return inserted, True
+
+
+def settle_weekly_debt(
+    *, telegram_id: int | None, username: str, payment_amount: int,
+    source_type: str, source_id: str | int, cash_received_amount: int = 0,
+    cash_channel: str = "card_receipt", request_id: int | None = None,
+    reviewer_id: int | None = None,
+) -> tuple[int, int, int]:
+    """Apply a payment to weekly debt and ledger it in one transaction.
+
+    Returns (remaining debt, amount collected against debt, wallet excess).
+    A repeated stable source ID is a no-op, while a new legitimate partial
+    payment has a distinct ID.
+    """
+    source_id = str(source_id)
+    if not source_type or not source_id.strip() or not username:
+        raise ValueError("stable settlement identity and username are required")
+    if isinstance(payment_amount, bool) or not isinstance(payment_amount, int) or payment_amount < 0:
+        raise ValueError("payment amount must be a nonnegative integer")
+    if cash_received_amount:
+        if isinstance(cash_received_amount, bool) or not isinstance(cash_received_amount, int) or cash_received_amount <= 0:
+            raise ValueError("cash receipt amount must be a positive integer")
+        if cash_received_amount != payment_amount:
+            raise ValueError("cash receipt must match the full settlement payment")
+    elif cash_channel != "card_receipt":
+        raise ValueError("cash channel requires a receipt amount")
+    now = datetime.now(timezone.utc).isoformat()
+    encoded = _operation_payload({
+        "telegram_id": telegram_id, "username": username,
+        "payment_amount": payment_amount,
+        "cash_received_amount": cash_received_amount, "cash_channel": cash_channel,
+        "request_id": request_id, "reviewer_id": reviewer_id,
+    })
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status, payload, result FROM financial_operations "
+            "WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != encoded:
+                raise ValueError(f"conflicting settlement intent for {source_type}:{source_id}")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError(f"incomplete settlement operation {source_type}:{source_id}")
+            saved = json.loads(operation["result"])
+            return (int(saved["remaining"]), int(saved["applied"]), int(saved["excess"]))
+        request = None
+        if request_id is not None:
+            request = conn.execute(
+                "SELECT * FROM topup_requests WHERE id=? AND status='pending' AND kind='settlement'",
+                (request_id,),
+            ).fetchone()
+            if (not request or request["admin_username"] != username
+                    or request["admin_telegram_id"] != telegram_id
+                    or request["toman_amount"] != payment_amount):
+                raise ValueError("settlement receipt no longer matches the pending debt payment")
+        row = conn.execute("SELECT amount FROM debts WHERE username = ?", (username,)).fetchone()
+        owed = int(row["amount"]) if row else 0
+        applied = min(payment_amount, owed)
+        excess = payment_amount - applied
+        if applied:
+            conn.execute(
+                "UPDATE debts SET amount = amount - ?, updated_at = ? WHERE username = ?",
+                (applied, now, username),
+            )
+            conn.execute(
+                "UPDATE debts SET overdue_since = NULL WHERE username = ? AND amount <= 0",
+                (username,),
+            )
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=applied,
+                method=SETTLEMENT_METHOD, source_type=source_type, source_id=source_id,
+                created_at=now,
+            )
+        if excess and telegram_id is None:
+            raise ValueError("Telegram account is required to credit payment excess")
+        if excess and telegram_id is not None:
+            conn.execute(
+                "INSERT INTO wallets (telegram_id, balance, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(telegram_id) DO UPDATE SET balance = balance + excluded.balance, "
+                "updated_at = excluded.updated_at",
+                (telegram_id, excess, now),
+            )
+        if cash_received_amount:
+            _record_cash_receipt_conn(
+                conn, source_type=source_type, source_id=source_id,
+                amount=cash_received_amount, telegram_id=telegram_id,
+                username=username, channel=cash_channel, created_at=now,
+                purpose="settlement" if source_type in ("settlement_request", "manual_weekly_payment") else "sale",
+            )
+        if request_id is not None:
+            conn.execute(
+                "UPDATE topup_requests SET status='approved', reviewed_by=?, reviewed_at=? "
+                "WHERE id=? AND status='pending'",
+                (reviewer_id, now, request_id),
+            )
+        remaining_row = conn.execute(
+            "SELECT amount FROM debts WHERE username = ?", (username,)
+        ).fetchone()
+        remaining = int(remaining_row["amount"]) if remaining_row else 0
+        result = {"remaining": remaining, "applied": applied, "excess": excess}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type, source_id, status, payload, result, created_at, updated_at) "
+            "VALUES (?, ?, 'completed', ?, ?, ?, ?)",
+            (source_type, source_id, encoded, json.dumps(result, sort_keys=True), now, now),
+        )
+        return (remaining, applied, excess)
+
+
+def settle_black_friday_debt(
+    *, telegram_id: int, username: str, paid: int, credit: int, method: str,
+    source_type: str, source_id: str | int, cash_received_amount: int = 0,
+    request_id: int | None = None, reviewer_id: int | None = None,
+) -> dict:
+    """Atomically settle BF-priced debt, wallet excess, discount and receipt."""
+    if method not in ("card", "wallet"):
+        raise ValueError("unsupported Black Friday settlement method")
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (paid, credit)):
+        raise ValueError("settlement amounts must be nonnegative integer Toman values")
+    if paid <= 0 or not username or not source_type or source_id is None or not str(source_id).strip():
+        raise ValueError("settlement amount and stable source identity are required")
+    if cash_received_amount:
+        if method != "card" or cash_received_amount != paid:
+            raise ValueError("cash receipt must match a card settlement payment")
+    source_id = str(source_id)
+    now = datetime.now(timezone.utc).isoformat()
+    payload = _operation_payload({
+        "telegram_id": telegram_id, "username": username, "paid": paid,
+        "credit": credit, "method": method, "cash_received_amount": cash_received_amount,
+        "request_id": request_id, "reviewer_id": reviewer_id,
+    })
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations WHERE source_type=? AND source_id=?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError(f"conflicting Black Friday settlement {source_type}:{source_id}")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError("incomplete Black Friday settlement")
+            return json.loads(operation["result"])
+        if request_id is not None:
+            request = conn.execute(
+                "SELECT * FROM topup_requests WHERE id=? AND status='pending' AND kind='bf_settlement'",
+                (request_id,),
+            ).fetchone()
+            if (not request or request["admin_username"] != username
+                    or request["admin_telegram_id"] != telegram_id
+                    or request["toman_amount"] != paid):
+                raise ValueError("Black Friday receipt no longer matches its debt payment")
+            if request["bf_credit_amount"] is not None and int(request["bf_credit_amount"]) != credit:
+                raise ValueError("Black Friday receipt credit does not match the approved quote")
+        debt = conn.execute("SELECT amount FROM debts WHERE username=?", (username,)).fetchone()
+        owed = int(debt["amount"]) if debt else 0
+        credit = credit if credit > 0 else paid
+        cancelled = min(owed, credit)
+        applied = paid if cancelled >= credit else min(paid, math.ceil(cancelled * paid / credit))
+        excess = paid - applied
+        discount = max(0, cancelled - applied)
+        remaining = owed - cancelled
+        if debt and cancelled:
+            conn.execute(
+                "UPDATE debts SET amount=?, overdue_since=CASE WHEN ?=0 THEN NULL ELSE overdue_since END, "
+                "updated_at=? WHERE username=?",
+                (remaining, remaining, now, username),
+            )
+        if excess:
+            conn.execute(
+                "INSERT INTO wallets (telegram_id,balance,updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(telegram_id) DO UPDATE SET balance=balance+excluded.balance, "
+                "updated_at=excluded.updated_at",
+                (telegram_id, excess, now),
+            )
+        if applied:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=applied,
+                method=SETTLEMENT_METHOD, source_type=source_type,
+                source_id=f"{source_id}:settlement", created_at=now,
+                source_event_at=now, revenue_class="adjustment",
+            )
+        if discount:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=-discount,
+                method=BF_DISCOUNT_METHOD, source_type=source_type,
+                source_id=f"{source_id}:discount", created_at=now,
+                source_event_at=now, revenue_class="adjustment",
+            )
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id,username,kind,paid_gb,gift_gb,amount,list_amount,method,created_at) "
+                "VALUES (?,?,'settlement',0,0,?,?,?,?)",
+                (telegram_id, username, applied, cancelled, method, now),
+            )
+        if cash_received_amount:
+            _record_cash_receipt_conn(
+                conn, source_type=source_type, source_id=f"{source_id}:cash",
+                amount=cash_received_amount, telegram_id=telegram_id,
+                username=username, channel="card_receipt", created_at=now,
+                purpose="settlement",
+            )
+        if request_id is not None:
+            conn.execute(
+                "UPDATE topup_requests SET status='approved',reviewed_by=?,reviewed_at=? "
+                "WHERE id=? AND status='pending'",
+                (reviewer_id, now, request_id),
+            )
+        result = {"cancelled": cancelled, "applied": applied, "excess": excess,
+                  "remaining": remaining, "discount": discount}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
+def drain_wallet_into_weekly_debt(telegram_id: int, username: str) -> dict | None:
+    """Atomically transfer available wallet balance to one weekly receivable."""
+    now = datetime.now(timezone.utc).isoformat()
+    source_type = "auto_wallet_debt_drain"
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        wallet = conn.execute(
+            "SELECT balance,updated_at FROM wallets WHERE telegram_id=?", (telegram_id,)
+        ).fetchone()
+        debt = conn.execute(
+            "SELECT amount,updated_at FROM debts WHERE username=? AND telegram_id=?",
+            (username, telegram_id),
+        ).fetchone()
+        if not wallet or not debt:
+            return None
+        balance, owed = int(wallet["balance"]), int(debt["amount"])
+        paid = min(balance, owed)
+        if paid <= 0:
+            return None
+        source_id = f"{username}:{wallet['updated_at']}:{debt['updated_at']}"
+        payload = _operation_payload({
+            "telegram_id": telegram_id, "username": username,
+            "wallet_balance": balance, "debt": owed, "paid": paid,
+        })
+        existing = conn.execute(
+            "SELECT status,payload,result FROM financial_operations WHERE source_type=? AND source_id=?",
+            (source_type, source_id),
+        ).fetchone()
+        if existing:
+            if existing["payload"] != payload:
+                raise ValueError("wallet/debt state changed for a drain source")
+            return json.loads(existing["result"])
+        conn.execute(
+            "UPDATE wallets SET balance=balance-?,updated_at=? WHERE telegram_id=? AND balance>=?",
+            (paid, now, telegram_id, paid),
+        )
+        remaining = owed - paid
+        conn.execute(
+            "UPDATE debts SET amount=?,overdue_since=CASE WHEN ?=0 THEN NULL ELSE overdue_since END, "
+            "updated_at=? WHERE username=?",
+            (remaining, remaining, now, username),
+        )
+        _record_sale_conn(
+            conn, telegram_id=telegram_id, username=username, gb=0, amount=paid,
+            method=SETTLEMENT_METHOD, source_type=source_type,
+            source_id=f"{source_id}:settlement", created_at=now,
+            source_event_at=now, revenue_class="adjustment",
+        )
+        result = {"username": username, "paid": paid, "remaining": remaining}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
+def settle_black_friday_wallet_debt(
+    *, telegram_id: int, username: str, paid: int, credit: int,
+    source_id: str | int,
+) -> dict:
+    """Debit a BF wallet payment and apply debt discount atomically."""
+    if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (paid, credit)):
+        raise ValueError("wallet debt payment and quote must be positive integer Toman values")
+    if not username or source_id is None or not str(source_id).strip():
+        raise ValueError("stable wallet settlement identity is required")
+    source_type, source_id = "bf_wallet_settlement", str(source_id)
+    now = datetime.now(timezone.utc).isoformat()
+    payload = _operation_payload({"telegram_id": telegram_id, "username": username,
+                                  "paid": paid, "credit": credit})
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations WHERE source_type=? AND source_id=?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError("Black Friday wallet debt offer changed")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError("incomplete Black Friday wallet settlement")
+            result = json.loads(operation["result"])
+            result["replayed"] = True
+            return result
+        wallet = conn.execute(
+            "UPDATE wallets SET balance=balance-?,updated_at=? WHERE telegram_id=? AND balance>=?",
+            (paid, now, telegram_id, paid),
+        )
+        if wallet.rowcount != 1:
+            raise ValueError("wallet balance is insufficient")
+        debt = conn.execute("SELECT amount FROM debts WHERE username=?", (username,)).fetchone()
+        owed = int(debt["amount"]) if debt else 0
+        cancelled = min(owed, credit)
+        applied = paid if cancelled >= credit else min(paid, math.ceil(cancelled * paid / credit))
+        excess = paid - applied
+        discount = max(0, cancelled - applied)
+        remaining = owed - cancelled
+        if debt and cancelled:
+            conn.execute(
+                "UPDATE debts SET amount=?,overdue_since=CASE WHEN ?=0 THEN NULL ELSE overdue_since END, "
+                "updated_at=? WHERE username=?",
+                (remaining, remaining, now, username),
+            )
+        if excess:
+            conn.execute(
+                "UPDATE wallets SET balance=balance+?,updated_at=? WHERE telegram_id=?",
+                (excess, now, telegram_id),
+            )
+        if applied:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=applied,
+                method=SETTLEMENT_METHOD, source_type=source_type,
+                source_id=f"{source_id}:settlement", created_at=now,
+                source_event_at=now, revenue_class="adjustment",
+            )
+        if discount:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=-discount,
+                method=BF_DISCOUNT_METHOD, source_type=source_type,
+                source_id=f"{source_id}:discount", created_at=now,
+                source_event_at=now, revenue_class="adjustment",
+            )
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id,username,kind,paid_gb,gift_gb,amount,list_amount,method,created_at) "
+                "VALUES (?,?,'settlement',0,0,?,?, 'wallet',?)",
+                (telegram_id, username, applied, cancelled, now),
+            )
+        result = {"cancelled": cancelled, "applied": applied, "excess": excess,
+                  "remaining": remaining, "discount": discount,
+                  "wallet_balance": int(conn.execute(
+                      "SELECT balance FROM wallets WHERE telegram_id=?", (telegram_id,)
+                  ).fetchone()["balance"]), "replayed": False}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
+def drain_wallet_into_black_friday_debt(
+    *, telegram_id: int, username: str, original: int, needed: int,
+) -> dict | None:
+    """Drain a wallet into an event-priced debt with one local transaction."""
+    if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (original, needed)):
+        raise ValueError("Black Friday debt quote must be positive integer Toman values")
+    now = datetime.now(timezone.utc).isoformat()
+    source_type = "auto_bf_wallet_debt_drain"
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        wallet = conn.execute(
+            "SELECT balance,updated_at FROM wallets WHERE telegram_id=?", (telegram_id,)
+        ).fetchone()
+        debt = conn.execute(
+            "SELECT amount,updated_at FROM debts WHERE username=? AND telegram_id=?",
+            (username, telegram_id),
+        ).fetchone()
+        if not wallet or not debt:
+            return None
+        balance, owed = int(wallet["balance"]), int(debt["amount"])
+        paid = min(balance, needed)
+        if paid <= 0 or owed <= 0:
+            return None
+        source_id = f"{username}:{wallet['updated_at']}:{debt['updated_at']}:{original}:{needed}"
+        payload = _operation_payload({
+            "telegram_id": telegram_id, "username": username,
+            "wallet_balance": balance, "debt": owed,
+            "original": original, "needed": needed, "paid": paid,
+        })
+        operation = conn.execute(
+            "SELECT status,payload,result FROM financial_operations WHERE source_type=? AND source_id=?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != payload:
+                raise ValueError("Black Friday wallet/debt drain source changed")
+            return json.loads(operation["result"])
+        credit = original if paid >= needed else min(original, math.ceil(paid * original / needed))
+        cancelled = min(owed, credit)
+        applied = paid if cancelled >= credit else min(paid, math.ceil(cancelled * paid / credit))
+        excess = paid - applied
+        discount = max(0, cancelled - applied)
+        remaining = owed - cancelled
+        conn.execute(
+            "UPDATE wallets SET balance=balance-?,updated_at=? WHERE telegram_id=? AND balance>=?",
+            (paid, now, telegram_id, paid),
+        )
+        if debt and cancelled:
+            conn.execute(
+                "UPDATE debts SET amount=?,overdue_since=CASE WHEN ?=0 THEN NULL ELSE overdue_since END, "
+                "updated_at=? WHERE username=?",
+                (remaining, remaining, now, username),
+            )
+        if excess:
+            conn.execute(
+                "UPDATE wallets SET balance=balance+?,updated_at=? WHERE telegram_id=?",
+                (excess, now, telegram_id),
+            )
+        if applied:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=applied,
+                method=SETTLEMENT_METHOD, source_type=source_type,
+                source_id=f"{source_id}:settlement", created_at=now,
+                source_event_at=now, revenue_class="adjustment",
+            )
+        if discount:
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=-discount,
+                method=BF_DISCOUNT_METHOD, source_type=source_type,
+                source_id=f"{source_id}:discount", created_at=now,
+                source_event_at=now, revenue_class="adjustment",
+            )
+            conn.execute(
+                "INSERT INTO black_friday_purchases "
+                "(telegram_id,username,kind,paid_gb,gift_gb,amount,list_amount,method,created_at) "
+                "VALUES (?,?,'settlement',0,0,?,?, 'wallet',?)",
+                (telegram_id, username, applied, cancelled, now),
+            )
+        result = {"username": username, "paid": applied, "remaining": remaining,
+                  "cancelled": cancelled, "discount": discount, "excess": excess}
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type,source_id,status,payload,result,created_at,updated_at) "
+            "VALUES (?,?,'completed',?,?,?,?)",
+            (source_type, source_id, payload, json.dumps(result, sort_keys=True), now, now),
+        )
+        return result
+
+
+def waive_weekly_debt(
+    *, telegram_id: int | None, username: str, source_type: str, source_id: str | int
+) -> int:
+    """Write off a weekly debt and reverse its recognized revenue atomically."""
+    source_id = str(source_id)
+    if not source_type or not source_id.strip() or not username:
+        raise ValueError("stable waiver identity and username are required")
+    now = datetime.now(timezone.utc).isoformat()
+    encoded = _operation_payload({"telegram_id": telegram_id, "username": username})
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        operation = conn.execute(
+            "SELECT status, payload, result FROM financial_operations "
+            "WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if operation:
+            if operation["payload"] != encoded:
+                raise ValueError(f"conflicting waiver intent for {source_type}:{source_id}")
+            if operation["status"] != "completed" or not operation["result"]:
+                raise RuntimeError(f"incomplete waiver operation {source_type}:{source_id}")
+            return int(json.loads(operation["result"]).get("waived", 0))
+        existing = conn.execute(
+            "SELECT 1 FROM sales_source_keys WHERE source_type = ? AND source_id = ?",
+            (source_type, source_id),
+        ).fetchone()
+        if existing:
+            raise ValueError(f"source key already belongs to a different waiver event")
+        row = conn.execute("SELECT amount FROM debts WHERE username = ?", (username,)).fetchone()
+        waived = int(row["amount"]) if row else 0
+        if waived > 0:
+            conn.execute(
+                "UPDATE debts SET amount = 0, overdue_since = NULL, updated_at = ? WHERE username = ?",
+                (now, username),
+            )
+            _record_sale_conn(
+                conn, telegram_id=telegram_id, username=username, gb=0, amount=-waived,
+                method=DEBT_WAIVER_METHOD, source_type=source_type, source_id=source_id,
+                created_at=now,
+            )
+        conn.execute(
+            "INSERT INTO financial_operations "
+            "(source_type, source_id, status, payload, result, created_at, updated_at) "
+            "VALUES (?, ?, 'completed', ?, ?, ?, ?)",
+            (source_type, source_id, encoded, json.dumps({"waived": waived}), now, now),
+        )
+        return waived
 
 
 def list_sales_since(stamp: str) -> list[Sale]:
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM sales WHERE created_at >= ? ORDER BY created_at", (stamp,)
-        ).fetchall()
+        # Historical rows may use SQLite's naive UTC form
+        # (YYYY-MM-DD HH:MM:SS), while current rows and the caller's boundary
+        # use ISO-8601 with a T/offset. Comparing those TEXT values lexically
+        # can drop rows at the same boundary date. julianday normalizes both
+        # forms and interprets offset-free SQLite datetimes as UTC. The empty
+        # string is the established "all history" sentinel used by overview.
+        if stamp:
+            rows = conn.execute(
+                "SELECT * FROM sales WHERE julianday(created_at) >= julianday(?) "
+                "ORDER BY julianday(created_at), id",
+                (stamp,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM sales ORDER BY julianday(created_at), id"
+            ).fetchall()
         return [Sale(**dict(r)) for r in rows]
 
 
-def list_weekly_sales_for(username: str, limit: int = 1000) -> list[Sale]:
+def list_weekly_sales_for(username: str, limit: int | None = 1000) -> list[Sale]:
     """One panel's delayed-credit purchases, newest first. A weekly debt is
     made of exactly these, so they tell what each toman of it was priced at."""
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM sales WHERE username = ? AND method = 'weekly' "
-            "ORDER BY created_at DESC, id DESC LIMIT ?",
-            (username, limit),
-        ).fetchall()
+        if limit is None:
+            rows = conn.execute(
+                "SELECT * FROM sales WHERE username = ? AND method = 'weekly' "
+                "ORDER BY created_at DESC, id DESC", (username,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM sales WHERE username = ? AND method = 'weekly' "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (username, limit),
+            ).fetchall()
         return [Sale(**dict(r)) for r in rows]
 
 
@@ -2153,26 +4019,61 @@ def backfill_sales_from_requests() -> int:
     recorded them — so the report only counts those from here on.
     """
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         if conn.execute(
             "SELECT 1 FROM bot_settings WHERE key = 'sales_backfilled'"
         ).fetchone():
             return 0
+        # If a pre-existing ledger row has no durable source identity, it is
+        # impossible to tell whether an approved receipt is already present
+        # without guessing by amount/name/date. Leave the one-time marker
+        # unset and require an auditable review rather than risking duplicate
+        # historical revenue.
+        if conn.execute(
+            "SELECT 1 FROM sales WHERE source_type IS NULL OR source_id IS NULL LIMIT 1"
+        ).fetchone():
+            logging.getLogger(__name__).warning(
+                "sales backfill skipped: ledger has source-less rows; "
+                "review approved receipts before backfilling"
+            )
+            return 0
         rows = conn.execute(
-            "SELECT admin_telegram_id, admin_username, requested_gb, toman_amount, "
+            "SELECT id, admin_telegram_id, admin_username, requested_gb, toman_amount, "
             "COALESCE(reviewed_at, created_at) AS at FROM topup_requests "
             "WHERE status = 'approved' AND kind = 'topup'"
         ).fetchall()
-        conn.executemany(
-            "INSERT INTO sales (telegram_id, username, gb, amount, method, created_at) "
-            "VALUES (?, ?, ?, ?, 'card', ?)",
-            [
-                (r["admin_telegram_id"], r["admin_username"], r["requested_gb"],
-                 r["toman_amount"], r["at"])
-                for r in rows
-            ],
-        )
+        inserted = 0
+        for row in rows:
+            existing = conn.execute(
+                "SELECT s.telegram_id, s.username, s.gb, s.amount, s.method "
+                "FROM sales_source_keys k JOIN sales s ON s.id = k.sale_id "
+                "WHERE k.source_type = 'topup_request' AND k.source_id = ?",
+                (str(row["id"]),),
+            ).fetchone()
+            expected = (
+                row["admin_telegram_id"], row["admin_username"], row["requested_gb"],
+                row["toman_amount"], "card",
+            )
+            if existing:
+                if tuple(existing) != expected:
+                    raise ValueError(
+                        f"conflicting sales payload for topup request {row['id']}"
+                    )
+                continue
+            cur = conn.execute(
+                "INSERT INTO sales (telegram_id, username, gb, amount, method, created_at, "
+                "source_type, source_id) VALUES (?, ?, ?, ?, 'card', ?, 'topup_request', ?)",
+                (row["admin_telegram_id"], row["admin_username"], row["requested_gb"],
+                 row["toman_amount"], row["at"], str(row["id"])),
+            )
+            conn.execute(
+                "INSERT INTO sales_source_keys (source_type, source_id, sale_id) "
+                "VALUES ('topup_request', ?, ?)",
+                (str(row["id"]), cur.lastrowid),
+            )
+            inserted += 1
         conn.execute("INSERT INTO bot_settings (key, value) VALUES ('sales_backfilled', '1')")
-        return len(rows)
+        return inserted
 
 
 # ---------------------------------------------------------------------------

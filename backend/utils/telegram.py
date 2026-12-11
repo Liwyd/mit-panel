@@ -2,9 +2,11 @@
 
 import os
 import datetime
+from pathlib import Path
 
 import httpx
 
+from backend.utils.backup import create_consistent_sqlite_backup
 from backend.utils.settings_store import get_settings
 
 DB_PATH = os.path.join(os.environ.get("MITPANEL_DATA_DIR", "/app/data"), "mitpanel.db")
@@ -23,8 +25,10 @@ async def send_backup_to_telegram(settings: dict | None = None):
 
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     url = f"https://api.telegram.org/bot{token}/sendDocument"
+    backup_path = None
     try:
-        with open(DB_PATH, "rb") as db_file:
+        backup_path = create_consistent_sqlite_backup(DB_PATH)
+        with open(backup_path, "rb") as db_file:
             files = {
                 "document": (f"mitpanel-{stamp}.db", db_file, "application/octet-stream")
             }
@@ -37,6 +41,12 @@ async def send_backup_to_telegram(settings: dict | None = None):
 
         if resp.status_code == 200 and resp.json().get("ok"):
             return True, "Backup sent to Telegram"
-        return False, f"Telegram API error ({resp.status_code}): {resp.text[:200]}"
-    except Exception as exc:
-        return False, f"Failed to send backup: {exc}"
+        return False, f"Telegram API error ({resp.status_code})"
+    except Exception:
+        return False, "Failed to create or send backup"
+    finally:
+        if backup_path is not None:
+            try:
+                Path(backup_path).unlink()
+            except FileNotFoundError:
+                pass

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Query, status, UploadFile, File, Form
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, FileResponse
+from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 import os
 
@@ -26,7 +27,7 @@ from backend.db.engin import get_db
 from backend.services import create_new_panel, update_a_panel
 from backend.services.marzban.api import APIService as MarzbanAPI
 from backend.utils.logger import logger, get_10_logs
-from backend.utils.backup import restore_database
+from backend.utils.backup import create_consistent_sqlite_backup, restore_database
 from backend.auth.auth import get_current_superadmin
 from backend.utils.system import get_system_info
 from backend.utils.marzban_overview import PERIODS, build_marzban_overview
@@ -43,6 +44,17 @@ from backend.utils.telegram import send_backup_to_telegram
 from backend.utils.servers import server_status
 
 router = APIRouter(prefix="/superadmin", tags=["superadmin"])
+SUPERADMIN_DB_PATH = "/app/data/mitpanel.db"
+
+
+def _remove_backup_file(path: str) -> None:
+    """Remove a temporary download snapshot after the response is sent."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning("Failed to remove temporary database backup")
 
 
 def _build_profit_report(months: int) -> dict:
@@ -415,9 +427,9 @@ async def get_panel_inbounds(
 
 @router.get("/backup", description="Download database backup")
 async def download_backup(admin: dict = Depends(get_current_superadmin)):
-    """Download the current database as a backup file"""
-    db_path = "/app/data/mitpanel.db"
-    if not os.path.exists(db_path):
+    """Download a consistent SQLite snapshot, never the live database file."""
+    db_path = SUPERADMIN_DB_PATH
+    if not os.path.isfile(db_path):
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content={
@@ -426,11 +438,36 @@ async def download_backup(admin: dict = Depends(get_current_superadmin)):
             },
         )
 
-    return FileResponse(
-        path=db_path,
-        filename="mitpanel.db",
-        media_type="application/octet-stream",
-    )
+    try:
+        backup_path = await run_in_threadpool(create_consistent_sqlite_backup, db_path)
+        try:
+            response = FileResponse(
+                path=backup_path,
+                filename="mitpanel.db",
+                media_type="application/octet-stream",
+                background=BackgroundTask(_remove_backup_file, backup_path),
+            )
+        except Exception:
+            _remove_backup_file(backup_path)
+            raise
+        return response
+    except FileNotFoundError:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={
+                "success": False,
+                "message": "Database file not found",
+            },
+        )
+    except Exception:
+        logger.exception("Failed to create database backup download")
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "success": False,
+                "message": "Failed to create database backup",
+            },
+        )
 
 
 @router.post(
