@@ -5,8 +5,10 @@ import requests
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from threading import Lock
+from uuid import uuid4
 
 from backend.schema._input import ClientInput, ClientUpdateInput
+from backend.utils.logger import logger
 
 # Every upstream call runs to completion on a worker thread (APIService._call)
 # so the event loop keeps answering while the Marzban host is slow; this bound
@@ -43,6 +45,8 @@ class APIService:
         self.session = requests.Session()
         self.headers: dict[str, str] | None = None
         self._cache_key = f"{self.url}|{self.username}"
+        self.user_inventory_verified = False
+        self.customer_tracking: tuple[int, int] | None = None
 
         if isinstance(inbounds, str):
             try:
@@ -143,12 +147,17 @@ class APIService:
 
     async def get_users_page(
         self, offset: int = 0, limit: int = 500, owners: list[str] | None = None,
+        *, timeout: float = REQUEST_TIMEOUT,
     ) -> tuple[list[dict], int | None]:
         """One page of /api/users, returning (users, total).
 
         `total` is Marzban's own count for the query and is what makes an
         incomplete read detectable: callers must not act on a partial list,
         or a short page would look like every user having been deleted.
+
+        `timeout` bounds this read only. Interactive requests keep the short
+        REQUEST_TIMEOUT; a background full-inventory walk may pass a larger
+        bound so a slow page does not abort the whole pass.
         """
         await self._login()
         params = {"offset": offset, "limit": limit}
@@ -159,7 +168,7 @@ class APIService:
             f"{self.url}api/users",
             headers=self.headers,
             params=params,
-            timeout=REQUEST_TIMEOUT,
+            timeout=timeout,
         )
         if response.status_code != 200:
             raise MarzbanAPIError(
@@ -176,31 +185,38 @@ class APIService:
 
     async def get_all_users_paginated(
         self, page_size: int = 500, page_delay: float = 0.0,
-        *, owners: list[str] | None = None,
+        *, owners: list[str] | None = None, page_timeout: float = REQUEST_TIMEOUT,
     ) -> list[dict]:
         """Every user on the panel. Aborts rather than returning a partial read.
 
         `page_delay` paces the requests so a very large panel is read over a
-        few seconds instead of being hit with back-to-back calls.
+        few seconds instead of being hit with back-to-back calls. `page_timeout`
+        is the read bound for each page of this walk; it does not change the
+        timeout of any other panel call.
         """
         collected: list[dict] = []
         offset = 0
         total: int | None = None
         seen_first: str | None = None
         seen_users: set[str] = set()
+        verified = True
+        self.user_inventory_verified = False
 
         while True:
-            if owners is None:
-                page, page_total = await self.get_users_page(offset, page_size)
-            else:
-                page, page_total = await self.get_users_page(offset, page_size, owners=owners)
-                if page_total is None or (total is not None and page_total != total):
-                    raise MarzbanAPIError("Could not verify the billing user count")
-                for user in page:
-                    username = user.get("username") if isinstance(user, dict) else None
-                    if not username or username in seen_users or "admin" not in user:
-                        raise MarzbanAPIError("Incomplete or shifting billing user listing")
-                    seen_users.add(username)
+            page, page_total = await self.get_users_page(
+                offset, page_size, owners=owners, timeout=page_timeout
+            )
+            if total is not None and page_total is not None and page_total != total:
+                raise MarzbanAPIError("Could not verify the billing user count" if owners else "The user count changed while paging")
+            verified &= page_total is not None
+            for user in page:
+                username = user.get("username") if isinstance(user, dict) else None
+                if not isinstance(username, str) or not username or username in seen_users:
+                    raise MarzbanAPIError("Incomplete or shifting user listing at pagination offset")
+                verified &= "admin" in user
+                seen_users.add(username)
+            if owners is not None and not verified:
+                raise MarzbanAPIError("Could not verify the billing user count and ownership")
             if page_total is not None:
                 total = page_total
             if not page:
@@ -229,9 +245,25 @@ class APIService:
             raise MarzbanAPIError(
                 f"Incomplete user read: got {len(collected)} of {total}"
             )
-        if owners is not None and len(collected) != total:
-            raise MarzbanAPIError("Unexpected billing user count")
+        if total is not None and len(collected) != total:
+            raise MarzbanAPIError("Unexpected user count")
+        self.user_inventory_verified = verified and total is not None
         return collected
+
+    async def _record_mutation(self, response, username: str, kind: str) -> None:
+        if response.status_code != 200 or self.customer_tracking is None:
+            return
+        from backend.services.marzban.customer_activity import confirmed
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        identity = {key: payload.get(key) for key in ("id", "created_at")} if isinstance(payload, dict) else {}
+        try:
+            await asyncio.to_thread(confirmed, *self.customer_tracking, username, kind, identity, uuid4().hex)
+        except Exception:
+            logger.exception("Could not track acknowledged Marzban %s", kind)
 
     async def get_billing_user(self, username: str) -> dict | None:
         await self._login()
@@ -332,6 +364,7 @@ class APIService:
             json=data,
             timeout=REQUEST_TIMEOUT,
         )
+        await self._record_mutation(response, user.email, "created")
         return response.status_code
 
     async def update_user(self, username: str, user_data: ClientUpdateInput) -> int:
@@ -366,6 +399,7 @@ class APIService:
             headers=self.headers,
             timeout=REQUEST_TIMEOUT,
         )
+        await self._record_mutation(response, username, "reset")
         return response.status_code
 
     async def revoke_subscription(self, username: str) -> dict:
@@ -416,6 +450,7 @@ class APIService:
             headers=self.headers,
             timeout=REQUEST_TIMEOUT,
         )
+        await self._record_mutation(response, username, "deleted")
         return response.status_code
 
     async def get_admin(self, username: str) -> dict | None:

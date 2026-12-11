@@ -196,6 +196,97 @@ def init_db() -> None:
             "PRIMARY KEY (source_type, source_id))"
         )
         _ensure_column(conn, "financial_cash_receipts", "purpose", "TEXT NOT NULL DEFAULT 'sale'")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS retention_customers (
+                customer_key TEXT PRIMARY KEY,
+                admin_id INTEGER UNIQUE,
+                username TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retention_aliases (
+                username TEXT NOT NULL,
+                customer_key TEXT NOT NULL,
+                PRIMARY KEY (username, customer_key)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS retention_sale_owners (
+                sale_id INTEGER PRIMARY KEY,
+                customer_key TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retention_cash_owners (
+                source_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                customer_key TEXT NOT NULL,
+                PRIMARY KEY (source_type, source_id)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS retention_polls (
+                panel_id INTEGER PRIMARY KEY,
+                first_at INTEGER NOT NULL,
+                sampled_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retention_users (
+                panel_id INTEGER NOT NULL,
+                name_key TEXT NOT NULL,
+                generation TEXT NOT NULL,
+                created_at INTEGER,
+                birth_key TEXT,
+                customer_key TEXT,
+                status TEXT NOT NULL,
+                lifetime INTEGER,
+                quota INTEGER,
+                expires INTEGER,
+                PRIMARY KEY (panel_id, name_key)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS retention_days (
+                day TEXT NOT NULL,
+                customer_key TEXT NOT NULL,
+                covered INTEGER NOT NULL DEFAULT 0,
+                counter_gap INTEGER NOT NULL DEFAULT 0,
+                polling_gap INTEGER NOT NULL DEFAULT 0,
+                bytes INTEGER NOT NULL DEFAULT 0,
+                users INTEGER,
+                active INTEGER,
+                balance INTEGER,
+                receivables INTEGER,
+                sampled_at INTEGER,
+                activity_at INTEGER,
+                PRIMARY KEY (day, customer_key)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS retention_events (
+                event_key TEXT PRIMARY KEY,
+                panel_id INTEGER NOT NULL,
+                customer_key TEXT NOT NULL,
+                generation TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                observed_at INTEGER NOT NULL,
+                source TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS ix_retention_events_time ON retention_events(observed_at);
+            CREATE INDEX IF NOT EXISTS ix_retention_sales_time ON sales(julianday(created_at));
+            CREATE INDEX IF NOT EXISTS ix_retention_cash_time ON financial_cash_receipts(julianday(created_at));
+            CREATE TABLE IF NOT EXISTS retention_event_days (
+                day TEXT NOT NULL,
+                customer_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                count INTEGER NOT NULL,
+                last_at INTEGER NOT NULL,
+                PRIMARY KEY (day, customer_key, kind)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS retention_unique_users (
+                month TEXT NOT NULL,
+                customer_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                generation TEXT NOT NULL,
+                first_day TEXT NOT NULL,
+                PRIMARY KEY (month, customer_key, kind, generation)
+            ) WITHOUT ROWID;
+            """
+        )
+        if _table_exists(conn, "admins"):
+            conn.execute(
+                "INSERT OR IGNORE INTO retention_customers "
+                "SELECT lower(hex(randomblob(16))), id, username FROM admins "
+                "WHERE id NOT IN (SELECT admin_id FROM retention_customers WHERE admin_id IS NOT NULL)"
+            )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS financial_reconciliations ("
             "correction_id TEXT PRIMARY KEY, source_type TEXT NOT NULL, source_id INTEGER NOT NULL, "
@@ -2814,6 +2905,23 @@ class Sale:
     revenue_class: str = "legacy_unknown"
 
 
+def _ledger_customer_key(conn: sqlite3.Connection, username: str | None) -> str | None:
+    if not username or not _table_exists(conn, "admins"):
+        return None
+    conn.execute(
+        "INSERT OR IGNORE INTO retention_customers "
+        "SELECT lower(hex(randomblob(16))), id, username FROM admins "
+        "WHERE username = ? COLLATE NOCASE",
+        (username,),
+    )
+    owner = conn.execute(
+        "SELECT c.customer_key FROM retention_customers c JOIN admins a ON a.id = c.admin_id "
+        "WHERE a.username = ? COLLATE NOCASE",
+        (username,),
+    ).fetchall()
+    return owner[0][0] if len(owner) == 1 else None
+
+
 def record_sale(
     *, telegram_id: int | None, username: str | None, gb: float, amount: int, method: str,
     source_type: str | None = None, source_id: str | int | None = None,
@@ -2876,6 +2984,12 @@ def _record_sale_conn(
         (telegram_id, username, gb, amount, method, created_at or now, source_type,
          source_id, parent_sale_id, source_event_at, revenue_class),
     )
+    parent = conn.execute(
+        "SELECT customer_key FROM retention_sale_owners WHERE sale_id = ?", (parent_sale_id,),
+    ).fetchone() if parent_sale_id else None
+    customer_key = (parent[0] if parent else None) or _ledger_customer_key(conn, username)
+    if customer_key:
+        conn.execute("INSERT INTO retention_sale_owners VALUES (?, ?)", (cur.lastrowid, customer_key))
     if source_type is not None:
         conn.execute(
             "INSERT INTO sales_source_keys (source_type, source_id, sale_id) VALUES (?, ?, ?)",
@@ -2915,6 +3029,9 @@ def _record_cash_receipt_conn(
         (source_type, source_id, amount, telegram_id, username, channel, purpose,
          created_at or datetime.now(timezone.utc).isoformat()),
     )
+    customer_key = _ledger_customer_key(conn, username)
+    if customer_key:
+        conn.execute("INSERT INTO retention_cash_owners VALUES (?, ?, ?)", (source_type, source_id, customer_key))
     return True
 
 

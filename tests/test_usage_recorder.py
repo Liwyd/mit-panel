@@ -13,11 +13,14 @@ matter for a live panel:
 
 from datetime import datetime, timedelta
 
+import asyncio
+
 import pytest
 
 from backend.auth.hash import hash_password
 from backend.db import crud
 from backend.db.model import Admins, AdminTrafficLog, AdminUsageHourly
+from backend.services.marzban import api as marzban_api
 from backend.services.marzban import usage_recorder
 from backend.utils import analytics
 
@@ -93,6 +96,33 @@ def test_slim_drops_users_nobody_can_be_charged_for():
     )
     assert slim["used"] == 0
     assert slim["limit"] == 0
+
+
+def test_the_recorder_reads_pages_with_its_own_longer_timeout(monkeypatch):
+    """A full-inventory page on a large panel can exceed the interactive 10s
+    bound; the recorder must ask for its own bound instead of failing pass
+    after pass without recording anything."""
+    from types import SimpleNamespace
+
+    from backend.services.marzban.api import APIService
+
+    seen = {}
+
+    async def fake_read(self, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(APIService, "get_all_users_paginated", fake_read)
+    panel = SimpleNamespace(
+        id=1, url="http://panel.test", username="sudo", password="pw"
+    )
+
+    rows, inventory = asyncio.run(usage_recorder._read_panel(panel))
+
+    assert seen["page_timeout"] == usage_recorder.PAGE_TIMEOUT
+    assert seen["page_timeout"] > marzban_api.REQUEST_TIMEOUT
+    assert rows == []
+    assert inventory is None
 
 
 # --- booking ----------------------------------------------------------------

@@ -121,6 +121,8 @@ def update_admin_values(
             raise BillingDeferred("This edit conflicts with the reseller's consumption quota")
         if admin.username != admin_input.username or admin.telegram_id != admin_input.telegram_id:
             _disable_maintenance(db, admin_id=admin_id)
+        if admin.username != admin_input.username:
+            _retain_customer_identity(db, admin, admin_input.username)
         admin.username = admin_input.username
         admin.hashed_password = new_password
         admin.is_active = admin_input.is_active
@@ -195,6 +197,24 @@ def _log_sale(db: Session, admin_id: int | None, amount, kind: str) -> None:
     db.add(AdminTrafficLog(admin_id=admin_id, amount=amount, kind=kind))
 
 
+def _retain_customer_identity(db: Session, admin: Admins, next_name: str | None) -> None:
+    if not _table_exists(db, "retention_customers"):
+        return
+    params = {"id": admin.id, "old_name": admin.username, "next_name": next_name}
+    db.execute(text(
+        "INSERT OR IGNORE INTO retention_customers (customer_key, admin_id, username) "
+        "VALUES (lower(hex(randomblob(16))), :id, :old_name)"
+    ), params)
+    db.execute(text(
+        "INSERT OR IGNORE INTO retention_aliases SELECT lower(:old_name), customer_key "
+        "FROM retention_customers WHERE admin_id = :id"
+    ), params)
+    db.execute(text(
+        "UPDATE retention_customers SET username = COALESCE(:next_name, :old_name), "
+        "admin_id = CASE WHEN :next_name IS NULL THEN NULL ELSE admin_id END WHERE admin_id = :id"
+    ), params)
+
+
 def remove_admin(db: Session, admin_id: int) -> bool:
     admin = db.query(Admins).filter(Admins.id == admin_id).first()
     if admin:
@@ -202,6 +222,7 @@ def remove_admin(db: Session, admin_id: int) -> bool:
 
         remove_closed_account(db, admin_id)
         _disable_maintenance(db, admin_id=admin_id)
+        _retain_customer_identity(db, admin, None)
         # Analytics rows follow the admin, so a later audit of the log can't
         # turn up ids that belong to nobody.
         if _table_exists(db, "admin_traffic_log"):

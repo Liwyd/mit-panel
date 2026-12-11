@@ -11,6 +11,7 @@ import { MainChart } from './profit/MainChart'
 import { DailyChart } from './profit/DailyChart'
 import { PanelTable } from './profit/PanelTable'
 import { SettingsDialog } from './profit/SettingsDialog'
+import { CustomerAnalytics } from './profit/CustomerAnalytics'
 import { Num, Quiet, SectionCard, SkeletonCard } from './profit/parts'
 import {
     BlackFridayCard,
@@ -29,6 +30,7 @@ import {
 const RANGES = [
     { months: 6, label: '۶ ماه' },
     { months: 12, label: '۱۲ ماه' },
+    { months: 24, label: '۲۴ ماه' },
 ] as const
 
 interface Loaded {
@@ -38,7 +40,7 @@ interface Loaded {
 }
 
 export function ProfitPage() {
-    const [range, setRange] = useState<6 | 12>(12)
+    const [range, setRange] = useState<6 | 12 | 24>(12)
     const [monthKey, setMonthKey] = useState<string | null>(null)
     const [reload, setReload] = useState(0)
     const [loaded, setLoaded] = useState<Loaded | null>(null)
@@ -75,7 +77,7 @@ export function ProfitPage() {
     const activeKey = selected?.key ?? monthKey ?? months?.[0]?.key ?? ''
 
     const chooseRange = useCallback(
-        (next: 6 | 12) => {
+        (next: 6 | 12 | 24) => {
             // A month older than the shorter range is no longer on offer.
             if (monthKey && months) {
                 const index = months.findIndex((m) => m.key === monthKey)
@@ -178,6 +180,8 @@ export function ProfitPage() {
                                     <Quiet />
                                 </SectionCard>
                             )}
+
+                            {activeKey && <CustomerAnalytics month={monthKey ?? activeKey} months={months ?? []} refresh={reload} />}
 
                             {/* 3. Target and forecast */}
                             {selected && settings && (selected.target || selected.forecast) && (
