@@ -117,6 +117,16 @@ def test_to_jalali_turns_nowruz_into_the_first_of_the_year(ledger):
     assert sales.day_of("2026-03-21T20:30:00+00:00") == date(2026, 3, 22)
 
 
+def test_naive_ledger_timestamps_are_interpreted_as_utc(ledger):
+    from datetime import date
+
+    from backend.bot.sales import day_of
+
+    # Legacy SQLite datetime('now') values are naive UTC. 20:30 UTC is
+    # midnight at the start of 22 November in Tehran.
+    assert day_of("2026-11-21 20:30:00") == date(2026, 11, 22)
+
+
 def test_report_counts_takings_and_keeps_payments_beside_them(ledger):
     from backend.bot import sales, texts
 
@@ -149,3 +159,20 @@ def test_history_lists_one_panel_and_omits_debt_payments(ledger):
     assert texts.HISTORY_FOOTER.format(gb=100, count=1) in text
 
     assert texts.HISTORY_EMPTY.format(username="nobody") == sales.history("nobody")
+
+
+def test_sales_since_compares_iso_and_sqlite_timestamp_formats_chronologically(ledger):
+    with ledger._connect() as conn:
+        conn.executemany(
+            "INSERT INTO sales (telegram_id, username, gb, amount, method, created_at) "
+            "VALUES (1, 'alice', 1, ?, 'card', ?)",
+            [
+                (1, "2026-11-21 20:29:59"),
+                (2, "2026-11-21 20:30:00"),
+                (3, "2026-11-21T20:30:00+00:00"),
+            ],
+        )
+
+    rows = ledger.list_sales_since("2026-11-21T20:30:00+00:00")
+
+    assert [row.amount for row in rows] == [2, 3]

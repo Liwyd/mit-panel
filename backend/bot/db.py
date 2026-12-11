@@ -2068,9 +2068,22 @@ def record_sale(
 
 def list_sales_since(stamp: str) -> list[Sale]:
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM sales WHERE created_at >= ? ORDER BY created_at", (stamp,)
-        ).fetchall()
+        # Historical rows may use SQLite's naive UTC form
+        # (YYYY-MM-DD HH:MM:SS), while current rows and the caller's boundary
+        # use ISO-8601 with a T/offset. Comparing those TEXT values lexically
+        # can drop rows at the same boundary date. julianday normalizes both
+        # forms and interprets offset-free SQLite datetimes as UTC. The empty
+        # string is the established "all history" sentinel used by overview.
+        if stamp:
+            rows = conn.execute(
+                "SELECT * FROM sales WHERE julianday(created_at) >= julianday(?) "
+                "ORDER BY julianday(created_at), id",
+                (stamp,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM sales ORDER BY julianday(created_at), id"
+            ).fetchall()
         return [Sale(**dict(r)) for r in rows]
 
 
