@@ -138,6 +138,7 @@ def _item_screen(bf: dict) -> tuple[str, str]:
 
 
 async def _send_item_screen(message: Message, state: FSMContext, bf: dict) -> None:
+    bf = {**bf, "offer_id": bf.get("offer_id") or uuid.uuid4().hex}
     await state.update_data(bf=bf)
     await state.set_state(BlackFriday.awaiting_payment)
     subject, saving_line = _item_screen(bf)
@@ -146,7 +147,7 @@ async def _send_item_screen(message: Message, state: FSMContext, bf: dict) -> No
             subject=subject, original=bf["original"], discounted=bf["discounted"],
             saving_line=saving_line,
         ),
-        reply_markup=keyboards.bf_payment_methods_kb(),
+        reply_markup=keyboards.bf_payment_methods_kb(bf["offer_id"]),
     )
 
 
@@ -244,9 +245,11 @@ async def _show_quote(
             reply_markup=await menu_kb_for(message.chat.id),
         )
         return
-    await state.update_data(
-        panel_username=username, bf={"kind": "topup", "panel_username": username, "quote": asdict(quote)}
-    )
+    bf = {
+        "kind": "topup", "panel_username": username, "quote": asdict(quote),
+        "offer_id": uuid.uuid4().hex,
+    }
+    await state.update_data(panel_username=username, bf=bf)
     await state.set_state(BlackFriday.awaiting_payment)
     await message.answer(
         texts.BF_QUOTE.format(
@@ -257,7 +260,7 @@ async def _show_quote(
             total=quote.total,
             saving_line=texts.BF_SAVING_LINE.format(saving=quote.saving) if quote.saving > 0 else "",
         ),
-        reply_markup=keyboards.bf_payment_methods_kb(),
+        reply_markup=keyboards.bf_payment_methods_kb(bf["offer_id"]),
     )
 
 
@@ -470,6 +473,7 @@ async def get_new_password(message: Message, state: FSMContext) -> None:
 
 async def _show_new_quote(message: Message, state: FSMContext, bf: dict) -> None:
     quote = black_friday.Quote(**bf["quote"])
+    bf = {**bf, "offer_id": bf.get("offer_id") or uuid.uuid4().hex}
     await state.update_data(bf=bf)
     await state.set_state(BlackFriday.awaiting_payment)
     await message.answer(
@@ -482,7 +486,7 @@ async def _show_new_quote(message: Message, state: FSMContext, bf: dict) -> None
             total=quote.total,
             saving_line=texts.BF_SAVING_LINE.format(saving=quote.saving) if quote.saving > 0 else "",
         ),
-        reply_markup=keyboards.bf_payment_methods_kb(),
+        reply_markup=keyboards.bf_payment_methods_kb(bf["offer_id"]),
     )
 
 
@@ -579,7 +583,7 @@ async def _notify_superadmins(bot: Bot, text: str, reply_markup=None) -> None:
 
 # ---- paying from the wallet ---------------------------------------------------------
 
-@router.callback_query(F.data == "bf_pay:wallet", BlackFriday.awaiting_payment)
+@router.callback_query(F.data.startswith("bf_pay:wallet:"), BlackFriday.awaiting_payment)
 async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     user_id = call.from_user.id
     # A double tap starts two handlers before the first clears the state; the
@@ -589,8 +593,9 @@ async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> N
         return
     _in_flight_payments.add(user_id)
     try:
+        offer_id = call.data.split(":", 2)[2]
         bf = (await state.get_data()).get("bf")
-        if not bf:
+        if not bf or not offer_id or bf.get("offer_id") != offer_id:
             await call.answer(texts.BF_NOT_AVAILABLE, show_alert=True)
             return
         if not black_friday.is_active():
@@ -619,31 +624,46 @@ async def _wallet_topup(call: CallbackQuery, state: FSMContext, bot: Bot, bf: di
     user_id = call.from_user.id
     username = bf["panel_username"]
     quote = black_friday.Quote(**bf["quote"])
-
-    if db.get_wallet_balance(user_id) < quote.total or not db.spend_wallet(user_id, quote.total):
-        await _insufficient_message(call.message, quote.total, user_id)
-        return
-
     try:
-        result = await panel_client.topup(user_id, quote.granted_gb, username=username)
-    except PanelClientError as exc:
-        db.add_wallet_balance(user_id, quote.total)  # refund
+        result = db.complete_topup_purchase(
+            telegram_id=user_id,
+            username=username,
+            paid_gb=quote.paid_gb,
+            gift_gb=quote.gift_gb,
+            amount=quote.total,
+            method=db.BF_WALLET_METHOD,
+            source_type="bf_wallet_offer",
+            source_id=bf["offer_id"],
+            wallet_debit=True,
+            bf_purchase={
+                "kind": black_friday.PURCHASE_TOPUP,
+                "paid_gb": quote.paid_gb,
+                "gift_gb": quote.gift_gb,
+                "amount": quote.total,
+                "list_amount": quote.list_total,
+                "method": black_friday.METHOD_WALLET,
+            },
+        )
+    except ValueError as exc:
+        if str(exc) == "wallet balance is insufficient":
+            await _insufficient_message(call.message, quote.total, user_id)
+            return
+        logger.warning("BF wallet top-up rejected for %s: %s", username, exc)
         await call.message.answer(
-            texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=await menu_kb_for(user_id)
+            texts.WEEKLY_TOPUP_FAILED.format(error=exc),
+            reply_markup=await menu_kb_for(user_id),
+        )
+        return
+    except Exception:
+        logger.exception("BF wallet top-up failed for %s", username)
+        await call.message.answer(
+            texts.WEEKLY_TOPUP_FAILED.format(error="خطای داخلی"),
+            reply_markup=await menu_kb_for(user_id),
         )
         return
 
     await state.clear()
     db.clear_warning_bucket(username)
-    db.record_sale(
-        telegram_id=user_id, username=username, gb=quote.granted_gb,
-        amount=quote.total, method=db.BF_WALLET_METHOD,
-    )
-    black_friday.record_purchase(
-        telegram_id=user_id, username=username, kind=black_friday.PURCHASE_TOPUP,
-        paid_gb=quote.paid_gb, gift_gb=quote.gift_gb, amount=quote.total,
-        list_amount=quote.list_total, method=black_friday.METHOD_WALLET,
-    )
     await call.message.answer(
         texts.BF_WALLET_PAID_SUCCESS.format(
             paid_gb=quote.paid_gb,
@@ -669,6 +689,20 @@ async def _create_new_panel_request(
 ) -> int | None:
     """The panel request for a Black Friday new panel, complete in one INSERT.
     None when the buyer already has an open request."""
+    if method == black_friday.METHOD_WALLET:
+        return db.create_wallet_panel_request_if_unowned(
+            telegram_id=user_id,
+            panel_name=bf["server"],
+            traffic_gb=quote.granted_gb,
+            receipt_path=receipt_path,
+            desired_username=bf["username"],
+            desired_password=bf["password"],
+            bf_total=quote.total,
+            bf_paid_gb=quote.paid_gb,
+            bf_gift_gb=quote.gift_gb,
+            bf_list_amount=quote.list_total,
+            source_id=bf["offer_id"],
+        )
     return db.create_panel_request_if_unowned(
         telegram_id=user_id,
         panel_name=bf["server"],
@@ -689,27 +723,36 @@ async def _wallet_new_panel(call: CallbackQuery, state: FSMContext, bot: Bot, bf
     user_id = call.from_user.id
     quote = black_friday.Quote(**bf["quote"])
 
-    if db.get_wallet_balance(user_id) < quote.total or not db.spend_wallet(user_id, quote.total):
-        await _insufficient_message(call.message, quote.total, user_id)
-        return
-
-    # The money is taken first; if the request cannot be stored it goes straight
-    # back, so nobody pays for a panel nobody will review.
     try:
         request_id = await _create_new_panel_request(
             user_id, bf, quote, receipt_path="", method=black_friday.METHOD_WALLET
         )
+    except ValueError as exc:
+        if str(exc) == "wallet balance is insufficient":
+            await _insufficient_message(call.message, quote.total, user_id)
+            return
+        logger.warning("could not charge the black friday panel offer for %s: %s", user_id, exc)
+        request_id = None
     except Exception:
         logger.exception("could not store the black friday panel request for %s", user_id)
         request_id = None
     if request_id is None:
-        db.add_wallet_balance(user_id, quote.total)  # refund
         await state.clear()
         pending = db.get_pending_panel_request(user_id)
         await call.message.answer(
             texts.SHOP_ALREADY_PENDING if pending else texts.BF_NEW_REQUEST_FAILED,
             reply_markup=await menu_kb_for(user_id),
         )
+        return
+
+    # The atomic helper is idempotent by offer id and may return the original
+    # request after a callback retry.  A request can have been rejected,
+    # approved, or claimed for provisioning since that original callback; do
+    # not resurrect it or send a second approval notice in those cases.
+    req = db.get_panel_request(request_id)
+    if not req or req.get("status") != "pending":
+        await state.clear()
+        await call.message.answer(texts.ALREADY_HANDLED, reply_markup=await menu_kb_for(user_id))
         return
 
     await state.clear()
@@ -719,7 +762,6 @@ async def _wallet_new_panel(call: CallbackQuery, state: FSMContext, bot: Bot, bf
         ),
         reply_markup=await menu_kb_for(user_id),
     )
-    req = db.get_panel_request(request_id)
     await _notify_superadmins(
         bot,
         black_friday.panel_request_caption(req),
@@ -739,92 +781,104 @@ async def _wallet_debt(call: CallbackQuery, state: FSMContext, bot: Bot, bf: dic
     username, original, discounted = bf["username"], bf["original"], bf["discounted"]
 
     # No partial payments: the full event-rate amount, or nothing is taken.
-    if db.get_wallet_balance(user_id) < discounted or not db.spend_wallet(user_id, discounted):
-        await _insufficient_message(call.message, discounted, user_id)
+    try:
+        result = db.settle_black_friday_wallet_debt(
+            telegram_id=user_id,
+            username=username,
+            paid=discounted,
+            credit=original,
+            source_id=bf["offer_id"],
+        )
+    except ValueError as exc:
+        if str(exc) == "wallet balance is insufficient":
+            await _insufficient_message(call.message, discounted, user_id)
+        else:
+            logger.warning("BF wallet debt settlement rejected for %s: %s", username, exc)
+            await call.message.answer(
+                texts.WEEKLY_TOPUP_FAILED.format(error=exc),
+                reply_markup=await menu_kb_for(user_id),
+            )
+        return
+    except Exception:
+        logger.exception("BF wallet debt settlement failed for %s", username)
+        await call.message.answer(
+            texts.WEEKLY_TOPUP_FAILED.format(error="خطای داخلی"),
+            reply_markup=await menu_kb_for(user_id),
+        )
         return
 
-    result = black_friday.settle_debt(
-        user_id, username, discounted, original, black_friday.METHOD_WALLET
-    )
     await state.clear()
     await call.message.answer(
         texts.BF_DEBT_WALLET_SETTLED.format(
-            username=html.escape(username), paid=result.applied, cancelled=result.cancelled,
-            balance=db.get_wallet_balance(user_id),
+            username=html.escape(username), paid=result["applied"], cancelled=result["cancelled"],
+            balance=result["wallet_balance"],
         ),
         reply_markup=await menu_kb_for(user_id),
     )
-    await _notify_superadmins(
-        bot,
-        texts.BF_SETTLEMENT_WALLET_NOTIFY_SUPERADMIN.format(
-            subject=texts.BF_SUBJECT_DEBT.format(username=html.escape(username)),
-            telegram_id=user_id, paid=result.applied, original=result.cancelled,
-        ),
-    )
+    if not result.get("replayed"):
+        await _notify_superadmins(
+            bot,
+            texts.BF_SETTLEMENT_WALLET_NOTIFY_SUPERADMIN.format(
+                subject=texts.BF_SUBJECT_DEBT.format(username=html.escape(username)),
+                telegram_id=user_id, paid=result["applied"], original=result["cancelled"],
+            ),
+        )
     await approvals._maybe_unlock(bot, username, user_id)
 
 
 async def _wallet_invoice(call: CallbackQuery, state: FSMContext, bot: Bot, bf: dict) -> None:
     user_id = call.from_user.id
     invoice_id, original, discounted = bf["invoice_id"], bf["original"], bf["discounted"]
-
-    if db.get_wallet_balance(user_id) < discounted or not db.spend_wallet(user_id, discounted):
-        await _insufficient_message(call.message, discounted, user_id)
-        return
-
-    # The atomic pending -> paid flip is what stops this and a card receipt (or
-    # the superadmin) both settling the same invoice.
-    if not db.mark_invoice_paid(invoice_id):
-        db.add_wallet_balance(user_id, discounted)  # refund
-        await state.clear()
-        await call.message.answer(
-            texts.INVOICE_ALREADY_PAID, reply_markup=await menu_kb_for(user_id)
+    try:
+        result = db.pay_invoice_from_wallet(
+            invoice_id=invoice_id,
+            telegram_id=user_id,
+            amount=discounted,
+            list_amount=original,
+            source_id=bf["offer_id"],
         )
-        return
-
-    invoice = db.get_invoice(invoice_id)
-    grants_gb = bool(invoice and invoice.admin_username and invoice.traffic_gb > 0)
-    if grants_gb:
-        try:
-            await panel_client.topup(user_id, invoice.traffic_gb, username=invoice.admin_username)
-        except PanelClientError as exc:
-            # Nothing was credited: put the invoice back and give the money back.
-            db.revert_invoice_to_pending(invoice_id)
-            db.add_wallet_balance(user_id, discounted)
+    except ValueError as exc:
+        if str(exc) == "wallet balance is insufficient":
+            await _insufficient_message(call.message, discounted, user_id)
+        elif str(exc) == "invoice is no longer payable by this account":
+            await state.clear()
             await call.message.answer(
-                texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=await menu_kb_for(user_id)
+                texts.INVOICE_ALREADY_PAID, reply_markup=await menu_kb_for(user_id)
             )
-            return
-
-    panel, sold_gb = db.invoice_ledger_fields(invoice, grants_gb)
-    db.record_sale(
-        telegram_id=user_id, username=panel, gb=sold_gb,
-        amount=discounted, method="invoice",
-    )
-    # No ledger discount row here: an invoice's revenue is booked when it is
-    # paid, and it was booked above at the event price already. (A weekly debt
-    # is different: it was booked at full price on the day of the sale.)
-    if original - discounted > 0:
-        black_friday.record_purchase(
-            telegram_id=user_id, username=panel, kind=black_friday.PURCHASE_INVOICE,
-            amount=discounted, list_amount=original, method=black_friday.METHOD_WALLET,
+        else:
+            logger.warning("BF wallet invoice payment rejected for %s: %s", user_id, exc)
+            await call.message.answer(
+                texts.WEEKLY_TOPUP_FAILED.format(error=exc),
+                reply_markup=await menu_kb_for(user_id),
+            )
+        return
+    except Exception:
+        logger.exception("BF wallet invoice payment failed for invoice %s", invoice_id)
+        await call.message.answer(
+            texts.WEEKLY_TOPUP_FAILED.format(error="خطای داخلی"),
+            reply_markup=await menu_kb_for(user_id),
         )
+        return
 
     await state.clear()
     await call.message.answer(
         texts.BF_INVOICE_WALLET_PAID.format(
-            id=invoice_id, paid=discounted, balance=db.get_wallet_balance(user_id)
+            id=invoice_id, paid=discounted, balance=result["wallet_balance"]
         ),
         reply_markup=await menu_kb_for(user_id),
     )
-    await _notify_superadmins(
-        bot,
-        texts.BF_SETTLEMENT_WALLET_NOTIFY_SUPERADMIN.format(
-            subject=texts.BF_SUBJECT_INVOICE.format(id=invoice_id),
-            telegram_id=user_id, paid=discounted, original=original,
-        ),
-    )
-    await approvals._maybe_unlock(bot, panel, user_id)
+    if not result.get("replayed"):
+        await _notify_superadmins(
+            bot,
+            texts.BF_SETTLEMENT_WALLET_NOTIFY_SUPERADMIN.format(
+                subject=texts.BF_SUBJECT_INVOICE.format(id=invoice_id),
+                telegram_id=user_id, paid=discounted, original=original,
+            ),
+        )
+    if result.get("new_traffic_bytes") is not None:
+        invoice = db.get_invoice(invoice_id)
+        if invoice and invoice.admin_username:
+            await approvals._maybe_unlock(bot, invoice.admin_username, user_id)
 
 
 # ---- paying by card -------------------------------------------------------------------

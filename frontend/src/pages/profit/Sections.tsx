@@ -75,6 +75,66 @@ export function KpiTiles({ s }: { s: ProfitSelected }) {
     )
 }
 
+export function FinancialFlowCard({ s }: { s: ProfitSelected }) {
+    const cashKnown = s.cash_receipts_complete || s.cash_received_recorded > 0
+    return (
+        <SectionCard
+            title="ترکیب فروش، وصول و حجم هدیه"
+            subtitle="مبالغ و حجم‌های ثبت‌شده در همین دوره؛ مانده‌های فعلی در بخش مطالبات جداگانه‌اند"
+        >
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 xl:grid-cols-4">
+                <Stat label="فروش ناخالص، پیش از تخفیف">
+                    <Money value={s.gross_sales} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="تخفیف بلک‌فرایدی">
+                    <Money value={s.bf_discount} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="بخشودگی بدهی">
+                    <Money value={s.debt_waiver} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="فروش اعتباری شناسایی‌شده">
+                    <Money value={s.receivable_sales} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="وصول بدهی‌های قبلی؛ بدون فروش تازه">
+                    <Money value={s.settlement_collections} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="واریز نقدی ثبت‌شده به کیف پول">
+                    <Money value={s.wallet_deposits} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="افزایش اعتبار کیف پول؛ بدون واریز نقدی">
+                    <Money value={s.wallet_adjustments} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="وجه نقد ثبت‌شده از وصول بدهی">
+                    <Money value={s.settlement_cash_received} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="دریافتی نقدی ثبت‌شده">
+                    {cashKnown ? (
+                        <Money value={s.cash_received_recorded} unitClassName="pf-caption font-normal" />
+                    ) : (
+                        <span>نامشخص</span>
+                    )}
+                    <span className="pf-caption block font-normal text-muted-foreground">
+                        {s.cash_receipts_complete ? 'منابع دریافت کامل‌اند' : 'فقط منابع ثبت‌شده؛ تاریخچه کامل نیست'}
+                    </span>
+                </Stat>
+                <Stat label="هدیهٔ ثبت‌شده پیش از تبدیل">
+                    <Gb value={s.gb_free_granted} />
+                </Stat>
+                <Stat label="حجم هدیه تبدیل‌شده به فروش">
+                    <Gb value={s.gb_free_reclassified} />
+                </Stat>
+                <Stat label="حجم هدیهٔ خالصِ رایگان">
+                    <Gb value={s.gb_free} />
+                </Stat>
+            </dl>
+            <p className="pf-caption mt-4 text-muted-foreground">
+                فروش ناخالص منهای تخفیف‌ها و بخشودگی‌ها برابر درآمد خالص فروش است. حجم هدیهٔ خالص = هدیهٔ ثبت‌شده − حجم هدیه‌ای که به فروش تبدیل شده است.
+                واریز کیف پول و وصول بدهی، خودشان فروش ترافیک نیستند. دریافتی نقدی ناقص است و از خریدهای کیف پول یا اعتباری استنتاج نمی‌شود.
+            </p>
+        </SectionCard>
+    )
+}
+
 /** Paid traffic is the default notion of a panel's size; revenue and profit are separate rankings. */
 export function PanelRankingsCard({ s }: { s: ProfitSelected }) {
     const [metric, setMetric] = useState<'gb_sold' | 'revenue' | 'profit'>('gb_sold')
@@ -98,7 +158,10 @@ export function PanelRankingsCard({ s }: { s: ProfitSelected }) {
                 <TipTitle>{panel.username}</TipTitle>
                 <TipRow label="حجم فروخته‌شده" value={<Gb value={panel.gb_sold} />} />
                 <TipRow label="درآمد خالص فروش" value={<Money value={panel.revenue} />} />
-                <TipRow label="درآمد ردیف‌های دارای حجم" value={<Money value={panel.traffic_revenue} />} />
+                <TipRow label="درآمد ناخالص ردیف‌های دارای حجم" value={<Money value={panel.traffic_revenue_gross} />} />
+                <TipRow label="تخفیف ترافیکی ثبت‌شده" value={<Money value={panel.traffic_discount} />} />
+                <TipRow label="درآمد خالص ترافیک" value={<Money value={panel.traffic_revenue_net} />} />
+                <TipRow label="درآمد خدمات بدون ترافیک" value={<Money value={panel.service_revenue} />} />
                 <TipRow label="درآمد بدون حجم ثبت‌شده" value={<Money value={panel.unknown_gb_revenue} />} />
                 <TipRow label="سود ناخالص" value={<Money value={panel.profit} />} />
             </div>
@@ -132,17 +195,13 @@ export function PanelRankingsCard({ s }: { s: ProfitSelected }) {
             </div>
             {rows.length === 0 ? (
                 <Quiet>داده‌ای برای این رتبه‌بندی ثبت نشده است.</Quiet>
-            ) : rows.some((row) => row.value < 0) ? (
-                <ol className="space-y-2" aria-label={titles[metric].title}>
-                    {rows.map((row) => (
-                        <li key={row.key} className="pf-body flex items-baseline justify-between gap-3 rounded-md border border-border px-3 py-2">
-                            <span>{row.label}</span>
-                            <span className="shrink-0 font-bold">{row.display}</span>
-                        </li>
-                    ))}
-                </ol>
             ) : (
-                <RankedBars rows={rows} ariaLabel={titles[metric].title} />
+                <>
+                    {rows.some((row) => row.value < 0) && (
+                        <p className="pf-caption mb-2 text-muted-foreground">مقادیر منفی در این رتبه‌بندی زیان را نشان می‌دهند؛ خط میانی صفر است.</p>
+                    )}
+                    <RankedBars rows={rows} ariaLabel={titles[metric].title} />
+                </>
             )}
         </div>
     )
@@ -563,11 +622,13 @@ export function BlackFridayCard({ bf }: { bf: ProfitBlackFriday }) {
 export function UnknownGbNote({ s }: { s: ProfitMonth | ProfitSelected }) {
     return (
         <p className="pf-caption text-muted-foreground">
-            میانگین وزنی قیمت = مبلغ ثبت‌شده در ردیف‌های فروش دارای حجم ÷ حجم همان ردیف‌ها. این نرخ تخفیف جداگانه‌ی بدهی را به خریدهای قبلی نسبت نمی‌دهد؛
-            بنابراین حاصل‌ضرب میانگین در حجم ممکن است با کل درآمد خالص فروش فرق کند. درآمد ردیف‌های دارای حجم: <Money value={s.traffic_revenue} />؛
-            درآمد ردیف‌های بدون حجم ثبت‌شده: <Money value={s.unknown_gb_revenue} />.
+            میانگین خالص ترافیک هر گیگ = درآمد خالص ترافیک ÷ گیگ فروخته‌شده در همین دوره (اگر حجم صفر باشد میانگین نمایش داده نمی‌شود). درآمد خالص ترافیک، درآمد ردیف‌های حجم‌دار منهای تخفیف ترافیکی ثبت‌شده در دوره است؛
+            تخفیف ممکن است به خریدهای دوره‌های قبل مربوط باشد. درآمد ناخالص ردیف‌های حجم‌دار: <Money value={s.traffic_revenue_gross} />؛
+            تخفیف ترافیکی: <Money value={s.traffic_discount} />؛ درآمد خالص ترافیک: <Money value={s.traffic_revenue_net} />؛
+            درآمد خدماتِ صریحاً بدون ترافیک: <Money value={s.service_revenue} />؛ درآمد بدون حجمِ طبقه‌بندی‌نشده: <Money value={s.unknown_gb_revenue} />.
+            کل درآمد فروش برابر مجموع درآمد خالص ترافیک، خدمات و درآمد طبقه‌بندی‌نشده است.
             {s.unknown_gb_revenue > 0 && (
-                <> <Money value={s.unknown_gb_revenue} /> درآمد فروش حجم مشخصی ندارد و برای آن هزینه‌ی ترافیک محاسبه نشده است.</>
+                <> درآمد طبقه‌بندی‌نشده حجم مشخصی ندارد و برای آن هزینه‌ی ترافیک محاسبه نشده است.</>
             )}
         </p>
     )
