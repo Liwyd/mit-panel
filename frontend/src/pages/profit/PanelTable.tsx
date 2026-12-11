@@ -17,7 +17,7 @@ const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
     { key: 'gb_sold', label: 'گیگ فروخته‌شده', numeric: true },
     { key: 'avg_price_per_gb', label: 'میانگین وزنی قیمت هر گیگ', numeric: true },
     { key: 'revenue', label: 'درآمد خالص فروش', numeric: true },
-    { key: 'traffic_revenue_gross', label: 'درآمد ناخالص ترافیک', numeric: true },
+    { key: 'traffic_revenue_gross', label: 'فروش ترافیک ثبت‌شده (پیش از تعدیلات)', numeric: true },
     { key: 'traffic_discount', label: 'تخفیف ترافیکی', numeric: true },
     { key: 'traffic_revenue_net', label: 'درآمد خالص ترافیک', numeric: true },
     { key: 'service_revenue', label: 'درآمد خدمات بدون ترافیک', numeric: true },

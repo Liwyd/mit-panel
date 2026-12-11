@@ -158,7 +158,7 @@ export function PanelRankingsCard({ s }: { s: ProfitSelected }) {
                 <TipTitle>{panel.username}</TipTitle>
                 <TipRow label="حجم فروخته‌شده" value={<Gb value={panel.gb_sold} />} />
                 <TipRow label="درآمد خالص فروش" value={<Money value={panel.revenue} />} />
-                <TipRow label="درآمد ناخالص ردیف‌های دارای حجم" value={<Money value={panel.traffic_revenue_gross} />} />
+                <TipRow label="فروش ترافیک ثبت‌شده (پیش از تعدیلات جداگانه)" value={<Money value={panel.traffic_revenue_gross} />} />
                 <TipRow label="تخفیف ترافیکی ثبت‌شده" value={<Money value={panel.traffic_discount} />} />
                 <TipRow label="درآمد خالص ترافیک" value={<Money value={panel.traffic_revenue_net} />} />
                 <TipRow label="درآمد خدمات بدون ترافیک" value={<Money value={panel.service_revenue} />} />
@@ -623,7 +623,7 @@ export function UnknownGbNote({ s }: { s: ProfitMonth | ProfitSelected }) {
     return (
         <p className="pf-caption text-muted-foreground">
             میانگین خالص ترافیک هر گیگ = درآمد خالص ترافیک ÷ گیگ فروخته‌شده در همین دوره (اگر حجم صفر باشد میانگین نمایش داده نمی‌شود). درآمد خالص ترافیک، درآمد ردیف‌های حجم‌دار منهای تخفیف ترافیکی ثبت‌شده در دوره است؛
-            تخفیف ممکن است به خریدهای دوره‌های قبل مربوط باشد. درآمد ناخالص ردیف‌های حجم‌دار: <Money value={s.traffic_revenue_gross} />؛
+            تخفیف ممکن است به خریدهای دوره‌های قبل مربوط باشد. فروش ترافیک ثبت‌شده پیش از تعدیلات جداگانه: <Money value={s.traffic_revenue_gross} />؛
             تخفیف ترافیکی: <Money value={s.traffic_discount} />؛ درآمد خالص ترافیک: <Money value={s.traffic_revenue_net} />؛
             درآمد خدماتِ صریحاً بدون ترافیک: <Money value={s.service_revenue} />؛ درآمد بدون حجمِ طبقه‌بندی‌نشده: <Money value={s.unknown_gb_revenue} />.
             کل درآمد فروش برابر مجموع درآمد خالص ترافیک، خدمات و درآمد طبقه‌بندی‌نشده است.
