@@ -10,16 +10,18 @@ import { Num } from './parts'
 
 const PAGE_SIZE = 10
 
-type SortKey = 'username' | 'gb_sold' | 'avg_price_per_gb' | 'revenue' | 'cost' | 'profit' | 'margin'
+type SortKey = 'username' | 'gb_sold' | 'avg_price_per_gb' | 'revenue' | 'traffic_revenue' | 'unknown_gb_revenue' | 'cost' | 'profit' | 'margin'
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
     { key: 'username', label: 'پنل', numeric: false },
     { key: 'gb_sold', label: 'گیگ فروخته‌شده', numeric: true },
-    { key: 'avg_price_per_gb', label: 'میانگین قیمت هر گیگ', numeric: true },
-    { key: 'revenue', label: 'درآمد', numeric: true },
+    { key: 'avg_price_per_gb', label: 'میانگین وزنی قیمت هر گیگ', numeric: true },
+    { key: 'revenue', label: 'درآمد خالص فروش', numeric: true },
+    { key: 'traffic_revenue', label: 'درآمد ردیف‌های حجم‌دار', numeric: true },
+    { key: 'unknown_gb_revenue', label: 'درآمد بدون حجم ثبت‌شده', numeric: true },
     { key: 'cost', label: 'هزینه', numeric: true },
     { key: 'profit', label: 'سود', numeric: true },
-    { key: 'margin', label: 'حاشیه سود', numeric: true },
+    { key: 'margin', label: 'حاشیه سود ناخالص', numeric: true },
 ]
 
 const displayName = (row: ProfitAdminRow) => (row.username === '—' ? 'بدون پنل (نگهداری ربات، فاکتور آزاد)' : row.username)
@@ -111,11 +113,17 @@ export function PanelTable({ rows }: { rows: ProfitAdminRow[] }) {
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.gb_sold)}</Num>
                             </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end" title="مبلغ ثبت‌شده در ردیف‌های فروش دارای حجم، تقسیم بر حجم همان ردیف‌ها؛ تخفیف بدهی‌های جداگانه در این نرخ تخصیص نیافته است">
                                 {row.avg_price_per_gb === null ? '—' : <Num>{fa(row.avg_price_per_gb)}</Num>}
                             </TableCell>
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.revenue)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.traffic_revenue)}</Num>
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                                <Num>{fa(row.unknown_gb_revenue)}</Num>
                             </TableCell>
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.cost)}</Num>

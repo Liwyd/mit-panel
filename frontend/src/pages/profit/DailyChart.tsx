@@ -42,7 +42,7 @@ export function DailyChart({ days, monthKey }: { days: ProfitDay[]; monthKey: st
                     width={width}
                     height={HEIGHT}
                     role="img"
-                    aria-label={`درآمد روزانه ${month}`}
+                    aria-label={`درآمد خالص فروش روزانه ${month}`}
                     className="block"
                 >
                     {scale.ticks.map((t) => (
@@ -71,8 +71,8 @@ export function DailyChart({ days, monthKey }: { days: ProfitDay[]; monthKey: st
                                 <TipTitle>
                                     {fa(d.day)} {month}
                                 </TipTitle>
-                                <TipRow color="var(--pf-s1)" label="درآمد" value={<Money value={d.revenue} />} />
-                                <TipRow label="فروش" value={<Gb value={d.gb_sold} />} />
+                                <TipRow color="var(--pf-s1)" label="درآمد خالص فروش" value={<Money value={d.revenue} />} />
+                                <TipRow label="حجم فروخته‌شده" value={<Gb value={d.gb_sold} />} />
                             </div>
                         )
                         return (

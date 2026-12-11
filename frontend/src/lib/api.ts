@@ -607,6 +607,8 @@ export const serverAPI = {
 export interface ProfitAdminRow {
     username: string
     revenue: number
+    traffic_revenue: number
+    unknown_gb_revenue: number
     gb_sold: number
     gb_free: number
     avg_price_per_gb: number | null
@@ -618,6 +620,7 @@ export interface ProfitAdminRow {
 
 export interface ProfitFigures {
     revenue: number
+    traffic_revenue: number
     cost: number
     profit: number
     margin: number | null

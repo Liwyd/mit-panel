@@ -19,6 +19,7 @@ import {
     MethodsCard,
     PriceBandsCard,
     ReceivablesCard,
+    PanelRankingsCard,
     TargetCard,
     UnitEconomicsCard,
     UnknownGbNote,
@@ -114,7 +115,7 @@ export function ProfitPage() {
                     <div>
                         <h1 className="text-2xl font-black tracking-normal md:text-3xl">محاسبه سود</h1>
                         <p className="pf-body text-muted-foreground">
-                            درآمد، هزینه و سود کسب‌وکار، بر پایه‌ی دفتر فروش
+                            درآمد خالص فروش ثبت‌شده، هزینه و سود کسب‌وکار، بر پایه‌ی دفتر فروش
                         </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -184,7 +185,7 @@ export function ProfitPage() {
                             {/* 4. Main chart */}
                             <SectionCard
                                 title="روند ماهانه"
-                                subtitle={`درآمد، هزینه و سود خالص در ${fa(rangeMonths)} ماه اخیر`}
+                                subtitle={`درآمد خالص فروش، هزینه و سود خالص در ${fa(rangeMonths)} ماه اخیر`}
                                 action={
                                     months && (
                                         <Button
@@ -211,7 +212,7 @@ export function ProfitPage() {
                             {/* 5. Daily revenue and payment methods */}
                             <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
                                 <SectionCard
-                                    title="درآمد روزانه"
+                                    title="درآمد خالص فروش روزانه"
                                     subtitle={selected ? `${selected.label_fa}` : undefined}
                                 >
                                     {selected?.daily ? (
@@ -262,10 +263,18 @@ export function ProfitPage() {
 
                             {/* 8. Per panel */}
                             <SectionCard
-                                title="به تفکیک پنل"
-                                subtitle={selected ? `${selected.label_fa} · فروش هر پنل و سود آن` : undefined}
+                                title="رتبه‌بندی پنل‌ها"
+                                subtitle={selected ? `${selected.label_fa} · حجم خرید، درآمد فروش و سود` : undefined}
                             >
-                                {selected ? <PanelTable key={selected.key} rows={selected.per_admin} /> : <Quiet />}
+                                {selected ? (
+                                    <div className="space-y-6">
+                                        <PanelRankingsCard s={selected} />
+                                        <div className="border-t border-border pt-5">
+                                            <h3 className="pf-body mb-3 font-bold tracking-normal">جزئیات فروش و سود هر پنل</h3>
+                                            <PanelTable key={selected.key} rows={selected.per_admin} />
+                                        </div>
+                                    </div>
+                                ) : <Quiet />}
                             </SectionCard>
 
                             {/* 9. Black Friday */}
@@ -291,7 +300,7 @@ function MonthsTable({ months }: { months: NonNullable<ProfitOverview['months']>
         <Table>
             <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                    {['ماه', 'درآمد', 'هزینه', 'سود خالص', 'حاشیه سود'].map((h, i) => (
+                    {['ماه', 'درآمد فروش', 'هزینه', 'سود خالص', 'حاشیه سود ناخالص', 'حاشیه سود خالص'].map((h, i) => (
                         <TableHead key={h} className={cn('pf-body whitespace-nowrap px-3 font-bold', i === 0 ? 'text-start' : 'text-end')}>
                             {h}
                         </TableHead>
@@ -315,6 +324,9 @@ function MonthsTable({ months }: { months: NonNullable<ProfitOverview['months']>
                         </TableCell>
                         <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                             <Num>{faPercent(m.margin, 1)}</Num>
+                        </TableCell>
+                        <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                            <Num>{faPercent(m.revenue > 0 ? m.net_profit / m.revenue : null, 1)}</Num>
                         </TableCell>
                     </TableRow>
                 ))}

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type {
     ProfitBlackFriday,
     ProfitMonth,
@@ -49,9 +49,11 @@ function Tile({
 
 export function KpiTiles({ s }: { s: ProfitSelected }) {
     const p = s.previous
+    const netMargin = s.revenue > 0 ? s.net_profit / s.revenue : null
+    const previousNetMargin = p.revenue > 0 ? p.net_profit / p.revenue : null
     return (
         <div className="grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 xl:grid-cols-6">
-            <Tile label="درآمد" value={fa(s.revenue)} unit="تومان" note={versus(s.revenue, p.revenue)} />
+            <Tile label="درآمد خالص فروش" value={fa(s.revenue)} unit="تومان" note={versus(s.revenue, p.revenue)} />
             <Tile label="سود ناخالص" value={fa(s.profit)} unit="تومان" note={versus(s.profit, p.profit)} />
             <Tile
                 label="سود خالص"
@@ -60,14 +62,88 @@ export function KpiTiles({ s }: { s: ProfitSelected }) {
                 note={versus(s.net_profit, p.net_profit)}
                 tone={s.net_profit < 0 ? 'negative' : 'accent'}
             />
-            <Tile label="حاشیه سود" value={faPercent(s.margin, 1)} note={versusPoints(s.margin, p.margin)} />
+            <Tile label="حاشیه سود ناخالص" value={faPercent(s.margin, 1)} note={versusPoints(s.margin, p.margin)} />
             <Tile label="گیگ فروخته‌شده" value={fa(s.gb_sold)} unit="گیگ" note={versus(s.gb_sold, p.gb_sold)} />
             <Tile
-                label="میانگین قیمت هر گیگ"
+                label="میانگین وزنی قیمت فروش هر گیگ"
                 value={s.avg_price_per_gb === null ? '—' : fa(s.avg_price_per_gb)}
                 unit="تومان"
                 note={s.avg_price_per_gb === null ? 'فروشی با گیگ ثبت‌شده نیست' : versus(s.avg_price_per_gb, p.avg_price_per_gb)}
             />
+            <Tile label="حاشیه سود خالص" value={faPercent(netMargin, 1)} note={versusPoints(netMargin, previousNetMargin)} />
+        </div>
+    )
+}
+
+/** Paid traffic is the default notion of a panel's size; revenue and profit are separate rankings. */
+export function PanelRankingsCard({ s }: { s: ProfitSelected }) {
+    const [metric, setMetric] = useState<'gb_sold' | 'revenue' | 'profit'>('gb_sold')
+    const titles = {
+        gb_sold: { title: 'بیشترین حجم ترافیک فروخته‌شده', help: 'بر پایه‌ی گیگ فروخته‌شده در همین ماه' },
+        revenue: { title: 'بیشترین درآمد خالص فروش', help: 'درآمد فروش ثبت‌شده پس از تخفیف‌های ثبت‌شده' },
+        profit: { title: 'بیشترین سود ناخالص', help: 'درآمد خالص فروش منهای هزینه‌ی ترافیک' },
+    } as const
+    const panels = s.per_admin
+        .filter((row) => row.username !== '—')
+        .filter((row) => metric === 'gb_sold' ? row.gb_sold > 0 : row[metric] !== 0)
+        .sort((a, b) => b[metric] - a[metric] || a.username.localeCompare(b.username))
+        .slice(0, 5)
+    const rows: RankedRow[] = panels.map((panel, index) => ({
+        key: panel.username,
+        label: `${fa(index + 1)}. ${panel.username}`,
+        value: panel[metric],
+        display: metric === 'gb_sold' ? <Gb value={panel.gb_sold} /> : <Money value={panel[metric]} />,
+        tip: (
+            <div>
+                <TipTitle>{panel.username}</TipTitle>
+                <TipRow label="حجم فروخته‌شده" value={<Gb value={panel.gb_sold} />} />
+                <TipRow label="درآمد خالص فروش" value={<Money value={panel.revenue} />} />
+                <TipRow label="درآمد ردیف‌های دارای حجم" value={<Money value={panel.traffic_revenue} />} />
+                <TipRow label="درآمد بدون حجم ثبت‌شده" value={<Money value={panel.unknown_gb_revenue} />} />
+                <TipRow label="سود ناخالص" value={<Money value={panel.profit} />} />
+            </div>
+        ),
+        color: `var(--pf-o${Math.max(1, 5 - index)})`,
+    }))
+
+    return (
+        <div>
+            <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+                <div>
+                    <h3 className="pf-body font-bold tracking-normal">{titles[metric].title}</h3>
+                    <p className="pf-caption text-muted-foreground">{titles[metric].help}</p>
+                </div>
+                <div role="group" aria-label="نوع رتبه‌بندی پنل‌ها" className="flex rounded-lg border border-input bg-card p-1">
+                    {(['gb_sold', 'revenue', 'profit'] as const).map((key) => (
+                        <button
+                            key={key}
+                            type="button"
+                            aria-pressed={metric === key}
+                            onClick={() => setMetric(key)}
+                            className={cn(
+                                'pf-caption rounded-md px-2.5 py-1.5 font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                metric === key ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground'
+                            )}
+                        >
+                            {key === 'gb_sold' ? 'حجم خرید' : key === 'revenue' ? 'درآمد' : 'سود'}
+                        </button>
+                    ))}
+                </div>
+            </div>
+            {rows.length === 0 ? (
+                <Quiet>داده‌ای برای این رتبه‌بندی ثبت نشده است.</Quiet>
+            ) : rows.some((row) => row.value < 0) ? (
+                <ol className="space-y-2" aria-label={titles[metric].title}>
+                    {rows.map((row) => (
+                        <li key={row.key} className="pf-body flex items-baseline justify-between gap-3 rounded-md border border-border px-3 py-2">
+                            <span>{row.label}</span>
+                            <span className="shrink-0 font-bold">{row.display}</span>
+                        </li>
+                    ))}
+                </ol>
+            ) : (
+                <RankedBars rows={rows} ariaLabel={titles[metric].title} />
+            )}
         </div>
     )
 }
@@ -184,11 +260,11 @@ export function MethodsCard({ s }: { s: ProfitSelected }) {
         color: 'var(--pf-s1)',
     }))
     return (
-        <SectionCard title="روش‌های پرداخت" subtitle="سهم هر روش از مبلغ دریافتی این ماه">
+        <SectionCard title="ترکیب فروش ثبت‌شده" subtitle="مبلغ فروش بر پایه‌ی روش ثبت؛ فروش اعتباری و خرج کیف پول هم در آن است. دریافتی نقدی جداگانه در این گزارش قابل اتکا نیست.">
             {s.by_method === null ? (
                 <Quiet />
             ) : rows.length === 0 ? (
-                <Quiet>در این ماه دریافتی ثبت نشده است.</Quiet>
+                <Quiet>در این ماه فروش ثبت‌شده‌ای نیست.</Quiet>
             ) : (
                 <RankedBars rows={rows} ariaLabel="سهم روش‌های پرداخت" />
             )}
@@ -235,13 +311,13 @@ export function CustomersCard({ s }: { s: ProfitSelected }) {
     const parts =
         c && c.top1_share !== null && c.top5_share !== null
             ? [
-                  { key: 'top1', label: 'بزرگ‌ترین پنل', share: c.top1_share, step: 5 as const },
-                  { key: 'top5', label: 'چهار پنل بعدی', share: Math.max(0, c.top5_share - c.top1_share), step: 3 as const },
+                  { key: 'top1', label: 'بیشترین سهم درآمد فروش', share: c.top1_share, step: 5 as const },
+                  { key: 'top5', label: 'چهار پنل بعدی از نظر درآمد', share: Math.max(0, c.top5_share - c.top1_share), step: 3 as const },
                   { key: 'rest', label: 'بقیه', share: Math.max(0, 1 - c.top5_share), step: 1 as const },
               ]
             : null
     return (
-        <SectionCard title="مشتریان" subtitle="پنل‌هایی که در این ماه خرید کرده‌اند">
+        <SectionCard title="مشتریان و تمرکز درآمد" subtitle="خریداران ماه و سهم درآمد فروش شناسایی‌شده به تفکیک پنل">
             <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
                 <Stat label="خریداران فعال">
                     <Num>{fa(s.active_buyers)}</Num>
@@ -252,12 +328,12 @@ export function CustomersCard({ s }: { s: ProfitSelected }) {
                 <Stat label="خریداران ازدست‌رفته">
                     <Num>{fa(s.lost_buyers)}</Num>
                 </Stat>
-                <Stat label="درآمد هر پنل">
+                <Stat label="درآمد فروش به‌ازای هر پنل">
                     {s.arpu === null ? '—' : <Money value={s.arpu} unitClassName="pf-caption font-normal" />}
                 </Stat>
             </dl>
             <div className="mt-6 border-t border-border pt-5">
-                <h3 className="pf-body mb-3 font-bold tracking-normal">وابستگی به چند پنل بزرگ</h3>
+                <h3 className="pf-body mb-3 font-bold tracking-normal">تمرکز درآمد فروش</h3>
                 {parts ? (
                     <StackedBar
                         ariaLabel="سهم بزرگ‌ترین پنل‌ها از درآمد"
@@ -274,7 +350,7 @@ export function CustomersCard({ s }: { s: ProfitSelected }) {
                 )}
                 {c?.top1_username && c.top1_share !== null && (
                     <p className="pf-caption mt-2 text-muted-foreground">
-                        بزرگ‌ترین پنل: <span className="font-bold text-foreground">{c.top1_username}</span>
+                        بیشترین سهم از درآمد فروش: <span className="font-bold text-foreground">{c.top1_username}</span>
                     </p>
                 )}
             </div>
@@ -287,7 +363,7 @@ export function CustomersCard({ s }: { s: ProfitSelected }) {
 export function ReceivablesCard({ r }: { r: ProfitReceivables | null }) {
     const steps = [1, 2, 4, 5] as const
     return (
-        <SectionCard title="مطالبات و بدهی‌ها" subtitle="وضعیت همین حالا، نه فقط این ماه">
+        <SectionCard title="مطالبات و بدهی‌ها" subtitle="مانده‌ی فعلی؛ این ارقام مربوط به پایان ماه انتخاب‌شده نیستند">
             {r === null ? (
                 <Quiet />
             ) : (
@@ -452,7 +528,7 @@ export function BlackFridayCard({ bf }: { bf: ProfitBlackFriday }) {
         ['تعداد خریداران', <Num key="b">{fa(bf.buyers)}</Num>],
         ['گیگ پرداخت‌شده', <Gb key="c" value={bf.paid_gb} />],
         ['گیگ هدیه', <Gb key="d" value={bf.gift_gb} />],
-        ['مبلغ دریافتی', <Money key="e" value={bf.card_amount + bf.wallet_amount} />],
+        ['پرداخت کارت و کیف پول', <Money key="e" value={bf.card_amount + bf.wallet_amount} />],
         ['کارت به کارت', <Money key="f" value={bf.card_amount} />],
         ['کیف پول', <Money key="g" value={bf.wallet_amount} />],
         ['تخفیف داده‌شده', <Money key="h" value={bf.discount + bf.settlements_discount} />],
@@ -462,7 +538,7 @@ export function BlackFridayCard({ bf }: { bf: ProfitBlackFriday }) {
     return (
         <SectionCard
             title={bf.active ? 'بلک‌فرایدی' : 'بلک‌فرایدی (پایان‌یافته)'}
-            subtitle="نتیجه‌ی رویداد، جدا از بقیه‌ی فروش"
+            subtitle="خلاصه‌ی خریدها و تسویه‌های رویداد؛ مبالغ کیف پول معادل وجه نقد دریافتی نیستند"
         >
             <dl className="grid grid-cols-2 gap-x-6 gap-y-4 md:grid-cols-3 xl:grid-cols-6">
                 {items.map(([label, value]) => (
@@ -485,11 +561,14 @@ export function BlackFridayCard({ bf }: { bf: ProfitBlackFriday }) {
 /* -------------------------------------------------------------- misc */
 
 export function UnknownGbNote({ s }: { s: ProfitMonth | ProfitSelected }) {
-    if (s.unknown_gb_revenue <= 0) return null
     return (
         <p className="pf-caption text-muted-foreground">
-            <Money value={s.unknown_gb_revenue} /> از درآمد این ماه، حجم (گیگ) ثبت‌شده ندارد؛ بنابراین هزینه‌ی آن در محاسبه‌ی سود
-            نیامده است.
+            میانگین وزنی قیمت = مبلغ ثبت‌شده در ردیف‌های فروش دارای حجم ÷ حجم همان ردیف‌ها. این نرخ تخفیف جداگانه‌ی بدهی را به خریدهای قبلی نسبت نمی‌دهد؛
+            بنابراین حاصل‌ضرب میانگین در حجم ممکن است با کل درآمد خالص فروش فرق کند. درآمد ردیف‌های دارای حجم: <Money value={s.traffic_revenue} />؛
+            درآمد ردیف‌های بدون حجم ثبت‌شده: <Money value={s.unknown_gb_revenue} />.
+            {s.unknown_gb_revenue > 0 && (
+                <> <Money value={s.unknown_gb_revenue} /> درآمد فروش حجم مشخصی ندارد و برای آن هزینه‌ی ترافیک محاسبه نشده است.</>
+            )}
         </p>
     )
 }
