@@ -118,7 +118,7 @@ async def approve_request(bot: Bot, request_id: int, reviewer_id: int) -> Outcom
         balance = db.get_wallet_balance(req.admin_telegram_id)
         await _tell(
             bot, req.admin_telegram_id,
-            texts.WALLET_CHARGED_ADMIN.format(amount=req.toman_amount, balance=balance),
+            texts.WALLET_DEPOSIT_APPROVED.format(amount=req.toman_amount, balance=balance),
         )
         await _maybe_unlock(bot, None, req.admin_telegram_id)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
