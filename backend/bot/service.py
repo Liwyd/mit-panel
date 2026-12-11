@@ -107,7 +107,10 @@ async def _run_bot() -> None:
     _attach_routers(dp, all_routers)
 
     logger.info("Bot polling starting")
-    await bot.delete_webhook(drop_pending_updates=True)
+    # Keep updates Telegram queued while a brief process restart is in flight.
+    # Receipt callbacks/messages are idempotent downstream, so replaying them
+    # is safe; dropping them would permanently lose customer payments.
+    await bot.delete_webhook(drop_pending_updates=False)
 
     background = [
         asyncio.create_task(_supervised("maintenance_scheduler", partial(run_maintenance_scheduler, bot))),
