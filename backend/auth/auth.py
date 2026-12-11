@@ -86,9 +86,10 @@ def suspended_message(reason: str) -> str:
 def get_current_admin(
     token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
 ):
-    credentials_exception = JSONResponse(
+    credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        content={"success": False, "message": "Could not validate credentials"},
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
     )
     try:
         payload = jwt.decode(token, config.JWT_SECRET_KEY, algorithms=["HS256"])
@@ -130,9 +131,9 @@ def get_current_admin(
 def get_current_superadmin(admin: dict = Depends(get_current_admin)):
     """Verify that the current user is a superadmin"""
     if admin.get("role") != "superadmin":
-        raise JSONResponse(
+        raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            content={"success": False, "message": "Access denied. Only superadmin can access this endpoint"},
+            detail="Access denied. Only superadmin can access this endpoint",
         )
     return admin
 
