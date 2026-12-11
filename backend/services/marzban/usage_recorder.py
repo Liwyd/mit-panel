@@ -42,6 +42,11 @@ PAGE_SIZE = 500
 # Pacing inside one panel's user list, so a very large panel is read over a
 # few seconds instead of back-to-back calls (same values the usage sync uses).
 PAGE_DELAY = 0.25
+# Per-page read bound for the recorder's full-inventory walk. On a panel with
+# thousands of accounts a page can take well over the 10s interactive default;
+# that timeout aborted every pass (18 consecutive failures in production)
+# instead of recording anything. Interactive requests keep the short default.
+PAGE_TIMEOUT = 30
 BETWEEN_PANELS = 1.0
 # How often the 90-day retention prune runs, counted in passes.
 PRUNE_EVERY = 12
@@ -89,7 +94,11 @@ async def _read_panel(panel) -> tuple[list[dict], list[customer_activity.User] |
 
         api = APIService(url=panel.url, username=panel.username, password=panel.password)
         raw = asyncio.run(
-            api.get_all_users_paginated(page_size=PAGE_SIZE, page_delay=PAGE_DELAY)
+            api.get_all_users_paginated(
+                page_size=PAGE_SIZE,
+                page_delay=PAGE_DELAY,
+                page_timeout=PAGE_TIMEOUT,
+            )
         )
         slim = []
         for user in raw:

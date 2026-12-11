@@ -147,6 +147,18 @@ def test_every_request_carries_a_timeout():
     assert session.calls[0]["timeout"] == marzban_api.REQUEST_TIMEOUT
 
 
+def test_pagination_page_timeout_can_be_extended_for_background_reads():
+    """The recorder walks thousands of users in the background; a page that
+    takes longer than the interactive bound must not abort the pass."""
+    svc, session = service(
+        [FakeResponse(payload={"total": 2, "users": [{"username": "a"}, {"username": "b"}]})]
+    )
+
+    asyncio.run(svc.get_all_users_paginated(page_size=2, page_timeout=30))
+
+    assert session.calls[0]["timeout"] == 30
+
+
 def test_user_pages_stop_at_the_reported_total():
     def page(offset, users):
         return FakeResponse(payload={"total": 3, "users": users})

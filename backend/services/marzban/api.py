@@ -147,12 +147,17 @@ class APIService:
 
     async def get_users_page(
         self, offset: int = 0, limit: int = 500, owners: list[str] | None = None,
+        *, timeout: float = REQUEST_TIMEOUT,
     ) -> tuple[list[dict], int | None]:
         """One page of /api/users, returning (users, total).
 
         `total` is Marzban's own count for the query and is what makes an
         incomplete read detectable: callers must not act on a partial list,
         or a short page would look like every user having been deleted.
+
+        `timeout` bounds this read only. Interactive requests keep the short
+        REQUEST_TIMEOUT; a background full-inventory walk may pass a larger
+        bound so a slow page does not abort the whole pass.
         """
         await self._login()
         params = {"offset": offset, "limit": limit}
@@ -163,7 +168,7 @@ class APIService:
             f"{self.url}api/users",
             headers=self.headers,
             params=params,
-            timeout=REQUEST_TIMEOUT,
+            timeout=timeout,
         )
         if response.status_code != 200:
             raise MarzbanAPIError(
@@ -180,12 +185,14 @@ class APIService:
 
     async def get_all_users_paginated(
         self, page_size: int = 500, page_delay: float = 0.0,
-        *, owners: list[str] | None = None,
+        *, owners: list[str] | None = None, page_timeout: float = REQUEST_TIMEOUT,
     ) -> list[dict]:
         """Every user on the panel. Aborts rather than returning a partial read.
 
         `page_delay` paces the requests so a very large panel is read over a
-        few seconds instead of being hit with back-to-back calls.
+        few seconds instead of being hit with back-to-back calls. `page_timeout`
+        is the read bound for each page of this walk; it does not change the
+        timeout of any other panel call.
         """
         collected: list[dict] = []
         offset = 0
@@ -196,10 +203,9 @@ class APIService:
         self.user_inventory_verified = False
 
         while True:
-            if owners is None:
-                page, page_total = await self.get_users_page(offset, page_size)
-            else:
-                page, page_total = await self.get_users_page(offset, page_size, owners=owners)
+            page, page_total = await self.get_users_page(
+                offset, page_size, owners=owners, timeout=page_timeout
+            )
             if total is not None and page_total is not None and page_total != total:
                 raise MarzbanAPIError("Could not verify the billing user count" if owners else "The user count changed while paging")
             verified &= page_total is not None

@@ -297,7 +297,7 @@ def test_health_uses_operational_financial_and_historical_signals():
 def test_incomplete_listing_report_and_mutation_error_do_not_hide_upstream_result(monkeypatch):
     svc = APIService("http://mock", "u", "p")
 
-    async def page(offset, limit):
+    async def page(offset, limit, **kwargs):
         return ([{"username": "user", "admin": None}], 2) if offset == 0 else ([], 2)
 
     monkeypatch.setattr(svc, "get_users_page", page)
