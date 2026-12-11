@@ -15,6 +15,7 @@ import { Num, Quiet, SectionCard, SkeletonCard } from './profit/parts'
 import {
     BlackFridayCard,
     CustomersCard,
+    FinancialFlowCard,
     KpiTiles,
     MethodsCard,
     PriceBandsCard,
@@ -170,6 +171,7 @@ export function ProfitPage() {
                                 <>
                                     <KpiTiles s={selected} />
                                     <UnknownGbNote s={selected} />
+                                    <FinancialFlowCard s={selected} />
                                 </>
                             ) : (
                                 <SectionCard title="شاخص‌های ماه">

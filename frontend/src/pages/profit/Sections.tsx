@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils'
 import { fa, faFactor, faPercent, versus, versusPoints } from './format'
 import { Gb, Money, Num, Quiet, SectionCard, Stat } from './parts'
 import { RankedBars, type RankedRow } from './RankedBars'
+import { rankPanels } from './panelRanking'
 import { StackedBar } from './StackedBar'
 import { TipRow, TipTitle } from './useChartTip'
 
@@ -83,7 +84,7 @@ export function FinancialFlowCard({ s }: { s: ProfitSelected }) {
             subtitle="مبالغ و حجم‌های ثبت‌شده در همین دوره؛ مانده‌های فعلی در بخش مطالبات جداگانه‌اند"
         >
             <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 xl:grid-cols-4">
-                <Stat label="فروش ناخالص، پیش از تخفیف">
+                <Stat label="فروش ثبت‌شده پیش از تعدیلات جداگانه">
                     <Money value={s.gross_sales} unitClassName="pf-caption font-normal" />
                 </Stat>
                 <Stat label="تخفیف بلک‌فرایدی">
@@ -103,6 +104,9 @@ export function FinancialFlowCard({ s }: { s: ProfitSelected }) {
                 </Stat>
                 <Stat label="افزایش اعتبار کیف پول؛ بدون واریز نقدی">
                     <Money value={s.wallet_adjustments} unitClassName="pf-caption font-normal" />
+                </Stat>
+                <Stat label="افزایش اعتبار با منبع نامشخص">
+                    <Money value={s.wallet_adjustments_unknown} unitClassName="pf-caption font-normal" />
                 </Stat>
                 <Stat label="وجه نقد ثبت‌شده از وصول بدهی">
                     <Money value={s.settlement_cash_received} unitClassName="pf-caption font-normal" />
@@ -128,7 +132,7 @@ export function FinancialFlowCard({ s }: { s: ProfitSelected }) {
                 </Stat>
             </dl>
             <p className="pf-caption mt-4 text-muted-foreground">
-                فروش ناخالص منهای تخفیف‌ها و بخشودگی‌ها برابر درآمد خالص فروش است. حجم هدیهٔ خالص = هدیهٔ ثبت‌شده − حجم هدیه‌ای که به فروش تبدیل شده است.
+                فروش ثبت‌شده منهای تخفیف‌ها و بخشودگی‌های جداگانه برابر درآمد خالص فروش است؛ این عدد الزاماً فهرست‌قیمتِ پیش از تخفیفِ زمان خرید نیست. حجم هدیهٔ خالص = هدیهٔ ثبت‌شده − حجم هدیه‌ای که به فروش تبدیل شده است.
                 واریز کیف پول و وصول بدهی، خودشان فروش ترافیک نیستند. دریافتی نقدی ناقص است و از خریدهای کیف پول یا اعتباری استنتاج نمی‌شود.
             </p>
         </SectionCard>
@@ -143,11 +147,7 @@ export function PanelRankingsCard({ s }: { s: ProfitSelected }) {
         revenue: { title: 'بیشترین درآمد خالص فروش', help: 'درآمد فروش ثبت‌شده پس از تخفیف‌های ثبت‌شده' },
         profit: { title: 'بیشترین سود ناخالص', help: 'درآمد خالص فروش منهای هزینه‌ی ترافیک' },
     } as const
-    const panels = s.per_admin
-        .filter((row) => row.username !== '—')
-        .filter((row) => metric === 'gb_sold' ? row.gb_sold > 0 : row[metric] !== 0)
-        .sort((a, b) => b[metric] - a[metric] || a.username.localeCompare(b.username))
-        .slice(0, 5)
+    const panels = rankPanels(s.per_admin, metric)
     const rows: RankedRow[] = panels.map((panel, index) => ({
         key: panel.username,
         label: `${fa(index + 1)}. ${panel.username}`,

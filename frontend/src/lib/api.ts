@@ -607,10 +607,26 @@ export const serverAPI = {
 export interface ProfitAdminRow {
     username: string
     revenue: number
-    traffic_revenue: number
+    traffic_revenue_gross: number
+    traffic_discount: number
+    traffic_revenue_net: number
+    service_revenue: number
     unknown_gb_revenue: number
     gb_sold: number
     gb_free: number
+    gb_free_granted: number
+    gb_free_reclassified: number
+    gross_sales: number
+    gross_discounts: number
+    bf_discount: number
+    debt_waiver: number
+    receivable_sales: number
+    settlement_collections: number
+    wallet_deposits: number
+    wallet_adjustments: number
+    wallet_adjustments_unknown: number
+    settlement_cash_received: number
+    cash_received_recorded: number
     avg_price_per_gb: number | null
     cost: number
     profit: number
@@ -620,7 +636,9 @@ export interface ProfitAdminRow {
 
 export interface ProfitFigures {
     revenue: number
-    traffic_revenue: number
+    traffic_revenue_gross: number
+    traffic_discount: number
+    traffic_revenue_net: number
     cost: number
     profit: number
     margin: number | null
@@ -628,7 +646,21 @@ export interface ProfitFigures {
     gb_free: number
     avg_price_per_gb: number | null
     unknown_gb_revenue: number
+    service_revenue: number
     bf_discount: number
+    debt_waiver: number
+    gross_sales: number
+    gross_discounts: number
+    receivable_sales: number
+    settlement_collections: number
+    wallet_deposits: number
+    wallet_adjustments: number
+    wallet_adjustments_unknown: number
+    settlement_cash_received: number
+    cash_received_recorded: number
+    cash_receipts_complete: boolean
+    gb_free_granted: number
+    gb_free_reclassified: number
     fixed_cost: number
     net_profit: number
 }
