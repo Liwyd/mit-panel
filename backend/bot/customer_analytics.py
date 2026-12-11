@@ -328,7 +328,8 @@ def report(selected_key=None, comparison_key=None, trend_months=12, now=None) ->
     selected, comparison, partial = comparison_windows(selected_key, comparison_key, now)
     today = now.astimezone(TEHRAN).date()
     keys = [selected.key]
-    for _ in range(max(trend_months, 4) - 1):
+    # Display length is a chart preference. Health and averages always see the same history.
+    for _ in range(11):
         keys.append(profit.previous_key_of(keys[-1]))
     trend = [_full_window(key) for key in keys]
     full_history = [window for window in trend if window.end <= today]

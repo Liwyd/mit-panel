@@ -253,7 +253,9 @@ def init_db() -> None:
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS retention_events (
                 event_key TEXT PRIMARY KEY,
+                panel_id INTEGER NOT NULL,
                 customer_key TEXT NOT NULL,
+                generation TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 observed_at INTEGER NOT NULL,
                 source TEXT NOT NULL

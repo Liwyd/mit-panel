@@ -145,6 +145,8 @@ def test_confirmed_mutation_retry_and_two_real_resets_count_one_user(customers, 
         assert result == {"created": 1, "deleted": 1, "reset": 2}
         result = dict(conn.execute("SELECT kind, count(*) FROM retention_unique_users GROUP BY kind"))
         assert result == {"created": 1, "reset": 1}
+        event_ids = conn.execute("SELECT DISTINCT panel_id, generation FROM retention_events WHERE kind = 'reset'").fetchall()
+        assert len(event_ids) == 1 and event_ids[0][0] == 1 and len(event_ids[0][1]) == 32
 
 
 def test_transfer_discontinuities_and_missing_user_are_never_reset_or_delete(customers):
@@ -169,6 +171,8 @@ def test_partial_or_duplicate_inventory_does_not_mutate_baselines(customers):
         pass_at(start + timedelta(minutes=5), user("one"), user("one"))
     with pytest.raises(MarzbanAPIError):
         activity.inventory_user({"username": "one", "status": "active"})
+    with pytest.raises(MarzbanAPIError, match="generation"):
+        activity.inventory_user({"username": "one", "status": "active", "admin": None})
     pass_at(start + timedelta(minutes=25), user("one", used=145))
     with closing(customers._connect()) as conn:
         row = conn.execute("SELECT bytes, covered, polling_gap FROM retention_days WHERE customer_key = ?",
@@ -348,13 +352,27 @@ if (csv.split('\r\n').length !== 29 || !csv.includes(`"'=SUM(A1)"`)) throw Error
 def test_new_reactivated_and_inactive_require_their_own_history():
     inactive = {key: 0 for key in (*health.OPERATIONS, *health.SECONDARY)}
     active = {key: 10 for key in inactive}
-    assert classify(inactive, active, [inactive, inactive])["category"] == "newly_active"
-    assert classify(inactive, active, [active, inactive])["category"] == "reactivated"
-    assert classify(active, inactive, [active])["category"] == "potentially_inactive"
+    first = classify(inactive, active, [inactive, inactive])
+    back = classify(inactive, active, [active, inactive])
+    paused = classify(active, inactive, [active])
+    assert first["category"] == "newly_active" and "first_observed_activity" in first["signals"]
+    assert back["category"] == "reactivated" and "resumed_activity" in back["signals"]
+    assert paused["category"] == "potentially_inactive" and "observed_inactivity" in paused["signals"]
     assert classify(active, inactive, [dict.fromkeys(active)])["category"] == "high_churn_risk"
     # Missing observation history alone can never establish inactivity or reactivation.
     assert classify({}, inactive)["category"] == "insufficient"
     assert classify({}, active, [active])["category"] == "insufficient"
+
+
+def test_chart_display_range_does_not_change_customer_assessment_or_averages(customers):
+    book(customers, at("1404-12", 1), "card", 75_000, 1)
+    book(customers, at("1405-04", 5), "card", 30_000, 1)
+    book(customers, at(MEHR, 4), "card", 10_000, 1)
+    book(customers, at(AZAR, 1), "card", 2_000, 1)
+    short = row_for(analytics.report(AZAR, ABAN, 3, at(AZAR, 3)), "alpha")
+    long = row_for(analytics.report(AZAR, ABAN, 12, at(AZAR, 3)), "alpha")
+    assert len(short.pop("trend")) == 3 and len(long.pop("trend")) == 12
+    assert short == long
 
 
 def test_full_report_keeps_every_qualifying_customer_and_legacy_balance_is_context(customers):
@@ -446,3 +464,16 @@ def test_financial_sidecars_leave_legacy_sale_and_cash_reader_shapes_intact(cust
                             (sale["id"],)).fetchone()[0] == expected
         assert conn.execute("SELECT customer_key FROM retention_cash_owners WHERE source_type = ? AND source_id = ?",
                             ("test", "receipt")).fetchone()[0] == expected
+
+    usage_invoice = customers.create_invoice(
+        telegram_id=101, amount=9_000, description=None, due_at=None, admin_username="alpha",
+        usage_gb=3, billing_kind="usage_traffic",
+    )
+    customers.record_sale(
+        telegram_id=101, username="alpha", gb=3, amount=9_000, method="invoice",
+        source_type="invoice", source_id=usage_invoice, created_at=booked.isoformat(),
+    )
+    result = row_for(analytics.report(AZAR, ABAN, 3, at(AZAR, 3)), "alpha")
+    assert result["current"]["revenue"] == 21_000
+    assert result["current"]["cost"] == 5_000
+    assert result["current"]["purchased_gb"] == 2 and result["current"]["purchases"] == 1

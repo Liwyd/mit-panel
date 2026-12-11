@@ -79,6 +79,8 @@ def inventory_user(raw: dict) -> User:
         raise MarzbanAPIError("Missing ownership or status data in customer inventory")
     name_key = _digest(name)
     birth_key = _birth_key(raw.get("created_at"))
+    if birth_key is None and type(raw.get("id")) is not int:
+        raise MarzbanAPIError("Missing user generation in customer inventory")
     generation = _generation(raw, name_key, birth_key)
     return User(
         name_key, generation, timestamp(raw.get("created_at")), birth_key, type(raw.get("id")) is int,
@@ -115,10 +117,11 @@ def _unique(conn, key: str, kind: str, generation: str, stamp: int) -> None:
     )
 
 
-def _event(conn, event_key: str, key: str, kind: str, stamp: int, source: str, generation: str) -> None:
+def _event(conn, event_key: str, panel_id: int, key: str, kind: str, stamp: int, source: str, generation: str) -> None:
     if not conn.execute(
-        "INSERT OR IGNORE INTO retention_events VALUES (?, ?, ?, ?, ?)",
-        (event_key, key, kind, stamp, source),
+        "INSERT OR IGNORE INTO retention_events "
+        "(event_key, panel_id, customer_key, generation, kind, observed_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (event_key, panel_id, key, generation, kind, stamp, source),
     ).rowcount:
         return
     conn.execute(
@@ -157,7 +160,7 @@ def confirmed(panel_id: int, admin_id: int, username: str, kind: str, raw: dict,
                     return
                 stamp = created
                 event_key = _digest(panel_id, "created", generation)
-            _event(conn, event_key, key, kind, stamp, "mit", generation)
+            _event(conn, event_key, panel_id, key, kind, stamp, "mit", generation)
     except sqlite3.Error:
         logger.exception("Could not record customer analytics event")
 
@@ -256,7 +259,8 @@ def _observe_users(conn, panel_id: int, users: list[User], owners, aliases, befo
                 gaps.update(k for k in (old_key, key) if k)
                 for k, kind in ((old_key, "transferred_out"), (key, "transferred_in")):
                     if k:
-                        _event(conn, _digest(panel_id, stamp, generation, kind), k, kind, stamp, "observed", generation)
+                        _event(conn, _digest(panel_id, stamp, generation, kind), panel_id,
+                               k, kind, stamp, "observed", generation)
             elif key:
                 if user.lifetime is None or old["lifetime"] is None or user.lifetime < old["lifetime"]:
                     gaps.add(key)
@@ -266,14 +270,17 @@ def _observe_users(conn, panel_id: int, users: list[User], owners, aliases, befo
                 if user.status != old["status"]:
                     kind = {"disabled": "disabled", "expired": "expired", "active": "reactivated"}.get(user.status)
                 if kind:
-                    _event(conn, _digest(panel_id, stamp, generation, kind), key, kind, stamp, "observed", generation)
+                    _event(conn, _digest(panel_id, stamp, generation, kind), panel_id,
+                           key, kind, stamp, "observed", generation)
                 if user.expires and old["expires"] and user.expires > old["expires"]:
-                    _event(conn, _digest(panel_id, stamp, generation, "renewed"), key, "renewed", stamp, "observed", generation)
+                    _event(conn, _digest(panel_id, stamp, generation, "renewed"), panel_id,
+                           key, "renewed", stamp, "observed", generation)
                 if user.quota and old["quota"] and user.quota > old["quota"]:
-                    _event(conn, _digest(panel_id, stamp, generation, "quota_extended"), key, "quota_extended", stamp, "observed", generation)
+                    _event(conn, _digest(panel_id, stamp, generation, "quota_extended"), panel_id,
+                           key, "quota_extended", stamp, "observed", generation)
         elif key and not first_time:
             if user.created_at is not None and before <= user.created_at <= stamp:
-                _event(conn, _digest(panel_id, "created", generation), key, "created",
+                _event(conn, _digest(panel_id, "created", generation), panel_id, key, "created",
                        user.created_at, "observed", generation)
                 delta = user.lifetime or 0
                 if user.lifetime is None:

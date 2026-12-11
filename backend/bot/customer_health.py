@@ -119,13 +119,15 @@ def classify(current: dict, differences: dict, history: list[dict], earlier: lis
 
     if recent is False and prior is True and covered == len(OPERATIONS) and any(value is True for value in earlier_activity):
         category = "potentially_inactive"
-        evidence.extend(key for key in ("created", "resets", "consumption_gb", "purchases") if key not in evidence)
+        add_flag("observed_inactivity", "created", "resets", "consumption_gb", "purchases")
     elif len(down) >= 3 and not up and ((severe >= 1 and len(finance_down) >= 2) or trend["declining"] >= 2):
         category = "high_churn_risk"
     elif recent is True and prior is False and any(value is True for value in earlier_activity):
         category = "reactivated"
+        add_flag("resumed_activity", *(key for key in (*OPERATIONS, "purchases") if (current.get(key) or 0) > 0))
     elif recent is True and prior is False and earlier_activity and all(value is False for value in earlier_activity):
         category = "newly_active"
+        add_flag("first_observed_activity", *(key for key in (*OPERATIONS, "purchases") if (current.get(key) or 0) > 0))
     elif len(up) >= 3 and not down and len(finance_up) >= 2:
         category = "strong_growth"
     elif len(up) >= 2 and len(up) > len(down):
@@ -139,7 +141,7 @@ def classify(current: dict, differences: dict, history: list[dict], earlier: lis
     else:
         category = "stable"
     if not evidence:
-        evidence = [key for key in OPERATIONS if differences[key]["percent"] is not None]
+        evidence = [key for key in OPERATIONS if differences[key]["absolute"] is not None]
     confidence = "high" if covered == 4 and trend["declining"] >= 2 else "medium" if covered >= 3 else "low"
     return {
         "category": category, "priority": RISK_ORDER[category],
