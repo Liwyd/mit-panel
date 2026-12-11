@@ -88,33 +88,74 @@ def _previous(year: int, month: int) -> tuple[int, int]:
 def _new_bucket() -> dict:
     return {
         "revenue": 0, "taken": 0, "discount": 0,
-        "gb_sold": 0.0, "gb_free": 0.0,
-        "priced_amount": 0, "priced_gb": 0.0,
+        "bf_discount": 0, "debt_waiver": 0,
+        "receivable_sales": 0, "settlement_collections": 0,
+        "wallet_deposits": 0, "wallet_adjustments": 0,
+        "wallet_adjustments_unknown": 0,
+        "settlement_cash_received": 0,
+        "gb_sold": 0.0, "gb_free": 0.0, "gb_free_granted": 0.0,
+        "gb_free_reclassified": 0.0,
+        "traffic_revenue_gross": 0, "traffic_discount": 0,
+        "priced_gb": 0.0,
         "unknown_gb_revenue": 0,
+        "service_revenue": 0,
+        "cash_received_recorded": 0,
     }
 
 
 def _add(bucket: dict, sale) -> None:
-    if sale.method == db.BF_DISCOUNT_METHOD:
+    if sale.method in (db.BF_DISCOUNT_METHOD, db.DEBT_WAIVER_METHOD):
         bucket["revenue"] += sale.amount
         bucket["discount"] -= sale.amount
+        bucket["traffic_discount"] -= sale.amount
+        if sale.method == db.BF_DISCOUNT_METHOD:
+            bucket["bf_discount"] -= sale.amount
+        else:
+            bucket["debt_waiver"] -= sale.amount
     elif sale.method == db.GRANT_METHOD:
         bucket["gb_free"] += sale.gb
+        bucket["gb_free_granted"] += sale.gb
+    elif sale.method == db.GRANT_REVERSAL_METHOD:
+        bucket["gb_free"] += sale.gb
+        bucket["gb_free_reclassified"] -= sale.gb
+    elif sale.method == db.SETTLEMENT_METHOD:
+        bucket["settlement_collections"] += sale.amount
+    elif sale.method == db.WALLET_CHARGE_METHOD:
+        # Approved wallet receipts have a matching cash-receipt purpose and
+        # are funding liabilities, not manual balance adjustments.  Legacy
+        # rows without a source identity cannot be safely classified.
+        if sale.source_type == "manual_wallet_adjustment":
+            bucket["wallet_adjustments"] += sale.amount
+        elif sale.source_type != "topup_request":
+            bucket["wallet_adjustments_unknown"] += sale.amount
     elif sale.method not in db.NOT_SALES:
         bucket["revenue"] += sale.amount
         bucket["taken"] += sale.amount
+        if sale.method == "weekly":
+            bucket["receivable_sales"] += sale.amount
         bucket["gb_sold"] += sale.gb
         if sale.gb > 0:
-            bucket["priced_amount"] += sale.amount
+            bucket["traffic_revenue_gross"] += sale.amount
             bucket["priced_gb"] += sale.gb
+        elif sale.revenue_class == "service":
+            bucket["service_revenue"] += sale.amount
         else:
             bucket["unknown_gb_revenue"] += sale.amount
+
+
+def _add_cash(bucket: dict, receipt: dict) -> None:
+    bucket["cash_received_recorded"] += int(receipt["amount"])
+    if receipt.get("purpose") == "wallet_deposit":
+        bucket["wallet_deposits"] += int(receipt["amount"])
+    elif receipt.get("purpose") == "settlement":
+        bucket["settlement_cash_received"] += int(receipt["amount"])
 
 
 def _figures(bucket: dict, unit_cost: float) -> dict:
     cost = round((bucket["gb_sold"] + bucket["gb_free"]) * unit_cost)
     revenue = bucket["revenue"]
     profit = revenue - cost
+    traffic_revenue_net = bucket["traffic_revenue_gross"] - bucket["traffic_discount"]
     return {
         "revenue": revenue,
         "cost": cost,
@@ -122,16 +163,33 @@ def _figures(bucket: dict, unit_cost: float) -> dict:
         "margin": profit / revenue if revenue > 0 else None,
         "gb_sold": round(bucket["gb_sold"], 2),
         "gb_free": round(bucket["gb_free"], 2),
+        "gb_free_granted": round(bucket["gb_free_granted"], 2),
+        "gb_free_reclassified": round(bucket["gb_free_reclassified"], 2),
         # Revenue attached to sale rows with a recorded GB quantity.  This is
         # kept separate from zero-GB ledger revenue (for example hand-raised
         # invoices); later debt waivers are separate ledger adjustments and
         # are not attributable to these rows without a source allocation.
-        "traffic_revenue": bucket["priced_amount"],
+        "traffic_revenue_gross": bucket["traffic_revenue_gross"],
+        "traffic_discount": bucket["traffic_discount"],
+        "traffic_revenue_net": traffic_revenue_net,
         "avg_price_per_gb": (
-            bucket["priced_amount"] / bucket["priced_gb"] if bucket["priced_gb"] > 0 else None
+            traffic_revenue_net / bucket["priced_gb"] if bucket["priced_gb"] > 0 else None
         ),
         "unknown_gb_revenue": bucket["unknown_gb_revenue"],
-        "bf_discount": bucket["discount"],
+        "service_revenue": bucket["service_revenue"],
+        "cash_received_recorded": bucket["cash_received_recorded"],
+        "cash_receipts_complete": False,
+        "cash_coverage": "source-recorded receipts only; legacy history is incomplete",
+        "gross_sales": bucket["taken"],
+        "gross_discounts": bucket["discount"],
+        "bf_discount": bucket["bf_discount"],
+        "debt_waiver": bucket["debt_waiver"],
+        "receivable_sales": bucket["receivable_sales"],
+        "settlement_collections": bucket["settlement_collections"],
+        "wallet_deposits": bucket["wallet_deposits"],
+        "wallet_adjustments": bucket["wallet_adjustments"],
+        "wallet_adjustments_unknown": bucket["wallet_adjustments_unknown"],
+        "settlement_cash_received": bucket["settlement_cash_received"],
     }
 
 
@@ -144,8 +202,15 @@ def _admin_rows(buckets: dict[str, dict], unit_cost: float, total_revenue: int) 
         rows.append({
             "username": name,
             **{k: figures[k] for k in (
-                "revenue", "traffic_revenue", "unknown_gb_revenue", "gb_sold", "gb_free",
-                "avg_price_per_gb", "cost", "profit", "margin"
+                "revenue", "traffic_revenue_gross", "traffic_discount", "traffic_revenue_net",
+                "unknown_gb_revenue", "service_revenue", "cash_received_recorded",
+                "gross_sales", "gross_discounts", "bf_discount", "debt_waiver",
+                "receivable_sales", "settlement_collections", "wallet_deposits",
+                "wallet_adjustments", "settlement_cash_received",
+                "wallet_adjustments_unknown",
+                "gb_sold", "gb_free", "gb_free_granted", "gb_free_reclassified",
+                "avg_price_per_gb", "cost",
+                "profit", "margin"
             )},
             "share": figures["revenue"] / total_revenue if total_revenue > 0 else None,
         })
@@ -184,6 +249,15 @@ def monthly_report(months: int = 6, now: datetime | None = None) -> dict:
             continue
         _add(totals[key], sale)
         _add(admins[key].setdefault(sale.username or NO_ADMIN, _new_bucket()), sale)
+    for receipt in db.list_cash_receipts_since(since):
+        day = day_of(receipt["created_at"])
+        if day is None:
+            continue
+        key = month_key(*to_jalali(day.year, day.month, day.day)[:2])
+        if key not in wanted_keys:
+            continue
+        _add_cash(totals[key], receipt)
+        _add_cash(admins[key].setdefault(receipt["username"] or NO_ADMIN, _new_bucket()), receipt)
 
     result = []
     for year, month in wanted:
@@ -546,6 +620,7 @@ def receivables(now: datetime | None = None) -> dict:
 def _selected(
     rows: list[_Row], key: str, today: datetime, current_key: str, settings: dict,
     fixed_for: dict[str, float], unit_cost: float, buyers: dict, previous_key: str,
+    cash_receipts: list[dict] | None = None,
 ) -> dict:
     """The selected month in depth. `buyers` is {"active": {key: panels},
     "first": {panel: first month key}}."""
@@ -556,6 +631,13 @@ def _selected(
     for row in in_month:
         _add(totals, row.sale)
         _add(admins.setdefault(row.sale.username or NO_ADMIN, _new_bucket()), row.sale)
+    for receipt in cash_receipts or []:
+        day = day_of(receipt["created_at"])
+        if day is None:
+            continue
+        if month_key(*to_jalali(day.year, day.month, day.day)[:2]) == key:
+            _add_cash(totals, receipt)
+            _add_cash(admins.setdefault(receipt["username"] or NO_ADMIN, _new_bucket()), receipt)
 
     fixed = fixed_for.get(key, 0)
     figures = _month_figures(totals, unit_cost, fixed)
@@ -567,6 +649,10 @@ def _selected(
     for row in rows:
         if row.key == previous_key:
             _add(prev_totals, row.sale)
+    for receipt in cash_receipts or []:
+        day = day_of(receipt["created_at"])
+        if day and month_key(*to_jalali(day.year, day.month, day.day)[:2]) == previous_key:
+            _add_cash(prev_totals, receipt)
     previous = _month_figures(prev_totals, unit_cost, fixed_for.get(previous_key, 0))
     previous["key"] = previous_key
     previous["label_fa"] = month_label(*parse_month_key(previous_key))
@@ -681,6 +767,7 @@ def overview(
     # The whole ledger: "first ever purchase" needs every row, and the volume
     # of a reseller's sales is small.
     rows = _safe("ledger", lambda: _rows(db.list_sales_since("")))
+    cash_receipts = _safe("cash receipts", lambda: db.list_cash_receipts_since("")) or []
     result: dict = {"settings": settings, "months": None, "selected": None}
     if rows is not None:
         buyers_active, buyers_first = _buyer_stats(rows)
@@ -720,6 +807,7 @@ def overview(
             lambda: _selected(
                 rows, selected_key, today, current_key, settings, fixed_for, unit_cost,
                 {"active": buyers_active, "first": buyers_first}, previous_key_of(selected_key),
+                cash_receipts,
             ),
         )
     result["receivables"] = _safe("receivables", lambda: receivables(now))
