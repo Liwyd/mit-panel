@@ -8,6 +8,7 @@ receipt -> submitted for review.
 from __future__ import annotations
 
 import html
+import math
 import os
 import uuid
 
@@ -24,7 +25,6 @@ from backend.bot import consumption, db, metering
 from backend.bot.consumption_ledger import BillingDeferred
 from backend.services.marzban.api import MarzbanAPIError
 from backend.bot.config import bot_config as settings
-from backend.bot.panel_client import PanelClientError
 from backend.bot import panel_client
 from backend.bot.units import bytes_to_gb
 
@@ -84,7 +84,7 @@ async def get_amount_gb(message: Message, state: FSMContext) -> None:
     except ValueError:
         amount = None
 
-    if amount is None or amount <= 0:
+    if amount is None or not math.isfinite(amount) or amount <= 0:
         await message.answer(texts.INVALID_AMOUNT_GB)
         return
     # Separate messages for the two bounds: "invalid number" tells someone who
@@ -116,81 +116,93 @@ async def _price_and_invoice(message: Message, state: FSMContext, amount: float)
         return
 
     total_price = round(amount * price_per_gb)
-    await state.update_data(amount_gb=amount, total_price=total_price)
+    await state.update_data(
+        amount_gb=amount, total_price=total_price, payment_attempt_id=uuid.uuid4().hex
+    )
     await state.set_state(TopUp.awaiting_payment)
-    await message.answer(
+    sent = await message.answer(
         texts.INVOICE_TEXT.format(gb=amount, price=total_price),
         reply_markup=keyboards.invoice_kb(),
     )
+    await state.update_data(payment_quote_message_id=sent.message_id)
 
 
 @router.callback_query(F.data == "topup_pay", TopUp.awaiting_payment)
-async def show_payment_methods(call: CallbackQuery) -> None:
+async def show_payment_methods(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if call.message.message_id != data.get("payment_quote_message_id"):
+        await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
+        return
     await call.answer()
-    await call.message.answer(
+    sent = await call.message.answer(
         texts.PAYMENT_METHODS_TEXT, reply_markup=keyboards.payment_methods_kb()
     )
+    await state.update_data(payment_methods_message_id=sent.message_id)
 
 
 @router.callback_query(F.data == "pay_method:wallet", TopUp.awaiting_payment)
 async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    data = await state.get_data()
-    username, price, gb = data["panel_username"], data["total_price"], data["amount_gb"]
     telegram_id = call.from_user.id
-
-    balance = db.get_wallet_balance(telegram_id)
-    if balance < price:
-        await call.answer()
-        await call.message.answer(
-            texts.WALLET_INSUFFICIENT.format(price=price, balance=balance),
-            reply_markup=keyboards.wallet_kb(),
-        )
+    if telegram_id in _in_flight_payments:
+        await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
         return
-
-    # Take the money first: if crediting the panel then fails we refund, which is
-    # safer than crediting traffic we might never manage to charge for.
-    if not db.spend_wallet(telegram_id, price):
-        await call.answer()
-        await call.message.answer(
-            texts.WALLET_INSUFFICIENT.format(price=price, balance=db.get_wallet_balance(telegram_id)),
-            reply_markup=keyboards.wallet_kb(),
-        )
-        return
-
+    _in_flight_payments.add(telegram_id)
     try:
-        result = await panel_client.topup(telegram_id, gb, username=username)
-    except PanelClientError as exc:
-        db.add_wallet_balance(telegram_id, price)  # refund
+        data = await state.get_data()
+        username, price, gb = data["panel_username"], data["total_price"], data["amount_gb"]
+        operation_id = data.get("payment_attempt_id")
+        if not operation_id:
+            await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
+            return
+        if call.message.message_id != data.get("payment_methods_message_id"):
+            await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
+            return
+
+        balance = db.get_wallet_balance(telegram_id)
+        if balance < price:
+            await call.answer()
+            await call.message.answer(
+                texts.WALLET_INSUFFICIENT.format(price=price, balance=balance),
+                reply_markup=keyboards.wallet_kb(),
+            )
+            return
+
+        try:
+            result = db.complete_topup_purchase(
+                telegram_id=telegram_id, username=username, paid_gb=gb, amount=price,
+                method="wallet", source_type="wallet_offer", source_id=operation_id,
+                wallet_debit=True,
+            )
+        except ValueError as exc:
+            await call.answer()
+            await call.message.answer(
+                texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb()
+            )
+            return
+
+        await state.clear()
+        db.clear_warning_bucket(username)
+        new_gb = bytes_to_gb(result.get("new_traffic_bytes"))
+        balance = result["wallet_balance"]
+
         await call.answer()
         await call.message.answer(
-            texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb()
+            texts.WALLET_PAID_SUCCESS.format(
+                added_gb=gb, username=username, new_gb=new_gb, balance=balance
+            ),
+            reply_markup=keyboards.main_menu_kb(),
         )
-        return
-
-    await state.clear()
-    db.clear_warning_bucket(username)
-    db.record_sale(
-        telegram_id=telegram_id, username=username, gb=gb, amount=price, method="wallet"
-    )
-    new_gb = bytes_to_gb(result.get("new_traffic_bytes"))
-    balance = db.get_wallet_balance(telegram_id)
-
-    await call.answer()
-    await call.message.answer(
-        texts.WALLET_PAID_SUCCESS.format(
-            added_gb=gb, username=username, new_gb=new_gb, balance=balance
-        ),
-        reply_markup=keyboards.main_menu_kb(),
-    )
-    for superadmin_id in settings.superadmin_id_list:
-        try:
-            await bot.send_message(
-                superadmin_id,
-                f"💼 خرید از کیف پول\n\n▪️ پنل: {username}\n👤 آیدی عددی: {telegram_id}\n"
-                f"📊 حجم: {gb:g} گیگابایت\n💰 مبلغ: {price:,} تومان",
-            )
-        except Exception:
-            continue
+        for superadmin_id in settings.superadmin_id_list:
+            try:
+                await bot.send_message(
+                    superadmin_id,
+                    f"💼 خرید از کیف پول\n\n▪️ پنل: {username}\n👤 آیدی عددی: {telegram_id}\n"
+                    f"📊 حجم: {gb:g} گیگابایت\n💰 مبلغ: {price:,} تومان",
+                )
+            except Exception:
+                continue
+    finally:
+        _in_flight_payments.discard(telegram_id)
 
 
 # aiogram runs each update as its own task, so a double-tap on a payment button
@@ -210,6 +222,10 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
     try:
         data = await state.get_data()
         username, price, gb = data["panel_username"], data["total_price"], data["amount_gb"]
+        operation_id = data.get("payment_attempt_id")
+        if not operation_id or call.message.message_id != data.get("payment_methods_message_id"):
+            await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
+            return
 
         mode = db.get_weekly_mode(username)
         if not mode:
@@ -219,11 +235,14 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
             await call.answer(texts.CONSUMPTION_NOT_ALLOWED, show_alert=True)
             return
 
-        # Credit is the whole point here: the traffic lands now and is billed at the
-        # end of the week, so there's no receipt or approval step.
+        source_type = "weekly_topup"
         try:
-            result = await panel_client.topup(telegram_id, gb, username=username)
-        except PanelClientError as exc:
+            result = db.complete_topup_purchase(
+                telegram_id=telegram_id, username=username, paid_gb=gb, amount=price,
+                method="weekly", source_type=source_type, source_id=operation_id,
+                credit_debt=True,
+            )
+        except ValueError as exc:
             await call.answer()
             await call.message.answer(
                 texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb()
@@ -232,12 +251,8 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
 
         await state.clear()
         db.clear_warning_bucket(username)
-        debt = db.add_debt(username, telegram_id, price)
-        # Sold now, billed at the end of the week — it belongs in today's sales.
-        db.record_sale(
-            telegram_id=telegram_id, username=username, gb=gb, amount=price, method="weekly"
-        )
-        new_gb = bytes_to_gb(result.get("new_traffic_bytes"))
+        debt = result["debt"]
+        new_gb = bytes_to_gb(result["new_traffic_bytes"])
 
         await call.answer()
         await call.message.answer(
