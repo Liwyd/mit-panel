@@ -150,6 +150,10 @@ def test_unknown_gb_revenue_counts_as_revenue_with_no_cost(ledger, cost):
     m = month()
     assert m["unknown_gb_revenue"] == 300_000
     assert m["revenue"] == 1_300_000
+    row = next(r for r in m["per_admin"] if r["username"] == "alice")
+    assert row["unknown_gb_revenue"] == 300_000
+    assert row["traffic_revenue"] == 1_000_000
+    assert row["traffic_revenue"] + row["unknown_gb_revenue"] == row["revenue"]
     assert m["cost"] == 500_000
     # The average only looks at rows that know their GB.
     assert m["avg_price_per_gb"] == 2000

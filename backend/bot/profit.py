@@ -122,6 +122,11 @@ def _figures(bucket: dict, unit_cost: float) -> dict:
         "margin": profit / revenue if revenue > 0 else None,
         "gb_sold": round(bucket["gb_sold"], 2),
         "gb_free": round(bucket["gb_free"], 2),
+        # Revenue attached to sale rows with a recorded GB quantity.  This is
+        # kept separate from zero-GB ledger revenue (for example hand-raised
+        # invoices); later debt waivers are separate ledger adjustments and
+        # are not attributable to these rows without a source allocation.
+        "traffic_revenue": bucket["priced_amount"],
         "avg_price_per_gb": (
             bucket["priced_amount"] / bucket["priced_gb"] if bucket["priced_gb"] > 0 else None
         ),
@@ -139,7 +144,8 @@ def _admin_rows(buckets: dict[str, dict], unit_cost: float, total_revenue: int) 
         rows.append({
             "username": name,
             **{k: figures[k] for k in (
-                "revenue", "gb_sold", "gb_free", "avg_price_per_gb", "cost", "profit", "margin"
+                "revenue", "traffic_revenue", "unknown_gb_revenue", "gb_sold", "gb_free",
+                "avg_price_per_gb", "cost", "profit", "margin"
             )},
             "share": figures["revenue"] / total_revenue if total_revenue > 0 else None,
         })
