@@ -183,14 +183,14 @@ def debt_parts(username: str, amount: int) -> list[tuple[int, Fraction | None]]:
     first, so what is still owed is the newest of those sales. Walking them
     newest-first gives the real price of every toman still owed — the price on
     the day of the sale, not today's, which may be higher (that would discount
-    a debt below the event rate) or lower. Anything older than the ledger is
-    priced at the panel's current price, the only figure left.
+    a debt below the event rate) or lower. If the retained ledger rows do not
+    cover all the debt, the remaining portion is unpriced and stays unchanged.
 
     Returns [(toman, price per GB or None if unknown)].
     """
     parts: list[tuple[int, Fraction | None]] = []
     remaining = amount
-    for sale in db.list_weekly_sales_for(username):
+    for sale in db.list_weekly_sales_for(username, limit=None):
         if remaining <= 0:
             break
         if sale.amount <= 0 or not sale.gb or sale.gb <= 0:
@@ -199,8 +199,7 @@ def debt_parts(username: str, amount: int) -> list[tuple[int, Fraction | None]]:
         parts.append((take, Fraction(sale.amount) / Fraction(str(sale.gb))))
         remaining -= take
     if remaining > 0:
-        current = db.get_effective_price(username)
-        parts.append((remaining, Fraction(str(current)) if current and current > 0 else None))
+        parts.append((remaining, None))
     return parts
 
 
