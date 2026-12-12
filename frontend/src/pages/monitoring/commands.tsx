@@ -49,6 +49,14 @@ export function hasPending(list: MonCommand[] | null, type: string): boolean {
     return (list ?? []).some((c) => c.type === type && isPending(c))
 }
 
+/**
+ * A renew or a remove is queued or running. The agent runs one acme.sh /
+ * certbot job at a time, so the two block each other (the panel answers 409).
+ */
+export function hasPendingCert(list: MonCommand[] | null): boolean {
+    return hasPending(list, 'cert_renew') || hasPending(list, 'cert_remove')
+}
+
 export interface ServerCommands {
     list: AsyncResult<MonCommand[]>
     /** Some command of this server is queued or running. */
@@ -323,7 +331,7 @@ export function RenewDialog({
                             <Button variant="outline" onClick={close} disabled={busy}>
                                 انصراف
                             </Button>
-                            <Button onClick={() => void submit()} disabled={busy || hasPending(commands.list.data, 'cert_renew')} className="gap-2">
+                            <Button onClick={() => void submit()} disabled={busy || hasPendingCert(commands.list.data)} className="gap-2">
                                 {busy && <Loader2 className="h-4 w-4 animate-spin" />}
                                 {force ? 'تمدید اجباری' : 'تمدید'}
                             </Button>

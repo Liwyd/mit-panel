@@ -655,6 +655,21 @@ export interface MonCert {
     renewable: boolean
     auto_renew: boolean
     days_left?: number | null
+    /** The superadmin stopped watching it: no alerts, left out of the fleet counts. */
+    ignored?: boolean
+    ignored_at?: string | null
+    /** A username, or «auto: removed from acme.sh» after a remove-from-renewal. */
+    ignored_by?: string | null
+    ignored_reason?: string | null
+}
+
+/** The row `POST …/certs/ignore` answers with. */
+export interface MonCertIgnore {
+    server_id: number
+    domain: string
+    ignored_by: string | null
+    ignored_at: string
+    reason: string | null
 }
 
 export interface MonEvent {
@@ -708,8 +723,11 @@ export interface MonCheckConfig {
     timeout_ms: number
 }
 
-/** Alert-rule overrides: {rule: {parameter: number | boolean}}. */
-export type MonRuleValues = Record<string, Record<string, number | boolean>>
+/** What reaches Telegram for one rule: every message, only the critical ones, or nothing (the page still records it). */
+export type MonNotifyLevel = 'all' | 'critical' | 'none'
+
+/** Alert-rule values: {rule: {parameter: number | boolean}}; `notify` is the rule's MonNotifyLevel. */
+export type MonRuleValues = Record<string, Record<string, number | boolean | string>>
 
 export interface MonServerConfig {
     role: string
@@ -896,7 +914,7 @@ export type MonCommandStatus = 'pending' | 'delivered' | 'ok' | 'failed' | 'reje
 export interface MonCommand {
     id: number
     server_id: number
-    type: 'reboot' | 'cert_renew' | string
+    type: 'reboot' | 'cert_renew' | 'cert_remove' | string
     args?: Record<string, unknown> | null
     requested_by?: string | null
     requested_at: string

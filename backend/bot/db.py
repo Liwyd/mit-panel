@@ -184,6 +184,18 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (server_id, domain, path)
         );
 
+        -- Certificates the superadmin chose to stop watching. A table of its
+        -- own (not a column of mon_certs) so a rescan, which upserts and
+        -- deletes mon_certs rows, can never clear it.
+        CREATE TABLE IF NOT EXISTS mon_cert_ignores (
+            server_id INTEGER NOT NULL,
+            domain TEXT NOT NULL,
+            ignored_by TEXT,
+            ignored_at TEXT NOT NULL,
+            reason TEXT,
+            PRIMARY KEY (server_id, domain)
+        );
+
         CREATE TABLE IF NOT EXISTS mon_commands (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             server_id INTEGER NOT NULL,

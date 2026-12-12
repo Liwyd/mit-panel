@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from backend.bot import texts
-from backend.services.monitoring import store
+from backend.services.monitoring import alerts, store
 from backend.utils import settings_store
 
 UNIT_RE = re.compile(r"^[A-Za-z0-9@:._\\-]{1,128}$")
@@ -57,7 +57,7 @@ class CheckIn(BaseModel):
 
 
 def _validate_rule_values(values: dict, *, where: str) -> dict:
-    """{kind: {param: number|bool}} limited to the rules and parameters that exist."""
+    """{kind: {param: number|bool|notify level}} limited to the rules and parameters that exist."""
     known = settings_store.MONITORING_DEFAULTS["rules"]
     clean: dict = {}
     for kind, params in values.items():
@@ -67,7 +67,10 @@ def _validate_rule_values(values: dict, *, where: str) -> dict:
         for key, value in params.items():
             if key not in known[kind]:
                 raise ValueError(f"{where}: unknown parameter {kind}.{key}")
-            if isinstance(known[kind][key], bool):
+            if key == "notify":
+                if not isinstance(value, str) or value not in settings_store.NOTIFY_LEVELS:
+                    raise ValueError(f"{where}: {kind}.notify must be one of {', '.join(settings_store.NOTIFY_LEVELS)}")
+            elif isinstance(known[kind][key], bool):
                 if not isinstance(value, bool):
                     raise ValueError(f"{where}: {kind}.{key} must be true or false")
             elif isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1_000_000:
@@ -241,3 +244,23 @@ def delete_silence(conn: sqlite3.Connection, silence_id: int) -> bool:
     n = conn.execute("DELETE FROM mon_silences WHERE id = ?", (silence_id,)).rowcount
     conn.commit()
     return n > 0
+
+
+# ------------------------------------------------------------ ignored certs
+
+
+def ignore_cert(conn: sqlite3.Connection, server_id: int, server_name: str, domain: str,
+                reason: str | None, by: str, at: datetime) -> dict:
+    """Stop watching a certificate. Panel-side only and instant: the open
+    expiry incident (if any) closes right away, without a recovery message."""
+    row = store.ignore_cert(conn, server_id, domain, by, (reason or "").strip() or None, at)
+    alerts.resolve_event(conn, server_id, server_name, "cert_expiry", at, key=domain, announce=False)
+    conn.commit()
+    return row
+
+
+def unignore_cert(conn: sqlite3.Connection, server_id: int, domain: str) -> bool:
+    """Watch it again; the expiry rule applies from its next evaluation."""
+    removed = store.unignore_cert(conn, server_id, domain)
+    conn.commit()
+    return removed

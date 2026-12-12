@@ -17,17 +17,27 @@ export function CertsCard({ onOpenServer }: { onOpenServer: (serverId: number) =
     const [all, setAll] = useState(false)
     const now = useNow()
 
+    // Certificates the superadmin ignored are managed on the server's own tab and left out here.
     const rows = useMemo(
         () =>
             (certs.data ?? [])
+                .filter((cert) => !cert.ignored)
                 .map((cert) => ({ cert, days: daysLeft(cert, now) }))
                 .sort((a, b) => (a.days ?? Infinity) - (b.days ?? Infinity)),
         [certs.data, now]
     )
+    const ignoredCount = (certs.data ?? []).filter((cert) => cert.ignored).length
     const shown = all ? rows : rows.slice(0, COMPACT)
 
     return (
-        <SectionCard title="گواهی‌ها" subtitle={certs.data ? `${fnum(rows.length)} گواهی روی همه‌ی سرورها` : undefined}>
+        <SectionCard
+            title="گواهی‌ها"
+            subtitle={
+                certs.data
+                    ? `${fnum(rows.length)} گواهی روی همه‌ی سرورها${ignoredCount > 0 ? ` · ${fnum(ignoredCount)} نادیده‌گرفته‌شده` : ''}`
+                    : undefined
+            }
+        >
             {certs.loading ? (
                 <div className="space-y-2" aria-busy="true">
                     {Array.from({ length: 3 }, (_, i) => (

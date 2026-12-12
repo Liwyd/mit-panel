@@ -179,9 +179,33 @@ def rule_params(cfg: dict, overrides: dict | None, kind: str) -> dict:
     extra = (overrides or {}).get(kind)
     if isinstance(extra, dict):
         for key, value in extra.items():
-            if key in params and isinstance(value, (bool, int, float)):
+            if key not in params:
+                continue
+            if key == "notify":
+                if value in settings_store.NOTIFY_LEVELS:
+                    params[key] = value
+            elif isinstance(value, (bool, int, float)):
                 params[key] = value
     return params
+
+
+def notify_level(cfg: dict, overrides: dict | None, kind: str) -> str:
+    """What reaches Telegram for this rule on this server: all | critical | none."""
+    level = rule_params(cfg, overrides, kind).get("notify", "all")
+    return level if level in settings_store.NOTIFY_LEVELS else "all"
+
+
+def effective_interval(state_interval, cfg: dict | None = None, overrides: dict | None = None) -> int:
+    """The beat spacing "late" is judged against: the larger of what the agent
+    last reported, the interval configured now (an agent that has not yet picked
+    up a raised interval is still beating at the old one, and must not look
+    late meanwhile) and a per-server `interval_s` override, if there is one."""
+    cfg = cfg or settings()
+    values = [state_interval or 10, cfg.get("interval_s") or 0]
+    extra = (overrides or {}).get("interval_s")
+    if isinstance(extra, (int, float)) and not isinstance(extra, bool) and extra > 0:
+        values.append(extra)
+    return int(max(values))
 
 
 # ------------------------------------------------------------ server config
@@ -260,6 +284,7 @@ _ROW_KEY = {
     "mon_commands": "id",
     "mon_silences": "id",
     "mon_certs": "server_id, domain, path",
+    "mon_cert_ignores": "server_id, domain",
 }
 
 
@@ -291,7 +316,7 @@ def purge_server(server_id: int) -> dict[str, int]:
     removed: dict[str, int] = {}
     with connect() as conn:
         for table in ("mon_samples", "mon_rollup", "mon_proc_samples", "mon_events",
-                      "mon_commands", "mon_certs", "mon_silences"):
+                      "mon_commands", "mon_certs", "mon_cert_ignores", "mon_silences"):
             removed[table], _ = delete_in_batches(conn, table, "server_id = ?", (server_id,))
         for table in ("mon_state", "mon_config"):
             cur = conn.execute(f"DELETE FROM {table} WHERE server_id = ?", (server_id,))
@@ -301,6 +326,41 @@ def purge_server(server_id: int) -> dict[str, int]:
         removed["mon_nodes"] = cur.rowcount
         conn.commit()
     return removed
+
+
+# ------------------------------------------------------------ ignored certs
+
+
+def ignored_certs(conn: sqlite3.Connection, server_id: int | None = None) -> dict[tuple[int, str], dict]:
+    """The certificates the superadmin stopped watching, by (server_id, domain)."""
+    sql, params = "SELECT * FROM mon_cert_ignores", ()
+    if server_id is not None:
+        sql, params = sql + " WHERE server_id = ?", (server_id,)
+    return {(r["server_id"], r["domain"]): dict(r) for r in conn.execute(sql, params)}
+
+
+def ignore_cert(conn: sqlite3.Connection, server_id: int, domain: str, by: str | None,
+                reason: str | None, at: datetime, replace: bool = True) -> dict:
+    """Stop watching a certificate. `replace` is a person doing it (their
+    name, time and reason win); without it an existing entry is left alone,
+    which is how the automatic one after a remove-from-renewal behaves."""
+    conn.execute(
+        "INSERT INTO mon_cert_ignores (server_id, domain, ignored_by, ignored_at, reason)"
+        " VALUES (?, ?, ?, ?, ?)"
+        + (" ON CONFLICT(server_id, domain) DO UPDATE SET ignored_by = excluded.ignored_by,"
+           " ignored_at = excluded.ignored_at, reason = excluded.reason"
+           if replace else " ON CONFLICT(server_id, domain) DO NOTHING"),
+        (server_id, domain, by, iso(at), reason),
+    )
+    return dict(conn.execute(
+        "SELECT * FROM mon_cert_ignores WHERE server_id = ? AND domain = ?", (server_id, domain)
+    ).fetchone())
+
+
+def unignore_cert(conn: sqlite3.Connection, server_id: int, domain: str) -> bool:
+    return conn.execute(
+        "DELETE FROM mon_cert_ignores WHERE server_id = ? AND domain = ?", (server_id, domain)
+    ).rowcount > 0
 
 
 def days_between(later: datetime, earlier: datetime) -> float:

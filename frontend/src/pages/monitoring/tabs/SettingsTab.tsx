@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { Loader2, Plus, Trash2, X } from 'lucide-react'
+import { BellRing, Loader2, Plus, Trash2, X } from 'lucide-react'
 import { monitoringAPI } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -14,6 +14,9 @@ import { SERVICE_SUGGESTIONS } from '../meta'
 import { Banner, ErrorState, Help, NativeSelect } from '../parts'
 import { draftOfRules, RuleEditor, ruleProblems, rulesOfDraft, type RuleDraft } from '../RuleEditor'
 import type { TabProps } from '../tabTypes'
+
+/** Where the "this server's alert settings" shortcut at the top of the tab lands. */
+const RULES_ANCHOR = 'server-alert-overrides'
 
 interface CheckRow {
     id: string
@@ -189,9 +192,27 @@ function ConfigForm({
     }
 
     const suggestions = SERVICE_SUGGESTIONS.filter((s) => !form.services.some((x) => x.replace(/\.service$/, '') === s))
+    const ownValues = Object.values(form.overrides).reduce((n, params) => n + Object.values(params).filter((v) => v !== '').length, 0)
+    const jumpToRules = () => {
+        const target = document.getElementById(RULES_ANCHOR)
+        target?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
+        target?.querySelector('details')?.setAttribute('open', '')
+    }
 
     return (
         <div className="space-y-5 md:space-y-6">
+            <Banner
+                tone="info"
+                icon={<BellRing className="h-4 w-4" />}
+                action={
+                    <Button size="sm" variant="outline" onClick={jumpToRules} className="gap-2">
+                        تنظیم هشدارهای این سرور
+                    </Button>
+                }
+            >
+                آستانه و سطح پیام تلگرام هر هشدار را می‌توان فقط برای همین سرور عوض کرد
+                {ownValues > 0 ? ` (اکنون ${fnum(ownValues)} مقدار اختصاصی دارد)` : ''}؛ مقدار مؤثر کنار هر فیلد نوشته شده است.
+            </Banner>
             <SectionCard title="مشخصات" subtitle="فقط برای نمایش و دسته‌بندی در پنل">
                 <div className="grid gap-4 sm:grid-cols-2">
                     <Field label="نقش سرور">
@@ -305,15 +326,17 @@ function ConfigForm({
                 )}
             </SectionCard>
 
-            <SectionCard title="آستانه‌های اختصاصی این سرور" subtitle="هر مقدارِ پرشده، آستانه‌ی عمومی را فقط برای همین سرور عوض می‌کند؛ خالی یعنی مطابق تنظیم عمومی">
-                {rulesError && !rules ? (
-                    <ErrorState message={rulesError} onRetry={onRetryRules} compact />
-                ) : !rules ? (
-                    <div className="h-24 animate-pulse rounded-lg bg-muted" aria-busy="true" />
-                ) : (
-                    <RuleEditor mode="override" defaults={rules} draft={form.overrides} onChange={(overrides) => patch({ overrides })} />
-                )}
-            </SectionCard>
+            <div id={RULES_ANCHOR} className="scroll-mt-24">
+                <SectionCard title="آستانه‌ها و پیام‌های اختصاصی این سرور" subtitle="هر مقدارِ پرشده، تنظیم عمومی را فقط برای همین سرور عوض می‌کند؛ خالی یعنی مطابق تنظیم عمومی">
+                    {rulesError && !rules ? (
+                        <ErrorState message={rulesError} onRetry={onRetryRules} compact />
+                    ) : !rules ? (
+                        <div className="h-24 animate-pulse rounded-lg bg-muted" aria-busy="true" />
+                    ) : (
+                        <RuleEditor mode="override" defaults={rules} draft={form.overrides} onChange={(overrides) => patch({ overrides })} />
+                    )}
+                </SectionCard>
+            </div>
 
             <SectionCard title="نودهای مرزبان" subtitle="نودهایی که روی همین سرور اجرا می‌شوند؛ قطع شدنشان به نام این سرور هشدار می‌دهد">
                 <StringList values={form.nodeIds} onChange={(nodeIds) => patch({ nodeIds })} placeholder="1:3" addLabel="نود جدید" />

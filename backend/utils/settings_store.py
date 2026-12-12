@@ -25,6 +25,11 @@ _settings_cache_time: float = 0
 _SETTINGS_CACHE_TTL = 10  # seconds
 
 
+# What reaches Telegram for one alert rule: every message, only the critical
+# ones (and the recovery of a critical one), or nothing at all. The incidents
+# are recorded and shown on the page whatever the level is.
+NOTIFY_LEVELS = ("all", "critical", "none")
+
 # Infrastructure monitoring (docs/monitoring.md): what the agents are told to
 # do, when an alert fires and where it is announced. Saved settings may hold
 # only part of this dict (an older save, a single changed rule), so it is
@@ -59,49 +64,58 @@ MONITORING_DEFAULTS = {
     },
     # Alert rules (docs/monitoring.md section 3). *_min are minutes.
     "rules": {
-        "agent_offline": {"enabled": True, "warn_beats": 3, "crit_min": 10},
+        "agent_offline": {"enabled": True, "warn_beats": 3, "crit_min": 10, "notify": "all"},
         "cpu_high": {
             "enabled": True, "warn_pct": 80, "warn_min": 15,
             "crit_pct": 90, "crit_min": 10, "recover_pct": 75, "recover_min": 10,
+            "notify": "critical",
         },
+        # Pressure (PSI some60) is not utilisation: a busy but healthy VPS sits
+        # at 40-70 % all day, so the defaults only flag a sustained stall.
         "cpu_pressure": {
-            "enabled": True, "warn_pct": 25, "warn_min": 10,
-            "crit_pct": 50, "crit_min": 10, "recover_pct": 15, "recover_min": 10,
+            "enabled": True, "warn_pct": 60, "warn_min": 30,
+            "crit_pct": 85, "crit_min": 30, "recover_pct": 45, "recover_min": 15,
+            "notify": "critical",
         },
         "mem_low": {
             "enabled": True, "warn_pct": 10, "warn_mb": 150, "warn_min": 5,
             "crit_pct": 5, "crit_mb": 75, "crit_min": 5,
-            "recover_pct": 15, "recover_min": 10,
+            "recover_pct": 15, "recover_min": 10, "notify": "all",
         },
         "mem_pressure": {
             "enabled": True, "warn_some60": 10, "warn_min": 5,
-            "crit_full60": 5, "crit_min": 5, "recover_min": 10,
+            "crit_full60": 5, "crit_min": 5, "recover_min": 10, "notify": "all",
         },
-        "swap_thrash": {"enabled": True, "warn_pps": 200, "warn_min": 5, "recover_min": 10},
-        "no_swap": {"enabled": True, "mem_gb": 4},
-        "oom_kill": {"enabled": True, "resolve_min": 30},
+        "swap_thrash": {"enabled": True, "warn_pps": 200, "warn_min": 5, "recover_min": 10, "notify": "all"},
+        "no_swap": {"enabled": True, "mem_gb": 4, "notify": "all"},
+        "oom_kill": {"enabled": True, "resolve_min": 30, "notify": "all"},
         "disk_full": {
             "enabled": True, "warn_pct": 80, "crit_pct": 90, "crit_avail_gb": 2,
-            "inode_pct": 90, "recover_pct": 75, "warn_min": 2, "recover_min": 5,
+            "inode_pct": 90, "recover_pct": 75, "warn_min": 2, "recover_min": 5, "notify": "all",
         },
-        "disk_growth": {"enabled": True, "warn_days": 7, "recover_days": 14, "min_hours": 24},
-        "net_errors": {"enabled": True, "warn_per_s": 10, "warn_min": 10, "recover_min": 10},
+        "disk_growth": {
+            "enabled": True, "warn_days": 7, "recover_days": 14, "min_hours": 24, "notify": "all",
+        },
+        "net_errors": {"enabled": True, "warn_per_s": 10, "warn_min": 10, "recover_min": 10, "notify": "all"},
         "tcp_retrans": {
             "enabled": True, "warn_pct": 5, "median_x": 3, "warn_min": 10, "recover_min": 10,
+            "notify": "all",
         },
         "conntrack": {
             "enabled": True, "warn_pct": 80, "crit_pct": 95, "recover_pct": 70,
-            "warn_min": 2, "recover_min": 5,
+            "warn_min": 2, "recover_min": 5, "notify": "all",
         },
-        "container_down": {"enabled": True},
-        "container_restart": {"enabled": True, "count": 3, "window_min": 15, "stable_min": 30},
-        "container_oom": {"enabled": True},
-        "service_failed": {"enabled": True},
-        "check_failed": {"enabled": True, "fails": 3, "recover_oks": 2},
-        "node_down": {"enabled": True, "down_min": 3},
-        "cert_expiry": {"enabled": True, "warn_days": 14, "crit_days": 5},
-        "reboot_detected": {"enabled": True},
-        "agent_version": {"enabled": True},
+        "container_down": {"enabled": True, "notify": "all"},
+        "container_restart": {
+            "enabled": True, "count": 3, "window_min": 15, "stable_min": 30, "notify": "all",
+        },
+        "container_oom": {"enabled": True, "notify": "all"},
+        "service_failed": {"enabled": True, "notify": "all"},
+        "check_failed": {"enabled": True, "fails": 3, "recover_oks": 2, "notify": "all"},
+        "node_down": {"enabled": True, "down_min": 3, "notify": "all"},
+        "cert_expiry": {"enabled": True, "warn_days": 14, "crit_days": 5, "notify": "all"},
+        "reboot_detected": {"enabled": True, "notify": "all"},
+        "agent_version": {"enabled": True, "notify": "all"},
     },
 }
 
@@ -227,6 +241,10 @@ def merge_monitoring(saved, defaults: dict | None = None) -> dict:
         elif isinstance(default, list):
             if isinstance(value, list):
                 base[key] = copy.deepcopy(value)
+        elif key == "notify":
+            # A rule's Telegram level; anything else keeps the default.
+            if value in NOTIFY_LEVELS:
+                base[key] = value
         else:
             base[key] = value
     return base

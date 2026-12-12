@@ -1,5 +1,5 @@
 import type { MonCert } from '@/types'
-import { toMs } from './format'
+import { DASH, toMs } from './format'
 
 /** Days until a certificate expires; negative once it has. Null when unknown. */
 export function daysLeft(cert: MonCert, now: number): number | null {
@@ -32,4 +32,15 @@ export const SOURCE_LABELS: Record<string, string> = {
     'acme.sh': 'acme.sh',
     certbot: 'certbot',
     file: 'فایل',
+}
+
+/** Who ignored a certificate. The automatic entry after a remove-from-renewal is worded for people. */
+export function ignoredByText(by: string | null | undefined): string {
+    if (!by) return DASH
+    return by.startsWith('auto:') ? 'خودکار (حذف از تمدید acme.sh)' : by
+}
+
+export function ignoredReasonText(reason: string | null | undefined): string {
+    if (!reason) return DASH
+    return reason === 'removed from auto-renewal' ? 'از تمدید خودکار حذف شد' : reason
 }

@@ -31,6 +31,24 @@ class RenewIn(BaseModel):
     force: bool = False
 
 
+class CertIgnoreIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    domain: str = Field(min_length=1, max_length=253)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class CertRemoveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    domain: str = Field(min_length=1, max_length=253)
+
+
+def _domain_or_400(domain: str) -> str:
+    domain = domain.strip()
+    if not commands.DOMAIN_RE.match(domain):
+        raise HTTPException(status_code=400, detail="invalid domain")
+    return domain
+
+
 def _server_or_404(db: Session, server_id: int):
     server = crud.get_server_by_id(db, server_id)
     if server is None:
@@ -240,6 +258,46 @@ def renew_cert(server_id: int, body: RenewIn, db: Session = Depends(get_db),
     logger.info("Certificate renewal of %s requested on server #%s by %s (command %s)",
                 body.domain, server_id, who, command_id)
     return {"id": command_id, "status": "pending"}
+
+
+@router.post("/servers/{server_id}/certs/remove",
+             description="Ask the agent to stop acme.sh renewing a certificate (files stay; the panel then ignores it)")
+def remove_cert(server_id: int, body: CertRemoveIn, db: Session = Depends(get_db),
+                admin: dict = Depends(get_current_superadmin)):
+    _server_or_404(db, server_id)
+    who = admin.get("username") or "superadmin"
+    with store.connect() as conn:
+        try:
+            command_id = commands.request_cert_remove(conn, server_id, body.domain, who, store.now())
+        except commands.CommandError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    logger.info("Removing %s from acme.sh auto-renewal requested on server #%s by %s (command %s)",
+                body.domain, server_id, who, command_id)
+    return {"id": command_id, "status": "pending"}
+
+
+@router.post("/servers/{server_id}/certs/ignore",
+             description="Stop alerting on a certificate (panel-side only; reversible)")
+def ignore_cert(server_id: int, body: CertIgnoreIn, db: Session = Depends(get_db),
+                admin: dict = Depends(get_current_superadmin)):
+    server = _server_or_404(db, server_id)
+    domain = _domain_or_400(body.domain)
+    who = admin.get("username") or "superadmin"
+    with store.connect() as conn:
+        row = mon_admin.ignore_cert(conn, server_id, server.name, domain, body.reason, who, store.now())
+    logger.info("Certificate %s on server #%s ignored by %s", domain, server_id, who)
+    return row
+
+
+@router.delete("/servers/{server_id}/certs/ignore", description="Watch an ignored certificate again")
+def unignore_cert(server_id: int, domain: str = Query(..., min_length=1, max_length=253),
+                  db: Session = Depends(get_db), admin: dict = Depends(get_current_superadmin)):
+    _server_or_404(db, server_id)
+    domain = _domain_or_400(domain)
+    with store.connect() as conn:
+        removed = mon_admin.unignore_cert(conn, server_id, domain)
+    logger.info("Certificate %s on server #%s un-ignored by %s", domain, server_id, admin.get("username"))
+    return {"server_id": server_id, "domain": domain, "ignored": False, "removed": removed}
 
 
 @router.get("/commands", description="Audit log of reboot and certificate commands")

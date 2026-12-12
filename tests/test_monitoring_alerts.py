@@ -162,12 +162,18 @@ def test_swap_thrash_needs_pressure_as_well(agent, server):
 
 
 def test_cpu_pressure_net_errors_and_conntrack(agent, server):
-    agent.run(660, psi_cpu60=30, err_rate=8, drop_rate=5, conntrack=(850, 1000))
+    # cpu_pressure now means a sustained stall: >= 60 % for 30 minutes (85 % for critical)
+    agent.run(1980, psi_cpu60=65, err_rate=8, drop_rate=5, conntrack=(850, 1000))
     assert {"cpu_pressure", "net_errors", "conntrack"} <= set(kinds(server))
     assert one(server, "cpu_pressure")["severity"] == "warning"
-    agent.run(660, conntrack=(980, 1000), psi_cpu60=55, err_rate=8, drop_rate=5)
+    agent.run(1980, conntrack=(980, 1000), psi_cpu60=90, err_rate=8, drop_rate=5)
     assert one(server, "conntrack")["severity"] == "critical"
     assert one(server, "cpu_pressure")["severity"] == "critical"
+
+
+def test_the_pressure_a_busy_but_healthy_vps_carries_all_day_is_not_an_incident(agent, server):
+    agent.run(3600, cpu=72, psi_cpu60=55)            # 72 % CPU, 55 % pressure for an hour: normal here
+    assert events(server.id, "cpu_pressure") == [] and events(server.id, "cpu_high") == []
 
 
 def test_tcp_retransmits_must_also_stand_out_from_the_servers_own_norm(agent, server):
@@ -525,7 +531,16 @@ def test_an_empty_answer_from_a_panel_changes_nothing(server, clock):
 
 # --- notifications -------------------------------------------------------------------------
 
+
+def telegram_for_cpu_high(level="all"):
+    """cpu_high defaults to critical-only; these tests are about the pipeline itself."""
+    from backend.utils import settings_store
+
+    settings_store.update_monitoring_settings({"rules": {"cpu_high": {"notify": level}}})
+
+
 def test_a_warning_is_announced_once_in_persian_with_the_server_name(agent, server):
+    telegram_for_cpu_high()
     agent.run(960, cpu=85)
     agent.run(300, cpu=85)
     assert len(notify.outbox) == 1
@@ -535,6 +550,7 @@ def test_a_warning_is_announced_once_in_persian_with_the_server_name(agent, serv
 
 
 def test_a_recovery_message_follows_an_announced_incident(agent, server):
+    telegram_for_cpu_high()
     agent.run(960, cpu=85)
     agent.run(900, cpu=40)
     assert len(notify.outbox) == 2 and "برطرف شد" in notify.outbox[1]
@@ -610,6 +626,7 @@ def test_at_most_one_message_per_server_and_kind_every_30_minutes(agent, server,
 
 
 def test_a_worse_severity_is_announced_again_after_the_cooldown(agent, server, clock):
+    telegram_for_cpu_high()
     agent.run(960, cpu=85)
     assert len(notify.outbox) == 1
     agent.run(660, cpu=95)                              # now critical, but only ~10 minutes after the warning

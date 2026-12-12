@@ -248,7 +248,10 @@ function RulesPane({ settings, onSaved }: { settings: MonSettings; onSaved: () =
     return (
         <div className="space-y-4">
             <RuleEditor mode="global" defaults={settings.rules} draft={draft} onChange={setDraft} />
-            <Help>آستانه‌های هر سرور را می‌توان در تب «تنظیمات» همان سرور بازنویسی کرد. زمان‌ها به دقیقه‌اند و هشدار وقتی ثبت می‌شود که شرط آن مدت پیوسته برقرار بماند.</Help>
+            <Help>
+                «پیام تلگرام» تعیین می‌کند هر هشدار چه چیزی بفرستد: همه پیام‌ها، فقط بحرانی (و برطرف‌شدنِ همان هشدار بحرانی) یا هیچ؛ در حالت «بدون پیام» هشدار باز هم در صفحه‌ی مانیتورینگ ثبت و نمایش داده می‌شود.
+                آستانه‌ها و سطح پیام هر سرور را می‌توان در تب «تنظیمات» همان سرور بازنویسی کرد. زمان‌ها به دقیقه‌اند و هشدار وقتی ثبت می‌شود که شرط آن مدت پیوسته برقرار بماند.
+            </Help>
             {errors.length > 0 && (
                 <ul role="alert" className="pf-caption list-disc space-y-0.5 ps-5 text-destructive">
                     {[...new Set(errors)].map((e) => (

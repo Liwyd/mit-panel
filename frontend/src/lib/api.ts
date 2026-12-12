@@ -19,6 +19,7 @@ import {
 import type {
     MonApiRange,
     MonCert,
+    MonCertIgnore,
     MonCommand,
     MonEvent,
     MonEventFilters,
@@ -827,6 +828,36 @@ export const monitoringAPI = {
             `/superadmin/monitoring/servers/${serverId}/certs/renew`,
             'queue the renewal',
             { domain, force }
+        ),
+
+    /**
+     * Ask the agent to take an acme.sh certificate out of auto-renewal (the files
+     * stay; the panel ignores the certificate once it succeeds). 400 when the
+     * source isn't acme.sh or the agent must be upgraded first; 409 while a
+     * renew or remove is pending for that server.
+     */
+    removeCertRenewal: (serverId: number, domain: string) =>
+        monWrite<{ id: number; status: string }>(
+            'post',
+            `/superadmin/monitoring/servers/${serverId}/certs/remove`,
+            'queue the removal',
+            { domain }
+        ),
+
+    /** Panel-side and instant: no alerts or fleet counts for the certificate until it is restored. */
+    ignoreCert: (serverId: number, domain: string, reason?: string) =>
+        monWrite<MonCertIgnore>(
+            'post',
+            `/superadmin/monitoring/servers/${serverId}/certs/ignore`,
+            'ignore the certificate',
+            reason && reason.trim() ? { domain, reason: reason.trim() } : { domain }
+        ),
+
+    unignoreCert: (serverId: number, domain: string) =>
+        monWrite<{ server_id: number; domain: string; ignored: boolean; removed: boolean }>(
+            'delete',
+            `/superadmin/monitoring/servers/${serverId}/certs/ignore?domain=${encodeURIComponent(domain)}`,
+            'restore the certificate'
         ),
 
     commands: async (serverId?: number): Promise<MonCommand[]> =>

@@ -43,7 +43,8 @@ def test_every_read_needs_a_login(anonymous, server, path):
 
 @pytest.mark.parametrize("method,path", [
     ("post", "events/1/ack"), ("put", "settings"), ("put", "servers/1/config"), ("post", "silences"),
-    ("delete", "silences/1"), ("post", "servers/1/certs/renew"),
+    ("delete", "silences/1"), ("post", "servers/1/certs/renew"), ("post", "servers/1/certs/remove"),
+    ("post", "servers/1/certs/ignore"), ("delete", "servers/1/certs/ignore"),
 ])
 def test_every_write_needs_a_login(anonymous, server, method, path):
     assert getattr(anonymous, method)(f"{anonymous.base}/{path}").status_code == 401
@@ -537,6 +538,7 @@ def test_deleting_a_server_deletes_its_monitoring_data_and_only_its_own(api, ser
             conn.execute("INSERT INTO mon_rollup VALUES (?, 60, '2026-12-12T07:00:00Z', 'cpu', 1, 1, 1, 1)", (srv.id,))
             conn.execute("INSERT INTO mon_commands (server_id, type, requested_at) VALUES (?, 'reboot', '2026-12-12T07:00:00Z')", (srv.id,))
             conn.execute("INSERT INTO mon_silences (server_id, starts_at, ends_at) VALUES (?, 'a', 'b')", (srv.id,))
+            conn.execute("INSERT INTO mon_cert_ignores (server_id, domain, ignored_at) VALUES (?, 'a.com', 'x')", (srv.id,))
             conn.commit()
     with store.connect() as conn:
         admin.put_config(conn, server.id, admin.ConfigIn(role="x", marzban_node_ids=["1:1"]))
@@ -545,7 +547,7 @@ def test_deleting_a_server_deletes_its_monitoring_data_and_only_its_own(api, ser
 
     assert api.delete(f"{api.root}/superadmin/servers/{server.id}").status_code == 200
     for table in ("mon_samples", "mon_rollup", "mon_proc_samples", "mon_events", "mon_certs", "mon_commands",
-                  "mon_state", "mon_config", "mon_silences"):
+                  "mon_state", "mon_config", "mon_silences", "mon_cert_ignores"):
         assert rows(table, "server_id = ?", (server.id,)) == [], table
         if table != "mon_config":                       # only the first server had a config
             assert rows(table, "server_id = ?", (other.id,)), table
@@ -576,13 +578,15 @@ def test_init_db_is_idempotent_and_keeps_existing_data(ledger):
 def test_init_db_adds_the_monitoring_tables_to_an_existing_database(ledger):
     with store.connect() as conn:
         for table in ("mon_samples", "mon_rollup", "mon_state", "mon_events", "mon_certs", "mon_commands",
-                      "mon_config", "mon_silences", "mon_nodes", "mon_proc_samples", "mon_rollup_state"):
+                      "mon_config", "mon_silences", "mon_nodes", "mon_proc_samples", "mon_rollup_state",
+                      "mon_cert_ignores"):
             conn.execute(f"DROP TABLE {table}")
         conn.commit()
     ledger.init_db()
     with store.connect() as conn:
         for table in ("mon_samples", "mon_rollup", "mon_state", "mon_events", "mon_certs", "mon_commands",
-                      "mon_config", "mon_silences", "mon_nodes", "mon_proc_samples", "mon_rollup_state"):
+                      "mon_config", "mon_silences", "mon_nodes", "mon_proc_samples", "mon_rollup_state",
+                      "mon_cert_ignores"):
             conn.execute(f"SELECT COUNT(*) FROM {table}")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(mon_samples)")}
     assert {"cpu", "psi_cpu10", "net_rx_bytes", "tcp_retrans_pct", "procs_blocked", "oom_kills"} <= cols

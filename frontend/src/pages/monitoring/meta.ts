@@ -1,4 +1,4 @@
-import type { MonRange, MonServerStatus, MonSeverity } from '@/types'
+import type { MonNotifyLevel, MonRange, MonServerStatus, MonSeverity } from '@/types'
 
 export const RANGES: { key: MonRange; label: string }[] = [
     { key: 'live', label: 'زنده' },
@@ -87,6 +87,30 @@ export const EVENT_KIND_LABELS: Record<string, string> = {
     cert_expiry: 'انقضای گواهی',
     reboot_detected: 'ری‌بوت سرور',
     agent_version: 'تغییر نسخه‌ی عامل',
+    panel_gap: 'وقفه در دریافت اطلاعات پنل',
+}
+
+/** The Telegram level of a rule (`notify` in the rule settings). */
+export const NOTIFY_LEVELS: { key: MonNotifyLevel; label: string }[] = [
+    { key: 'all', label: 'همه پیام‌ها' },
+    { key: 'critical', label: 'فقط بحرانی' },
+    { key: 'none', label: 'بدون پیام (فقط در پنل)' },
+]
+
+export function notifyLabel(level: string): string {
+    return NOTIFY_LEVELS.find((l) => l.key === level)?.label ?? level
+}
+
+/** The title of a rule in the rule editor, where the event name alone is too terse. */
+export const RULE_TITLES: Record<string, string> = {
+    cpu_high: 'مصرف CPU (درصد استفاده)',
+    cpu_pressure: 'فشار CPU (PSI)',
+}
+
+/** One line of help under a rule's title. */
+export const RULE_HELP: Record<string, string> = {
+    cpu_high: 'درصد مصرف CPU که باید به‌طور پیوسته از این مقدار بالاتر بماند',
+    cpu_pressure: 'PSI: درصد زمانی که پردازه‌ها منتظر CPU مانده‌اند؛ روی سرورهای پرمصرف مقدار ۵۰–۷۰٪ می‌تواند عادی باشد',
 }
 
 export const EVENT_KINDS = Object.keys(EVENT_KIND_LABELS)

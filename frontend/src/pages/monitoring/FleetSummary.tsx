@@ -42,7 +42,7 @@ const TILES: TileDef[] = [
     { key: 'alerts', label: 'هشدارهای فعال', tone: 'warn' },
     { key: 'oom_24h', label: 'OOM در ۲۴ ساعت', tone: 'bad', hint: 'تعداد killهای حافظه (OOM) در ۲۴ ساعت گذشته' },
     { key: 'unhealthy_services', label: 'سرویس ناسالم', tone: 'bad' },
-    { key: 'certs_expiring', label: 'گواهی نزدیک انقضا', tone: 'warn', hint: 'گواهی‌هایی که کمتر از ۱۴ روز به انقضایشان مانده' },
+    { key: 'certs_expiring', label: 'گواهی نزدیک انقضا', tone: 'warn', hint: 'گواهی‌هایی که کمتر از ۱۴ روز به انقضایشان مانده (بدون گواهی‌های نادیده‌گرفته‌شده)' },
 ]
 
 const TONE: Record<NonNullable<TileDef['tone']>, string> = {

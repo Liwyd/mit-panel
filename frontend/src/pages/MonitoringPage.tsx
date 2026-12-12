@@ -138,8 +138,9 @@ export function MonitoringPage() {
                             <ServerCog className="h-4 w-4" />
                             مدیریت سرورها
                         </Button>
-                        <Button variant="outline" size="icon" onClick={() => setSettingsOpen(true)} aria-label="تنظیمات پایش" title="تنظیمات پایش">
+                        <Button variant="outline" onClick={() => setSettingsOpen(true)} className="gap-2" title="آستانه‌ها، سطح پیام تلگرام و سکوت هشدارها">
                             <Settings2 className="h-4 w-4" />
+                            تنظیمات هشدارها
                         </Button>
                     </div>
                 </div>

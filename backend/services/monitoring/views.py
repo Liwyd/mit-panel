@@ -95,8 +95,12 @@ def _open_events(conn: sqlite3.Connection) -> dict[int, list[dict]]:
 
 
 def _cert_days(conn: sqlite3.Connection, at: datetime) -> dict[int, list[float]]:
+    """Days left of every watched certificate; the ignored ones don't count."""
     out: dict[int, list[float]] = {}
-    for row in conn.execute("SELECT server_id, not_after FROM mon_certs"):
+    ignored = store.ignored_certs(conn)
+    for row in conn.execute("SELECT server_id, domain, not_after FROM mon_certs"):
+        if (row["server_id"], row["domain"]) in ignored:
+            continue
         expires = store.parse_iso(row["not_after"])
         if expires is not None:
             out.setdefault(row["server_id"], []).append(store.days_between(expires, at))
@@ -109,7 +113,9 @@ def fleet(conn: sqlite3.Connection, servers: list[dict], at: datetime) -> dict:
     certs = _cert_days(conn, at)
     warn_days = store.settings()["rules"]["cert_expiry"]["warn_days"]
     states = {r["server_id"]: dict(r) for r in conn.execute("SELECT * FROM mon_state")}
-    configs = {r["server_id"]: dict(r) for r in conn.execute("SELECT server_id, role, location FROM mon_config")}
+    configs = {r["server_id"]: dict(r) for r in conn.execute(
+        "SELECT server_id, role, location, overrides_json FROM mon_config")}
+    cfg = store.settings()
     since = store.iso(at - timedelta(hours=24))
 
     out = []
@@ -121,7 +127,10 @@ def fleet(conn: sqlite3.Connection, servers: list[dict], at: datetime) -> dict:
         last_beat = store.parse_iso(state["updated_at"]) if state and state.get("updated_at") else None
         if last_beat is None and srv.get("last_seen_at") is not None:
             last_beat = _naive_utc(srv["last_seen_at"])
-        interval = (state or {}).get("interval_s") or 10
+        # An agent that has not yet picked up a raised interval still beats at the old one.
+        interval = store.effective_interval(
+            (state or {}).get("interval_s"), cfg,
+            store.loads((configs.get(sid) or {}).get("overrides_json"), {}) or {})
         status = status_of(last_beat, interval, srv.get("created_at"), at)
         sample = _latest_sample(conn, sid)
         mine = [e for e in events.get(sid, [])]
@@ -191,18 +200,13 @@ def server_detail(conn: sqlite3.Connection, server: dict, at: datetime) -> dict:
     state_row = conn.execute("SELECT * FROM mon_state WHERE server_id = ?", (sid,)).fetchone()
     state = dict(state_row) if state_row else {}
     last_beat = store.parse_iso(state.get("updated_at")) or _naive_utc(server.get("last_seen_at"))
-    interval = state.get("interval_s") or 10
+    config = store.get_config(conn, sid)
+    interval = store.effective_interval(state.get("interval_s"), store.settings(), config["overrides"])
     status = status_of(last_beat, interval, server.get("created_at"), at)
     sample = _latest_sample(conn, sid)
-    config = store.get_config(conn, sid)
-    certs = []
-    for row in conn.execute("SELECT * FROM mon_certs WHERE server_id = ? ORDER BY not_after", (sid,)):
-        c = dict(row)
-        c["sans"] = store.loads(c.pop("sans_json"), []) or []
-        expires = store.parse_iso(c["not_after"])
-        c["days_left"] = round(store.days_between(expires, at), 1) if expires else None
-        c["renewable"], c["auto_renew"] = bool(c["renewable"]), bool(c["auto_renew"])
-        certs.append(c)
+    ignored = store.ignored_certs(conn, sid)
+    certs = [_cert_row(dict(row), ignored, at)
+             for row in conn.execute("SELECT * FROM mon_certs WHERE server_id = ? ORDER BY not_after", (sid,))]
     active = []
     for row in conn.execute(
         "SELECT * FROM mon_events WHERE server_id = ? AND resolved_at IS NULL ORDER BY started_at DESC", (sid,)
@@ -446,14 +450,25 @@ def ack_event(conn: sqlite3.Connection, event_id: int, by: str, at: datetime) ->
 # -------------------------------------------------------------- certs, cmds
 
 
+def _cert_row(c: dict, ignored: dict[tuple[int, str], dict], at: datetime) -> dict:
+    """One mon_certs row as the API shows it, with its ignore state."""
+    c["sans"] = store.loads(c.pop("sans_json"), []) or []
+    expires = store.parse_iso(c["not_after"])
+    c["days_left"] = round(store.days_between(expires, at), 1) if expires else None
+    c["renewable"], c["auto_renew"] = bool(c["renewable"]), bool(c["auto_renew"])
+    ign = ignored.get((c["server_id"], c["domain"]))
+    c["ignored"] = ign is not None
+    c["ignored_at"] = ign["ignored_at"] if ign else None
+    c["ignored_by"] = ign["ignored_by"] if ign else None
+    c["ignored_reason"] = ign["reason"] if ign else None
+    return c
+
+
 def certs(conn: sqlite3.Connection, names: dict[int, str], at: datetime) -> list[dict]:
+    ignored = store.ignored_certs(conn)
     out = []
     for row in conn.execute("SELECT * FROM mon_certs ORDER BY not_after"):
-        c = dict(row)
-        c["sans"] = store.loads(c.pop("sans_json"), []) or []
-        expires = store.parse_iso(c["not_after"])
-        c["days_left"] = round(store.days_between(expires, at), 1) if expires else None
-        c["renewable"], c["auto_renew"] = bool(c["renewable"]), bool(c["auto_renew"])
+        c = _cert_row(dict(row), ignored, at)
         c["server_name"] = names.get(c["server_id"])
         out.append(c)
     return out
@@ -474,7 +489,7 @@ def command_log(conn: sqlite3.Connection, server_id: int | None, limit: int = 10
 # ------------------------------------------------------------------ storage
 
 _TABLES = ("mon_samples", "mon_rollup", "mon_state", "mon_proc_samples", "mon_events", "mon_certs",
-           "mon_commands", "mon_config", "mon_silences", "mon_nodes")
+           "mon_cert_ignores", "mon_commands", "mon_config", "mon_silences", "mon_nodes")
 
 
 def storage(conn: sqlite3.Connection) -> dict:

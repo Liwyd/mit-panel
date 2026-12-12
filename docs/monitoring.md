@@ -31,9 +31,9 @@ beat", never "zero").
 ```jsonc
 {
   "v": 2,
-  "agent": {"version": "2.0.0", "boot_id": "<uuid from /proc/sys/kernel/random/boot_id>",
+  "agent": {"version": "2.1.0", "boot_id": "<uuid from /proc/sys/kernel/random/boot_id>",
             "uptime_s": 12345, "seq": 991,          // seq: monotonic per agent process
-            "capabilities": ["psi","docker","systemd","certs","cert_renew","reboot"]},
+            "capabilities": ["psi","docker","systemd","certs","cert_renew","cert_remove","reboot"]},
   "ts": "2026-12-12T08:00:00Z",                     // agent clock, UTC
   "interval_s": 10,
   "fast": {
@@ -88,7 +88,9 @@ beat", never "zero").
      "path": "/root/.acme.sh/panel.example.com_ecc/fullchain.cer", "ecc": true,
      "not_before": "...", "not_after": "...", "issuer": "Let's Encrypt",
      "renewable": true, "auto_renew": true}
-  ],
+  ],                                             // acme.sh: renewable/auto_renew are false when the
+                                                 // domain dir has no <domain>.conf with Le_Domain
+                                                 // (what `acme.sh --remove` leaves behind)
   "results": [                                   // results of commands since the last beat
     {"id": 17, "status": "ok|failed|rejected", "started_at": "...", "finished_at": "...",
      "exit_code": 0, "output": "last ≤ 8 KiB, secrets redacted", "error": null}
@@ -107,8 +109,8 @@ beat", never "zero").
             "cert_paths": ["/etc/ssl/custom/fullchain.pem"]},
  "commands": [{"id": 17, "type": "cert_renew", "args": {"domain": "panel.example.com", "force": false}}]}
 ```
-`reboot` is kept for v1 agents. v2 agents use `commands` (type `reboot` or
-`cert_renew`). The agent sends `config_version` back implicitly by echoing nothing;
+`reboot` is kept for v1 agents. v2 agents use `commands` (type `reboot`,
+`cert_renew` or `cert_remove`). The agent sends `config_version` back implicitly by echoing nothing;
 the backend always returns the current config (small).
 
 Commands are delivered until the agent reports a result for that id (at-least-once);
@@ -130,6 +132,20 @@ Commands expire 15 min after creation if never picked up.
   - Output: last 8 KiB, with anything that looks like a key/token redacted.
   - Domain argument validated against `^[A-Za-z0-9*.-]{1,253}$` and passed as an argv
     element (never through a shell).
+- `cert_remove {domain}` (capability `cert_remove`, agent >= 2.1.0) — stops acme.sh renewing a
+  domain. Only for a domain in the agent's latest scan with source `acme.sh`, the acme.sh
+  script present and its `<domain>.conf` still active; anything else is `rejected` with a
+  reason: unknown domain; `certbot` ("certbot certificates are not removed by the agent
+  (certbot delete would delete files nginx may use)"); `file`; script missing; already
+  removed. Shares the renew mutex (one acme.sh job at a time), 60 s hard timeout.
+  - `<home>/acme.sh --remove -d <domain> [--ecc] --home <home>`, same environment, argv-only
+    exec, output capture and redaction as `cert_renew`. `acme.sh --remove` only renames
+    `<domain>.conf` to `<domain>.conf.removed`; the agent never deletes any file, and the
+    certificate and key files stay where they are.
+  - Result `ok` on exit 0, `failed` otherwise (error `remove exited with code N`, timeout, or
+    could not start). Afterwards: re-scan certs; the domain is still listed but with
+    `renewable: false, auto_renew: false` (a domain dir without `<domain>.conf`, or whose
+    conf has no `Le_Domain`, is always reported that way; nothing from the conf is sent).
 
 ## 2. Panel storage (SQLite, `backend/bot/db.py` → `init_db()`)
 
@@ -159,9 +175,14 @@ Commands expire 15 min after creation if never picked up.
    Retention 180 d.
 - `mon_certs(server_id, domain, source, path, not_after, not_before, issuer, sans_json,
    renewable, auto_renew, seen_at)` — PK (server_id, domain, path).
+- `mon_cert_ignores(server_id, domain, ignored_by, ignored_at, reason)` — PK (server_id, domain).
+   Certificates the superadmin stopped watching. A table of its own so the rescans that
+   upsert and delete `mon_certs` rows never clear it; kept until restored or the server is
+   deleted (no retention). `ignored_by` is the username, or `auto: removed from acme.sh` (reason
+   `removed from auto-renewal`) when a `cert_remove` succeeded.
 - `mon_commands(id, server_id, type, args_json, requested_by, requested_at, delivered_at,
    finished_at, status pending|delivered|ok|failed|rejected|expired, exit_code, output, error)`
-   — the audit log for reboot and cert renew. Kept 180 d.
+   — the audit log for reboot, cert renew and cert remove. Kept 180 d.
 - `mon_config(server_id PK, role, location, services_json, checks_json, cert_paths_json,
    ifaces_json, overrides_json, version)`.
 - `mon_silences(id, server_id NULL=all, kind NULL=all, starts_at, ends_at, reason, created_by)`.
@@ -177,9 +198,9 @@ to keep this down rollups store only the ~20 charted metrics. Retention runs eve
 
 | kind | trigger | recovery |
 |---|---|---|
-| `agent_offline` | warning: no beat for 3× interval; critical: none for 10 min | next beat |
-| `cpu_high` | warning: cpu ≥ 80 % for 15 min; critical: ≥ 90 % for 10 min (based on ≥ 80 % of samples in the window, gaps not counted as idle) | < 75 % for 10 min |
-| `cpu_pressure` | warning: PSI cpu some60 ≥ 25 for 10 min; critical ≥ 50 | < 15 for 10 min |
+| `agent_offline` | warning: no beat for 3× the effective interval (see below); critical: none for 10 min. Not raised per server when most of the fleet goes silent at once (`panel_gap`) | next beat |
+| `cpu_high` | warning: cpu ≥ 80 % for 15 min; critical: ≥ 90 % for 10 min (based on ≥ 80 % of samples in the window, gaps not counted as idle). Telegram: critical only | < 75 % for 10 min |
+| `cpu_pressure` | warning: PSI cpu some60 ≥ 60 for 30 min; critical ≥ 85 for 30 min. PSI is the share of time tasks waited for a CPU, not utilisation: a busy but healthy VPS sits at 40-70 % all day. Telegram: critical only | < 45 for 15 min |
 | `mem_low` | warning: available < 10 % (or < 150 MB) for 5 min; critical < 5 % (or < 75 MB) | > 15 % for 10 min |
 | `mem_pressure` | warning: PSI mem some60 ≥ 10 for 5 min; critical full60 ≥ 5 | below for 10 min |
 | `swap_thrash` | warning: swapin+swapout ≥ 200 pages/s for 5 min together with mem pressure | below for 10 min |
@@ -196,13 +217,42 @@ to keep this down rollups store only the ~20 charted metrics. Retention runs eve
 | `service_failed` | critical: watched service active=failed or inactive while it was active | active |
 | `check_failed` | warning: configured check fails 3 times in a row | 2 successes |
 | `node_down` | critical: Marzban node not connected (and not disabled) for 3 min | connected |
-| `cert_expiry` | warning: < 14 days; critical: < 5 days or expired | renewed |
+| `cert_expiry` | warning: < 14 days; critical: < 5 days or expired. Ignored certificates (`mon_cert_ignores`) are skipped, and an open incident for one closes silently (no recovery message) | renewed |
 | `reboot_detected` | info: boot_id changed | — |
 | `agent_version` | info: version changed | — |
+| `panel_gap` | warning: at least 3 servers **and** at least 60 % of the servers that have ever reported went silent in the same window (their last beats within 2 minutes of each other). One incident (`server_id` 0, listed among the alerts without a server) replaces the per-server `agent_offline` incidents, so at most one Telegram message goes out | the silent servers report again (closed without a message) |
 
 Silences suppress notifications (events are still recorded). Telegram delivery via
 the existing bot to `BOT_SUPERADMIN_IDS`, only for warning+critical (configurable),
 at most one message per (server, kind) per 30 min, plus a recovery message.
+
+**Telegram level per rule (`rules.<kind>.notify`).** Every rule carries `notify`:
+
+| value | page | Telegram |
+|---|---|---|
+| `all` (default) | incident recorded | every announcement and the recovery |
+| `critical` | incident recorded | only when the incident is critical, and its recovery only if a critical message was sent (a warning that clears without ever being critical says nothing) |
+| `none` | incident recorded and shown | nothing |
+
+It applies on top of the global `notify.severities` / `notify.enabled` and silences
+(the narrowest of them wins). `cpu_high` and `cpu_pressure` default to `critical`; every
+other rule to `all`. A per-server override (`overrides.<kind>.notify`) replaces the global
+level for that server only. Any other value is a 422 (`PUT /settings`, `PUT /servers/{id}/config`).
+`merge_monitoring` fills `notify` for saved settings that predate it, key by key: saved
+values (including thresholds) are never overwritten, and an invalid saved level falls back
+to the default. Saved settings are not migrated: a deployment that stored the old
+`cpu_pressure` thresholds keeps them until they are edited.
+
+**Effective interval.** "Late" and `agent_offline` are judged against the largest of: the
+interval the agent last reported (`mon_state.interval_s`), the interval configured now
+(`interval_s` in the settings) and a per-server `overrides.interval_s` if present. Raising
+the interval therefore never flips running agents to stale/offline before they have picked
+the new value up (they do so on their next beat). It is applied by `/fleet`, `/servers/{id}`
+and the alert engine alike (`store.effective_interval`).
+
+**Look-back.** Rules are evaluated over the samples of the last `max(16, longest window + 1)`
+minutes (capped at 180) of the rule set in effect for that server, so a window longer than
+the old fixed 16 minutes (the 30-minute `cpu_pressure`) can actually be satisfied.
 
 ## 4. API (all `GET`/`PUT`/`POST` under `/superadmin/monitoring`, superadmin only)
 
@@ -211,6 +261,7 @@ at most one message per (server, kind) per 30 min, plus a recovery message.
    status: online|stale|offline|connecting, last_seen_at, agent_version, severity,
    latest:{cpu, cores, mem_used_pct, mem_avail, swap_used, disk_pct, net_rx_bps, net_tx_bps,
    psi_cpu10, load1}|null, alerts:[{kind, severity, title}], services_bad, certs_min_days}]}`
+  — `certs_expiring` and `certs_min_days` leave out ignored certificates.
 - `GET /servers/{id}` → server detail: latest sample, static info, state snapshots
   (docker, services, checks, top processes), certs, config, active events.
 - `GET /history?server_ids=1,2&metrics=cpu,mem_avail&range=1h|6h|24h|7d|30d|90d`
@@ -221,15 +272,30 @@ at most one message per (server, kind) per 30 min, plus a recovery message.
 - `GET /processes/{id}?range=24h` → top processes aggregated (avg/max cpu, max rss).
 - `GET /events?server_id=&severity=&kind=&status=active|resolved|all&from=&to=&limit=200`
 - `POST /events/{id}/ack`
-- `GET/PUT /settings` — global thresholds, notification toggles, retention.
+- `GET/PUT /settings` — global thresholds (each rule incl. its `notify` level), notification toggles, retention.
 - `GET/PUT /servers/{id}/config` — role, location, services watchlist, checks,
   cert_paths, interface selection, overrides.
 - `GET/POST/DELETE /silences`
-- `GET /certs` — every cert on every server + days left.
+- `GET /certs` — every cert on every server + days left. Each carries `ignored: bool`,
+  `ignored_at`, `ignored_by` and `ignored_reason` (null when not ignored); so do the `certs`
+  of `GET /servers/{id}`.
 - `POST /servers/{id}/certs/renew {domain, force}` → creates a `cert_renew` command;
-  409 if one is already pending for that server; 400 if the domain isn't in the
-  latest scan or isn't renewable.
-- `GET /commands?server_id=` — audit log (reboot, cert_renew) with status/output.
+  409 if a `cert_renew` or `cert_remove` is already pending for that server; 400 if the
+  domain isn't in the latest scan or isn't renewable.
+- `POST /servers/{id}/certs/remove {domain}` → creates a `cert_remove` command. 400 if the
+  domain isn't in the latest scan, or none of its certificates comes from acme.sh, or the
+  agent's capabilities lack `cert_remove` ("the agent on this server must be upgraded first
+  (install.sh --upgrade)"); 409 if a `cert_renew`/`cert_remove` is pending (one shared
+  check). When the result arrives with status `ok`, a `mon_cert_ignores` row is added
+  (`ignored_by` `auto: removed from acme.sh`; an entry a person made earlier is kept).
+- `POST /servers/{id}/certs/ignore {domain, reason?}` → ignore a certificate (panel-side,
+  instant, reversible); returns the `mon_cert_ignores` row. 404 for an unknown server, 400 if
+  the domain fails the domain pattern, 422 for an empty/overlong domain or a reason over
+  200 chars. The domain need not be in the latest scan. An open `cert_expiry` incident for it
+  is closed silently at once; fleet figures and the alert rule skip it from then on.
+- `DELETE /servers/{id}/certs/ignore?domain=` → watch it again (`{server_id, domain,
+  ignored: false, removed}`); the normal rule applies from its next evaluation (<= 30 s).
+- `GET /commands?server_id=` — audit log (reboot, cert_renew, cert_remove) with status/output.
 - `GET /storage` — row counts and approximate bytes per monitoring table, retention.
 - Existing `/superadmin/servers` CRUD + reboot stay (reboot now also writes a
   `mon_commands` row; v2 agents get it via `commands`).
@@ -244,3 +310,9 @@ Docker و سرویس‌ها، گواهی‌ها، رویدادها، اطلاع�
 hand-written SVG (line/area with min–max band, threshold lines, gaps for missing data,
 event markers). The old Servers card and its polling leave `DashboardPage`; server
 management (add/rename/delete/reorder/install snippet/reboot) moves into the new page.
+
+The page header's «تنظیمات هشدارها» button (icon + text) opens the global settings dialog:
+thresholds, the Telegram level of every rule (همه پیام‌ها / فقط بحرانی / بدون پیام (فقط در پنل)),
+silences and storage. Each server's «تنظیمات» tab starts with a shortcut to that server's
+overrides, where every field shows the value in effect (the server's own or the global one)
+beside it.

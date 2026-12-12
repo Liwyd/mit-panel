@@ -1800,6 +1800,7 @@ MON_TITLES = {
     "cert_expiry": "انقضای گواهی",
     "reboot_detected": "راه‌اندازی مجدد سرور",
     "agent_version": "نسخه عامل تغییر کرد",
+    "panel_gap": "وقفه در دریافت اطلاعات سرورها توسط پنل",
 }
 MON_SEVERITY_FA = {"info": "اطلاع", "warning": "هشدار", "critical": "بحرانی"}
 MON_SEVERITY_ICON = {"info": "ℹ️", "warning": "⚠️", "critical": "🚨"}

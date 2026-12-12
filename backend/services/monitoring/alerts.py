@@ -26,6 +26,7 @@ announced.
 from __future__ import annotations
 
 import html
+import math
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
@@ -42,7 +43,8 @@ MIN_SHARE = 0.8
 MAX_START_GAP = 0.1
 MB = 1024 * 1024
 GB = 1024 * MB
-LOOKBACK_MIN = 16  # the longest window any rule uses, plus a minute
+LOOKBACK_MIN = 16  # the floor: the longest default window plus a minute
+MAX_LOOKBACK_MIN = 180  # the most samples a rule evaluation will read
 
 # The panel was down too, so beats missing right after a start say nothing
 # about the agents; the fleet loop doesn't raise `agent_offline` until then.
@@ -159,10 +161,19 @@ def record_one_off(conn: sqlite3.Connection, server_id: int, kind: str, severity
 # ----------------------------------------------------------- notifications
 
 
+def _level(conn: sqlite3.Connection, ev: dict) -> str:
+    """The rule's Telegram level on this event's server: all | critical | none."""
+    overrides = store.get_config(conn, ev["server_id"])["overrides"] if ev["server_id"] else {}
+    return store.notify_level(store.settings(), overrides, ev["kind"])
+
+
 def _announce(conn: sqlite3.Connection, server_name: str, ev: dict, at: datetime) -> None:
     cfg = store.settings()["notify"]
     if not cfg["enabled"] or ev["severity"] not in cfg["severities"] or ev["acked_at"]:
         return
+    level = _level(conn, ev)
+    if level == "none" or (level == "critical" and ev["severity"] != "critical"):
+        return  # recorded and shown on the page, just not sent
     rank = store.SEVERITY_RANK
     if ev["notified_at"] and rank.get(ev["notified_severity"] or "info", 1) >= rank[ev["severity"]]:
         return  # already told, and it hasn't got worse
@@ -192,6 +203,9 @@ def _announce_recovery(conn: sqlite3.Connection, server_name: str, ev: dict, at:
     cfg = store.settings()["notify"]
     if not (cfg["enabled"] and cfg["recovery"]) or not ev["notified_at"]:
         return
+    level = _level(conn, ev)
+    if level == "none" or (level == "critical" and ev.get("notified_severity") != "critical"):
+        return  # a recovery is only worth a message if the problem itself was
     if store.is_silenced(conn, ev["server_id"], ev["kind"], at):
         return
     notify.enqueue(texts.MON_RECOVERED.format(
@@ -453,10 +467,15 @@ def _stat_detail(label: str, fn, windows: dict, at: datetime, low: bool = False)
 
 
 def _run_level_rules(conn, ctx: Ctx, P, cfg_rules: dict[str, dict]) -> None:
-    rows = _rows(conn, ctx.server_id, ctx.ts)
+    specs = _specs(conn, ctx, P)
+    # Read as far back as the longest window any rule is set to (cpu_pressure
+    # asks for 30 minutes by default), not a fixed span: a window longer than
+    # the data read could never be satisfied and the rule would never fire.
+    longest = max((max(sp.warn_min, sp.crit_min, sp.ok_min) for sp in specs.values()), default=0)
+    rows = _rows(conn, ctx.server_id, ctx.ts, min(max(LOOKBACK_MIN, math.ceil(longest) + 1), MAX_LOOKBACK_MIN))
     if not rows:
         return
-    for kind, spec in _specs(conn, ctx, P).items():
+    for kind, spec in specs.items():
         if not cfg_rules[kind].get("enabled", True):
             resolve_kind_silently(conn, ctx.server_id, kind, ctx.ts)
             continue
@@ -724,10 +743,17 @@ def eval_certs(conn, server_id: int, server_name: str, at: datetime, p: dict) ->
     if not p.get("enabled", True):
         resolve_kind_silently(conn, server_id, "cert_expiry", at)
         return
+    # Certificates the superadmin stopped watching (by hand, or because they
+    # were taken out of acme.sh renewal): no incident, and one that is already
+    # open closes without a recovery message. Un-ignoring just removes the row,
+    # so the normal rule applies again from the next evaluation.
+    ignored = {domain for (_sid, domain) in store.ignored_certs(conn, server_id)}
     soonest: dict[str, tuple[float, str]] = {}
     for row in conn.execute(
         "SELECT domain, not_after FROM mon_certs WHERE server_id = ?", (server_id,)
     ).fetchall():
+        if row["domain"] in ignored:
+            continue
         expires = store.parse_iso(row["not_after"])
         if expires is None:
             continue
@@ -751,7 +777,9 @@ def eval_certs(conn, server_id: int, server_name: str, at: datetime, p: dict) ->
         "SELECT key FROM mon_events WHERE server_id = ? AND kind = 'cert_expiry' AND resolved_at IS NULL",
         (server_id,),
     ).fetchall():
-        if row["key"] not in soonest:  # the certificate is gone from the scan
+        if row["key"] in ignored:
+            resolve_event(conn, server_id, server_name, "cert_expiry", at, key=row["key"], announce=False)
+        elif row["key"] not in soonest:  # the certificate is gone from the scan
             resolve_event(conn, server_id, server_name, "cert_expiry", at, key=row["key"])
 
 
@@ -762,24 +790,89 @@ _last_growth: dict[int, float] = {}
 GROWTH_EVERY_S = 600
 
 
+# A reception gap on the panel's side (a restart, a stalled worker, a network
+# blip) silences many agents at once. Judging each of them "offline" would
+# page the superadmin once per server, and again for every recovery, about a
+# problem that is not in the servers. So when at least GAP_MIN_SERVERS servers
+# and GAP_MIN_SHARE of the reporting fleet fell silent together (their last
+# beats within GAP_WINDOW_S of each other), the pass raises one incident
+# instead of one per server.
+GAP_MIN_SERVERS = 3
+GAP_MIN_SHARE = 0.6
+GAP_WINDOW_S = 120
+
+
+def _largest_cluster(silent: dict[int, datetime]) -> list[int]:
+    """The biggest set of servers whose last beats lie within GAP_WINDOW_S."""
+    order = sorted(silent, key=lambda sid: silent[sid])
+    best: list[int] = []
+    for i, first in enumerate(order):
+        group = [sid for sid in order[i:] if (silent[sid] - silent[first]).total_seconds() <= GAP_WINDOW_S]
+        if len(group) > len(best):
+            best = group
+    return best
+
+
+def _panel_gap(conn: sqlite3.Connection, plan: dict, names: dict[int, str], cfg: dict, at: datetime,
+               in_grace: bool) -> set[int]:
+    """Raise or close the panel_gap incident; returns the servers it covers
+    (their own agent_offline incidents are then not raised)."""
+    silent: dict[int, datetime] = {}
+    reporting = 0
+    for sid, (overrides, state) in plan.items():
+        last = store.parse_iso(state["updated_at"]) if state is not None else None
+        if last is None:
+            continue
+        reporting += 1
+        p = store.rule_params(cfg, overrides, "agent_offline")
+        if not p.get("enabled", True):
+            continue
+        interval = store.effective_interval(state["interval_s"], cfg, overrides)
+        if (at - last).total_seconds() >= p["warn_beats"] * interval:
+            silent[sid] = last
+    members = _largest_cluster(silent)
+    if len(members) < GAP_MIN_SERVERS or len(members) < GAP_MIN_SHARE * reporting:
+        # Never announced: closing it is not news (and "at most one message" is kept).
+        resolve_event(conn, 0, "", "panel_gap", at, announce=False)
+        return set()
+    if not in_grace or open_event(conn, 0, "panel_gap") is not None:
+        raise_event(conn, 0, "همه‌ی سرورها", "panel_gap", "warning", {
+            "text": f"ارتباط {len(members)} سرور از {reporting} سرور تقریباً هم‌زمان قطع شد؛ "
+                    "به احتمال زیاد مشکل از دریافت اطلاعات در خود پنل است، نه سرورها",
+            "servers": [names.get(sid, str(sid)) for sid in members], "count": len(members),
+            "reporting": reporting,
+            "last_seen": store.iso(max(silent[sid] for sid in members)),
+        }, at)
+    # The agents will come back on their own; nothing was ever wrong with them.
+    for sid in members:
+        resolve_event(conn, sid, names.get(sid, ""), "agent_offline", at, announce=False)
+    return set(members)
+
+
 def fleet_pass(conn: sqlite3.Connection, servers: list[tuple[int, str]], at: datetime) -> None:
     """The checks that don't depend on a beat arriving: silence, certificate
     age, instant events that age out, command expiry, disk growth."""
     cfg = store.settings()
     in_grace = store.monotonic() - _started_at < STARTUP_GRACE_S
     names = dict(servers)
+    plan = {}
+    for sid, _name in servers:
+        plan[sid] = (
+            store.get_config(conn, sid)["overrides"],
+            conn.execute("SELECT updated_at, interval_s FROM mon_state WHERE server_id = ?", (sid,)).fetchone(),
+        )
+    gap = _panel_gap(conn, plan, names, cfg, at, in_grace)
     for sid, name in servers:
-        overrides = store.get_config(conn, sid)["overrides"]
+        overrides, state = plan[sid]
 
         def P(kind: str, _o=overrides) -> dict:
             return store.rule_params(cfg, _o, kind)
 
-        state = conn.execute(
-            "SELECT updated_at, interval_s FROM mon_state WHERE server_id = ?", (sid,)
-        ).fetchone()
         if state is not None and state["updated_at"]:
-            _agent_offline(conn, sid, name, at, store.parse_iso(state["updated_at"]),
-                           state["interval_s"] or 10, P("agent_offline"), in_grace)
+            if sid not in gap:
+                _agent_offline(conn, sid, name, at, store.parse_iso(state["updated_at"]),
+                               store.effective_interval(state["interval_s"], cfg, overrides),
+                               P("agent_offline"), in_grace)
         eval_certs(conn, sid, name, at, P("cert_expiry"))
         if state is not None:
             mono = store.monotonic()
