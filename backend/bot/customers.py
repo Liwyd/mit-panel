@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -797,7 +798,7 @@ def _balances_and_usage() -> tuple[dict[str, float | None], Callable, datetime |
     unreliable: set[int] = set()
     try:
         unreliable |= {acct["admin_id"] for acct in metering.enabled_accounts()}
-        with db._connect() as conn:
+        with closing(db._connect()) as conn:
             unreliable |= {r[0] for r in conn.execute("SELECT admin_id FROM consumption_accounts")}
     except Exception:
         logger.debug("Could not list usage-billed accounts", exc_info=True)
