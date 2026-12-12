@@ -22,6 +22,7 @@ from backend.db import crud, engin
 from backend.services.marzban import APIService as MarzbanAPI
 from backend.services.marzban.api import MarzbanAPIError
 from backend.services.sanaei import APIService as SanaeiAPI
+from backend.services.user_list_cache import invalidate_admin_users
 from backend.utils.logger import logger
 
 SUPPORTED = {"marzban", "3x-ui"}
@@ -201,7 +202,11 @@ async def suspend_admin(
             db.drop_suspended_user(t.username, key)
             return "failed"
 
-        return await _run_all(users, one, progress)
+        try:
+            return await _run_all(users, one, progress)
+        finally:
+            # The sub-admin's cached dashboard list shows the old statuses.
+            invalidate_admin_users(t.username)
 
     api = SanaeiAPI(url=t.panel_url, token=t.panel_token)
 
@@ -247,7 +252,10 @@ async def unsuspend_admin(admin_username: str, progress: Progress | None = None)
                 return "skipped"
             return "failed"
 
-        result = await _run_all(pending, one, progress)
+        try:
+            result = await _run_all(pending, one, progress)
+        finally:
+            invalidate_admin_users(t.username)
     else:
         by_email = {c.get("email"): c for c in await _sanaei_clients(t)}
         api = SanaeiAPI(url=t.panel_url, token=t.panel_token)

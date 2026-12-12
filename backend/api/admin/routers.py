@@ -16,6 +16,7 @@ from backend.services import (
 from backend.db import crud
 from backend.services.limit_handler import AdminLimiter
 from backend.services.marzban.api import APIService, MarzbanUserUnavailable
+from backend.services.user_list_cache import invalidate_admin_users
 from backend.schema.output import ResponseModel
 from backend.utils import analytics
 from backend.utils.logger import logger
@@ -47,6 +48,10 @@ async def revoke_subscription(
     except Exception:
         logger.exception("Subscription revoke failed for admin %s user %s", admin.username, username)
         return JSONResponse(status_code=502, content={"success": False, "message": "Could not confirm revocation; refresh before retrying"})
+    finally:
+        # Even an unconfirmed revoke may have landed: the cached list's
+        # subscription link would then be the old one.
+        invalidate_admin_users(admin.username)
     logger.info("Subscription revoked by admin %s for user %s", admin.username, username)
     return {"success": True, "message": "Subscription revoked", "data": {"subscription_url": user["subscription_url"]}}
 

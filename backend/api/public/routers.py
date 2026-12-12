@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from backend.db import crud
 from backend.db.engin import get_db
@@ -31,28 +32,65 @@ def _metered_usage(admin_id: int) -> dict | None:
         return None
 
 
+def _superadmin_overview(db: Session) -> dict:
+    return {
+        "admins": [AdminOutput.from_orm(admin) for admin in crud.get_all_admins(db)],
+        "panels": [PanelOutput.from_orm(panel) for panel in crud.get_all_panels(db)],
+    }
+
+
+def _admin_context(db: Session, username: str) -> dict:
+    """Everything the sub-admin dashboard needs from SQLite, in one go.
+
+    Runs on a worker thread: these are blocking SQLite reads, and done on the
+    event loop they delayed every other request. `admin` and `panel` are the
+    loaded rows, handed on so the user list does not look them up again; their
+    columns are already loaded, so reading them back on the loop issues no
+    query.
+    """
+    admin_data = crud.get_admin_by_username(db, username)
+    panel_data = crud.get_panel_by_name(db, admin_data.panel)
+    news_data = crud.get_news(db)
+    return {
+        "admin": admin_data,
+        "panel": panel_data,
+        "news": [
+            {
+                "id": news.id,
+                "message": news.message,
+                "has_banner": get_banner_path(news.id) is not None,
+            }
+            for news in news_data
+        ],
+        # «ادمین ویژه»: billed for real usage. Only GB, never prices;
+        # absent for everyone else, so their dashboard is unchanged.
+        "metered": _metered_usage(admin_data.id),
+    }
+
+
 @router.get("/", description="Get dashboard data")
 async def read_dashboard_data(
     db: Session = Depends(get_db), current_admin: dict = Depends(get_current_admin)
 ):
+    # The session is handed to a worker thread and used there one call at a
+    # time while this coroutine waits; it is never used from two threads at
+    # once, which is all SQLAlchemy asks (and the engine allows cross-thread
+    # connections, see check_same_thread in backend/db/engin.py).
     if current_admin["role"] == "superadmin":
-        all_admins = crud.get_all_admins(db)
-        all_panels = crud.get_all_panels(db)
         return ResponseModel(
             success=True,
             message="Data retrieved successfully",
-            data={
-                "admins": [AdminOutput.from_orm(admin) for admin in all_admins],
-                "panels": [PanelOutput.from_orm(panel) for panel in all_panels],
-            },
+            data=await run_in_threadpool(_superadmin_overview, db),
         )
 
     if current_admin["role"] == "admin":
-        admin_data = crud.get_admin_by_username(db, current_admin["username"])
-        panel_data = crud.get_panel_by_name(db, admin_data.panel)
-        news_data = crud.get_news(db)
+        context = await run_in_threadpool(_admin_context, db, current_admin["username"])
+        admin_data, panel_data = context["admin"], context["panel"]
         _, users = await get_all_users_from_panel(
-            admin_username=current_admin["username"], db=db
+            admin_username=current_admin["username"],
+            db=db,
+            admin=admin_data,
+            panel=panel_data,
         )
 
         return ResponseModel(
@@ -62,20 +100,11 @@ async def read_dashboard_data(
                 "remaining_traffic": admin_data.traffic,
                 "initial_traffic": admin_data.initial_traffic,
                 "expiry_time": admin_data.expiry_date,
-                "news": [
-                    {
-                        "id": news.id,
-                        "message": news.message,
-                        "has_banner": get_banner_path(news.id) is not None,
-                    }
-                    for news in news_data
-                ],
+                "news": context["news"],
                 "sub_url": panel_data.sub_url,
                 "can_revoke_subscription": panel_data.panel_type == "marzban",
                 "users": users,
-                # «ادمین ویژه»: billed for real usage. Only GB, never prices;
-                # absent for everyone else, so their dashboard is unchanged.
-                **({"metered": metered} if (metered := _metered_usage(admin_data.id)) else {}),
+                **({"metered": context["metered"]} if context["metered"] else {}),
             },
         )
 

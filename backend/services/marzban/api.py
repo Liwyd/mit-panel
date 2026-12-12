@@ -1,7 +1,12 @@
 import time
 import json
 import asyncio
+import contextvars
+import functools
 import requests
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from requests.adapters import HTTPAdapter
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from threading import Lock
@@ -13,6 +18,39 @@ from backend.schema._input import ClientInput, ClientUpdateInput
 # keeps any single wait short. A raw call here used to freeze the loop (bot
 # logins and dashboards alike) for the whole read.
 REQUEST_TIMEOUT = 10
+
+# A dedicated pool for Marzban HTTP, separate from asyncio's default executor.
+# That one has ~5 threads on a 1-vCPU host and is also where the long
+# background walks (usage recorder, consumption sync, usage sync, online scan)
+# park a thread for many seconds each, so a dashboard request queued behind
+# them used to wait for a walk to finish before its own request even started.
+# The walks still reach Marzban through APIService._call, but they make one
+# request at a time, so they hold at most one slot of this pool each.
+IO_WORKERS = 16
+IO_THREAD_PREFIX = "marzban-io"
+_io_pool = ThreadPoolExecutor(max_workers=IO_WORKERS, thread_name_prefix=IO_THREAD_PREFIX)
+
+# One keep-alive Session per (url, username), kept at class level. A new
+# Session per APIService threw away its connection pool on every request, so
+# each call paid a fresh TCP (+TLS) handshake to a Marzban that is already slow.
+# Bounded and LRU-evicted: a few hundred sub-admins must not each pin sockets.
+SESSION_POOL_SIZE = 16
+_MAX_SESSIONS = 64
+
+# Marzban closes idle keep-alive connections after a few seconds; a request
+# that lands on one in the instant it is closed fails with a connection error
+# even though nothing was processed. These verbs are safe to send twice.
+_REPEATABLE = frozenset({"get", "head", "options"})
+
+
+def _build_session() -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(
+        pool_connections=4, pool_maxsize=SESSION_POOL_SIZE, max_retries=0
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 class MarzbanAPIError(Exception):
@@ -28,10 +66,33 @@ class APIService:
     # that different panels or different admin accounts never overwrite each
     # other's cached token.
     _token_cache: dict[str, tuple[str, float]] = {}
-    _token_ttl = 300
+    # Marzban tokens live for hours (JWT_ACCESS_TOKEN_EXPIRE_MINUTES, default a
+    # day), and every login costs ~1s on the production panel. A token the
+    # panel stops accepting early is caught by the 401 retry in _call.
+    _token_ttl = 50 * 60
+    _cache_lock = Lock()
     # Lock serialises concurrent logins for the *same* (url, username) to
     # avoid flooding the panel with parallel token requests.
     _login_locks: dict[str, Lock] = {}
+    # Pooled keep-alive sessions, least recently used first.
+    _sessions: "OrderedDict[str, requests.Session]" = OrderedDict()
+    _sessions_lock = Lock()
+    _io_pool = _io_pool
+
+    @classmethod
+    def _shared_session(cls, key: str) -> requests.Session:
+        with cls._sessions_lock:
+            session = cls._sessions.get(key)
+            if session is not None:
+                cls._sessions.move_to_end(key)
+                return session
+            session = cls._sessions[key] = _build_session()
+            while len(cls._sessions) > _MAX_SESSIONS:
+                _, evicted = cls._sessions.popitem(last=False)
+                # Requests already on its connections finish; the pool only
+                # refuses to keep them afterwards.
+                evicted.close()
+            return session
 
     def __init__(
         self, url: str, username: str, password: str, inbounds: dict | str | None = None
@@ -40,9 +101,9 @@ class APIService:
         self.username = username
         self.password = password
         self.token: str | None = None
-        self.session = requests.Session()
         self.headers: dict[str, str] | None = None
         self._cache_key = f"{self.url}|{self.username}"
+        self.session = APIService._shared_session(self._cache_key)
 
         if isinstance(inbounds, str):
             try:
@@ -61,7 +122,7 @@ class APIService:
             self.headers = {"Authorization": f"Bearer {self.token}"}
             return
 
-        await asyncio.to_thread(self._login_uncached)
+        await self._in_pool(self._login_uncached)
 
     def _login_uncached(self):
         # Dashboard calls and reconciliation workers use different event loops.
@@ -75,7 +136,7 @@ class APIService:
                 return
 
             token = (
-                requests.post(
+                self.session.post(
                     f"{self.url}api/admin/token",
                     data={
                         "username": self.username,
@@ -90,9 +151,91 @@ class APIService:
             # Only a usable token is worth caching: caching a failed login
             # would pin every later attempt to that failure for the TTL.
             if token:
-                APIService._token_cache[self._cache_key] = (token, time.time())
+                with APIService._cache_lock:
+                    APIService._token_cache[self._cache_key] = (token, time.time())
             self.token = token
             self.headers = {"Authorization": f"Bearer {token}"}
+
+    @staticmethod
+    async def _in_pool(fn, /, *args, **kwargs):
+        """Run `fn` on the dedicated Marzban pool and wait for it.
+
+        Uses the running loop's run_in_executor rather than asyncio.to_thread
+        (which always means the default executor), and keeps to_thread's
+        context copy. The background walks call this from their own loop
+        (`asyncio.run` inside a worker thread); the pool is shared by every
+        loop, so that works unchanged.
+        """
+        loop = asyncio.get_running_loop()
+        context = contextvars.copy_context()
+        return await loop.run_in_executor(
+            _io_pool, functools.partial(context.run, fn, *args, **kwargs)
+        )
+
+    @staticmethod
+    def _send(fn, args, kwargs, parse_json: bool):
+        """The blocking half of a request, run on a pool thread.
+
+        With `parse_json` the body is decoded here as well: a user list can be
+        several MB, and decoding it on the event loop froze every other
+        request for as long as that took. A body that is not JSON comes back
+        as None; the caller decides whether that matters (status first).
+        """
+        try:
+            response = fn(*args, **kwargs)
+        except requests.exceptions.ConnectionError as exc:
+            # "Connection aborted" is what urllib3 reports when a pooled
+            # keep-alive connection was closed by the panel at that very
+            # moment. Refused connections and timeouts are not retried, so no
+            # wait is ever doubled.
+            if (
+                "Connection aborted" not in str(exc)
+                or getattr(fn, "__name__", "") not in _REPEATABLE
+            ):
+                raise
+            response = fn(*args, **kwargs)
+        payload = None
+        if parse_json:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+        return response, payload
+
+    async def _request(self, fn, args, kwargs, parse_json: bool):
+        response, payload = await self._in_pool(self._send, fn, args, kwargs, parse_json)
+        if response.status_code == 401:
+            retry = await self._reauthenticate(kwargs)
+            if retry is not None:
+                response, payload = await self._in_pool(
+                    self._send, fn, args, retry, parse_json
+                )
+        return response, payload
+
+    async def _reauthenticate(self, kwargs: dict) -> dict | None:
+        """Fresh kwargs for one retry after a 401, or None when none can help.
+
+        The 401 means the cached token is no longer accepted (expired early,
+        revoked, or the admin's password changed). Only that token is dropped,
+        so a concurrent request that has already logged in again keeps its new
+        one. The retry is safe for any verb: Marzban rejects an unauthenticated
+        request before it does anything.
+        """
+        headers = kwargs.get("headers") or {}
+        sent = str(headers.get("Authorization") or "")
+        if not sent.startswith("Bearer "):
+            return None
+        refused = sent[len("Bearer "):]
+        with APIService._cache_lock:
+            cached = APIService._token_cache.get(self._cache_key)
+            if cached and cached[0] == refused:
+                del APIService._token_cache[self._cache_key]
+        self.token = None
+        await self._login()
+        if not self.token or self.token == refused:
+            return None
+        self.headers = {"Authorization": f"Bearer {self.token}"}
+        return {**kwargs, "headers": {**headers, **self.headers}}
 
     async def _call(self, fn, /, *args, **kwargs):
         """Run one blocking requests call on a worker thread.
@@ -100,10 +243,19 @@ class APIService:
         Sync requests called straight from an async handler hold the whole
         event loop for as long as the read takes, so one slow upstream read
         stalled bot logins, dashboards and reconciliation together. `fn` runs
-        on the default executor, bounded by the same REQUEST_TIMEOUT; the
-        loop only waits until the thread pool takes over.
+        on the dedicated Marzban pool, bounded by the same REQUEST_TIMEOUT; the
+        loop only waits until a pool thread takes over. A 401 on an
+        authenticated call logs in again and sends it once more.
         """
-        return await asyncio.to_thread(fn, *args, **kwargs)
+        response, _ = await self._request(fn, args, kwargs, parse_json=False)
+        return response
+
+    async def _call_json(self, fn, /, *args, **kwargs):
+        """_call, with the body decoded on the worker thread.
+
+        Returns (response, payload); payload is None when the body is not JSON.
+        """
+        return await self._request(fn, args, kwargs, parse_json=True)
 
     async def test_connection(self) -> bool:
         try:
@@ -136,10 +288,14 @@ class APIService:
     async def get_users(self):
         await self._login()
         url = f"{self.url}api/users"
-        response = await self._call(
+        response, payload = await self._call_json(
             self.session.get, url, headers=self.headers, timeout=REQUEST_TIMEOUT
         )
-        return response.json()
+        if payload is None:
+            raise MarzbanAPIError(
+                f"Marzban returned no JSON for /api/users (status {response.status_code})"
+            )
+        return payload
 
     async def get_users_page(
         self, offset: int = 0, limit: int = 500, owners: list[str] | None = None,
@@ -159,7 +315,7 @@ class APIService:
         params = {"offset": offset, "limit": limit}
         if owners and len(owners) <= 50:
             params["admin"] = owners
-        response = await self._call(
+        response, payload = await self._call_json(
             self.session.get,
             f"{self.url}api/users",
             headers=self.headers,
@@ -170,7 +326,6 @@ class APIService:
             raise MarzbanAPIError(
                 f"Marzban returned status {response.status_code} for /api/users"
             )
-        payload = response.json()
         if not isinstance(payload, dict):
             raise MarzbanAPIError("Unexpected /api/users payload")
         users = payload.get("users")
@@ -262,7 +417,7 @@ class APIService:
         await self._login()
 
         response = await self._call(
-            requests.get,
+            self.session.get,
             f"{self.url}api/user/{username}",
             headers={"Authorization": f"Bearer {self.token}"},
             timeout=REQUEST_TIMEOUT,
@@ -609,7 +764,7 @@ class APIService:
             if sorted_by_seen:
                 params["sort"] = "-online_at"
 
-            response = await self._call(
+            response, payload = await self._call_json(
                 self.session.get,
                 f"{self.url}api/users",
                 headers=self.headers,
@@ -629,7 +784,6 @@ class APIService:
 
             pages_read += 1
 
-            payload = response.json()
             users = payload.get("users", []) if isinstance(payload, dict) else None
             if not isinstance(users, list) or not users:
                 break

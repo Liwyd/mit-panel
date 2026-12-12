@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
     Zap,
@@ -21,6 +21,7 @@ import { dashboardAPI, userAPI, serverAPI } from '@/lib/api'
 import { bytesToGB, formatTraffic } from '@/lib/traffic-converter'
 import { formatDate, cn } from '@/lib/utils'
 import { getUserRole, getUsername } from '@/lib/auth'
+import { readPersistedDashboard, writePersistedDashboard } from '@/lib/dashboard-cache'
 import { DashboardData, ClientsOutput, MeteredUsage, MarzbanOverview, MarzbanPeriod, MARZBAN_PERIODS, MarzbanNodeStatus, NewsFeedItem, ServerOutput } from '@/types'
 import { useBannerImage } from '@/hooks/useBannerImage'
 import { ManageServersDialog } from './components/ManageServersDialog'
@@ -196,19 +197,27 @@ function ServerStatusDot({ status }: { status: string }) {
     )
 }
 
-// The last dashboard payload, in memory only (never written to storage: it
-// holds subscription links). Keyed by the signed-in username so switching
-// accounts never shows someone else's users.
+// The last dashboard payload. Held in memory for coming back to the page, and
+// for a sub-admin also saved in localStorage (lib/dashboard-cache.ts, wiped on
+// logout) so a reload paints it at once instead of waiting for Marzban. Keyed
+// by the signed-in username so switching accounts never shows someone else's
+// users. The superadmin payload (admin list, host stats) is never persisted.
 let dashboardCache: { owner: string; data: DashboardData } | null = null
 
 function readDashboardCache(): DashboardData | null {
     const owner = getUsername()
-    return owner && dashboardCache?.owner === owner ? dashboardCache.data : null
+    if (!owner) return null
+    if (dashboardCache?.owner === owner) return dashboardCache.data
+    if (getUserRole() !== 'admin') return null
+    const saved = readPersistedDashboard(owner)
+    if (saved) dashboardCache = { owner, data: saved }
+    return saved
 }
 
 function writeDashboardCache(data: DashboardData) {
     const owner = getUsername()
     dashboardCache = owner ? { owner, data } : null
+    if (owner && getUserRole() === 'admin') writePersistedDashboard(owner, data)
 }
 
 export function DashboardPage() {
@@ -246,9 +255,23 @@ export function DashboardPage() {
 
     const userRole = getUserRole()
 
+    // Only the newest fetch may apply its answer: a slow one that started
+    // before a row action must not overwrite the list that followed it.
+    const latestFetch = useRef(0)
+
     useEffect(() => {
         fetchDashboardData()
     }, [])
+
+    // Local edits (a row removed or changed right after its action succeeded)
+    // are kept as well, so a reload before the refetch lands does not bring the
+    // old row back. A fetch writes the cache itself, and a payload that was just
+    // read from it is not written again.
+    useEffect(() => {
+        if (dashboardData && dashboardCache?.data !== dashboardData) {
+            writeDashboardCache(dashboardData)
+        }
+    }, [dashboardData])
 
     // Marzban's own figures: refetched when the window changes, then kept warm
     // on a slow timer. The backend caches the online scan, so this stays cheap.
@@ -377,7 +400,10 @@ export function DashboardPage() {
 
     // Refreshes in place: after the first load the current list stays on screen
     // (scroll position and open rows included) until the new data replaces it.
+    // Nothing here shows the page spinner, which only covers a first visit with
+    // nothing saved to paint.
     const fetchDashboardData = async () => {
+        const fetchId = ++latestFetch.current
         try {
             const data = await dashboardAPI.getDashboardData()
 
@@ -391,15 +417,25 @@ export function DashboardPage() {
                 }
             }
 
+            if (fetchId !== latestFetch.current) return
             setDashboardData(data)
             writeDashboardCache(data)
             setError(null)
         } catch (err: any) {
+            if (fetchId !== latestFetch.current) return
             console.error('Failed to fetch dashboard data:', err)
             setError(err?.message || 'Failed to fetch dashboard data')
         } finally {
-            setLoading(false)
+            if (fetchId === latestFetch.current) setLoading(false)
         }
+    }
+
+    // Applies a row change the moment its API call has succeeded; the refetch
+    // that follows it reconciles quietly with what Marzban reports.
+    const updateUsersLocally = (change: (users: ClientsOutput[]) => ClientsOutput[]) => {
+        setDashboardData((previous) =>
+            previous?.users ? { ...previous, users: change(previous.users) } : previous
+        )
     }
 
     // One button, both halves of the panel's own numbers: the overview and the
@@ -439,6 +475,7 @@ export function DashboardPage() {
             const [uuid, username, id] = userToDelete.split('|')
             await userAPI.deleteUser(uuid, username, id)
             setUserToDelete(null)
+            updateUsersLocally((users) => users.filter((user) => user.username !== username))
             fetchDashboardData()
         } catch (err: any) {
             console.error('Failed to delete user:', err)
@@ -449,6 +486,9 @@ export function DashboardPage() {
     const handleResetUsage = async (email: string) => {
         try {
             await userAPI.resetUserUsage(email)
+            updateUsersLocally((users) =>
+                users.map((user) => (user.username === email ? { ...user, used_data: 0 } : user))
+            )
             fetchDashboardData()
         } catch (err: any) {
             console.error('Failed to reset usage:', err)
@@ -461,12 +501,11 @@ export function DashboardPage() {
         setRevoking(true)
         try {
             const subscriptionUrl = await userAPI.revokeSubscription(userToRevoke)
-            setDashboardData((previous) => previous ? {
-                ...previous,
-                users: previous.users?.map((user) => user.username === userToRevoke ? { ...user, sub_id: subscriptionUrl } : user),
-            } : previous)
+            updateUsersLocally((users) =>
+                users.map((user) => (user.username === userToRevoke ? { ...user, sub_id: subscriptionUrl } : user))
+            )
             setUserToRevoke(null)
-            await fetchDashboardData()
+            fetchDashboardData()
         } catch (err: unknown) {
             toast.error(err instanceof Error ? err.message : 'Could not confirm revocation; refresh before retrying')
         } finally {
@@ -488,6 +527,9 @@ export function DashboardPage() {
                 !user.status, // Toggle status
                 user.flow || '',
                 user.id?.toString()
+            )
+            updateUsersLocally((users) =>
+                users.map((row) => (row.username === user.username ? { ...row, status: !user.status } : row))
             )
             fetchDashboardData()
         } catch (err: any) {

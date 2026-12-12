@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import sqlite3
 from requests import RequestException
@@ -21,7 +22,68 @@ from backend.db import crud
 from backend.bot import consumption
 from backend.bot.consumption_ledger import BillingDeferred
 from backend.services.marzban.api import MarzbanAPIError
+from backend.services.user_list_cache import (
+    UserListKey,
+    invalidate_admin_users,
+    users_cache,
+)
 from backend.utils.logger import logger
+
+
+def _refreshes_user_list(handler):
+    """Drop the admin's cached Marzban user list once a mutation has run.
+
+    Done on every outcome, not only on success: a create or delete that timed
+    out may well have landed on the panel, and showing the pre-mutation list
+    for another 15 seconds is worse than one extra fetch. The first argument
+    of every wrapped handler is the admin's username.
+    """
+
+    @functools.wraps(handler)
+    async def wrapper(admin_username, *args, **kwargs):
+        try:
+            return await handler(admin_username, *args, **kwargs)
+        finally:
+            invalidate_admin_users(admin_username)
+
+    return wrapper
+
+
+async def _read_marzban_users(url: str, username: str, password: str) -> list[ClientsOutput]:
+    """One admin's users as the dashboard shows them, straight from Marzban.
+
+    Takes plain values rather than a DB session: the stale-while-revalidate
+    refresh runs after the request that triggered it has closed its session.
+    Marzban scopes the list to the admin whose token is used, so this needs
+    no sudo credentials.
+    """
+    api = marzban_APIService(url=url, username=username, password=password)
+    try:
+        payload = await api.get_users()
+        raw = payload.get("users") if isinstance(payload, dict) else payload
+        if not isinstance(raw, list):
+            # An error body must not be cached as "this admin has no users".
+            raise MarzbanAPIError("Unexpected /api/users payload")
+    except Exception as e:
+        logger.error(f"Error retrieving users for admin {username}: {str(e)}")
+        raise
+
+    users = []
+    for user in raw:
+        expire_val = user.get("expire")
+        users.append(
+            ClientsOutput(
+                username=user.get("username"),
+                status=True if user.get("status") == "active" else False,
+                is_online=False,
+                online_at=user.get("online_at"),
+                data_limit=user.get("data_limit") or 0,
+                used_data=user.get("used_traffic") or 0,
+                expiry_date_unix=expire_val * 1000 if expire_val else None,
+                sub_id=user.get("subscription_url"),
+            )
+        )
+    return users
 
 
 async def create_new_panel(db: Session, panel_input: PanelInput) -> bool:
@@ -189,13 +251,17 @@ async def update_a_panel(db: Session, panel_input: PanelInput) -> bool:
 
 
 async def get_all_users_from_panel(
-    admin_username: str, db: Session
+    admin_username: str, db: Session, *, admin=None, panel=None
 ) -> tuple[ResponseModel, list[ClientsOutput]]:
-    """This function retrieves all users from the panel associated with the given admin."""
+    """This function retrieves all users from the panel associated with the given admin.
 
-    _admin = crud.get_admin_by_username(db, admin_username)
-    panel = crud.get_panel_by_name(db, _admin.panel)
-    
+    A caller that has already loaded the admin and its panel passes them in
+    to spare the repeat lookups.
+    """
+
+    _admin = admin or crud.get_admin_by_username(db, admin_username)
+    panel = panel or crud.get_panel_by_name(db, _admin.panel)
+
     if not panel:
         return (
             ResponseModel(
@@ -302,33 +368,18 @@ async def get_all_users_from_panel(
         )
 
     elif panel.panel_type == "marzban":
-        admin_task = MarzbanAdminTaskService(admin_username=admin_username, db=db)
-        _users = await admin_task.get_all_users()
-
-        if _users is None:
-            return JSONResponse(
-                status_code=status.HTTP_404_NOT_FOUND,
-                content={
-                    "success": False,
-                    "message": "No users found",
-                },
+        key = UserListKey(panel.id, panel.url, _admin.id, _admin.username)
+        users = list(
+            await users_cache.get(
+                key,
+                functools.partial(
+                    _read_marzban_users,
+                    panel.url,
+                    _admin.username,
+                    _admin.marzban_password,
+                ),
             )
-
-        users = []
-        for user in _users:
-            expire_val = user.get("expire")
-            users.append(
-                ClientsOutput(
-                    username=user.get("username"),
-                    status=True if user.get("status") == "active" else False,
-                    is_online=False,
-                    online_at=user.get("online_at"),
-                    data_limit=user.get("data_limit") or 0,
-                    used_data=user.get("used_traffic") or 0,
-                    expiry_date_unix=expire_val * 1000 if expire_val else None,
-                    sub_id=user.get("subscription_url"),
-                )
-            )
+        )
         return (
             ResponseModel(
                 success=True,
@@ -456,6 +507,7 @@ def _finalize_marzban_create(db, admin_check, admin_username: str, user_input) -
 
 
 @consumption.serialize_user_change
+@_refreshes_user_list
 async def add_new_user(
     admin_username: str, user_input: ClientInput, db: Session
 ) -> JSONResponse:
@@ -724,6 +776,7 @@ async def add_new_user(
 
 
 @consumption.serialize_user_change
+@_refreshes_user_list
 async def update_a_user(
     admin_username: str, uuid: str, user_input: ClientUpdateInput, db: Session
 ) -> JSONResponse:
@@ -1012,6 +1065,7 @@ async def update_a_user(
 
 
 @consumption.serialize_user_change
+@_refreshes_user_list
 async def reset_a_user_usage(
     admin_username: str, email: str, db: Session
 ) -> JSONResponse:
@@ -1256,6 +1310,7 @@ async def reset_a_user_usage(
 
 
 @consumption.serialize_user_change
+@_refreshes_user_list
 async def delete_a_user(admin_username: str, uuid: str, db: Session) -> bool:
     """This function deletes a user from the panel associated with the given admin."""
 

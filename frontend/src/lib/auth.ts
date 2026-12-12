@@ -1,6 +1,7 @@
 import Cookies from 'js-cookie'
 import { jwtDecode } from 'jwt-decode'
 import { DecodedToken } from '@/types'
+import { clearPersistedDashboards } from './dashboard-cache'
 
 const TOKEN_KEY = 'access_token'
 
@@ -9,6 +10,12 @@ export function getToken(): string | undefined {
 }
 
 export function setToken(token: string): void {
+    // Whoever signs in, nobody else's saved dashboard stays in this browser.
+    try {
+        clearPersistedDashboards(jwtDecode<DecodedToken>(token).sub)
+    } catch {
+        clearPersistedDashboards()
+    }
     Cookies.set(TOKEN_KEY, token, {
         httpOnly: false, // Note: httpOnly is not supported in browser cookies via JS
         secure: window.location.protocol === 'https:',
@@ -17,8 +24,11 @@ export function setToken(token: string): void {
     })
 }
 
+// Called on logout and on every 401, so a saved dashboard (it holds
+// subscription links) never outlives the session that loaded it.
 export function removeToken(): void {
     Cookies.remove(TOKEN_KEY)
+    clearPersistedDashboards()
 }
 
 export function getDecodedToken(): DecodedToken | null {
