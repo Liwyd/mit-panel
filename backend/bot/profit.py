@@ -438,13 +438,19 @@ def _buyer_stats(rows: list[_Row]) -> tuple[dict[str, set], dict[str, str]]:
 
 def _daily(rows: list[_Row], year: int, month: int, today: tuple[int, int, int]) -> list[dict]:
     length = jalali_month_length(year, month)
-    days = [{"day": d, "revenue": 0, "gb_sold": 0.0} for d in range(1, length + 1)]
+    days = [
+        {"day": d, "revenue": 0, "credit_revenue": 0, "gb_sold": 0.0}
+        for d in range(1, length + 1)
+    ]
     for row in rows:
         if (row.year, row.month) != (year, month) or not 1 <= row.day <= length:
             continue
         bucket = _new_bucket()
         _add(bucket, row.sale)
         days[row.day - 1]["revenue"] += bucket["revenue"]
+        # Credit ("weekly") purchases are booked as revenue the day they are
+        # made; the part of the day's revenue that is not paid yet.
+        days[row.day - 1]["credit_revenue"] += bucket["receivable_sales"]
         days[row.day - 1]["gb_sold"] += bucket["gb_sold"]
     for entry in days:
         entry["gb_sold"] = round(entry["gb_sold"], 2)
@@ -505,8 +511,10 @@ def _price_bands(rows: list[_Row], year: int, month: int) -> list[dict]:
 
 
 def _concentration(per_admin: list[dict], total_revenue: int) -> dict:
-    """Share of the month's revenue from the biggest panels, ranked by revenue
-    (panels only: rows with no panel count in the total, not in the ranking)."""
+    """Revenue share of the panels that brought in the most revenue (panels
+    only: rows with no panel count in the total, not in the ranking). This is a
+    share of revenue, not of size: the largest panel by paid GB (`gb_sold`) can
+    be another one, and the page labels this "revenue share" for that reason."""
     ranked = sorted(
         (r for r in per_admin if r["username"] != NO_ADMIN),
         key=lambda r: r["revenue"], reverse=True,

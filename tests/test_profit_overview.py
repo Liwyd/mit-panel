@@ -149,6 +149,37 @@ def test_daily_has_one_entry_per_day_and_flags_the_future(ledger, settings):
     assert daily[0]["date"] == "2026-11-22"
 
 
+def test_daily_splits_credit_sales_from_cash_and_wallet(ledger, settings):
+    add(ledger, "card", 5_000_000, gb=2000, username="a", at=azar_day(3))
+    add(ledger, "wallet", 800_000, gb=300, username="b", at=azar_day(3))
+    add(ledger, "weekly", 13_250_000, gb=5000, username="c", at=azar_day(3))
+    add(ledger, "weekly", 1_000_000, gb=400, username="c", at=azar_day(4))
+    # Not takings: a settlement collects an earlier credit sale and is no revenue.
+    add(ledger, "settlement", 13_250_000, username="c", at=azar_day(5))
+    # A weekly sale outside the month stays out of this month's days.
+    add(ledger, "weekly", 777, gb=1, username="c", at=aban_day(5))
+
+    selected = ov()["selected"]
+    daily = selected["daily"]
+    day3, day4, day5 = daily[2], daily[3], daily[4]
+    assert (day3["revenue"], day3["credit_revenue"]) == (19_050_000, 13_250_000)
+    assert day3["revenue"] - day3["credit_revenue"] == 5_800_000  # cash + wallet
+    assert (day4["revenue"], day4["credit_revenue"]) == (1_000_000, 1_000_000)
+    assert (day5["revenue"], day5["credit_revenue"]) == (0, 0)
+    assert all(0 <= d["credit_revenue"] <= d["revenue"] for d in daily)
+    # The days add up to the month's receivable sales, and never to the collection.
+    assert sum(d["credit_revenue"] for d in daily) == selected["receivable_sales"] == 14_250_000
+    assert sum(d["revenue"] for d in daily) == selected["revenue"]
+    assert selected["settlement_collections"] == 13_250_000
+
+
+def test_daily_credit_revenue_is_zero_on_days_without_credit_sales(ledger, settings):
+    add(ledger, "card", 500, gb=2, at=azar_day(1))
+    daily = ov()["selected"]["daily"]
+    assert [d["credit_revenue"] for d in daily] == [0] * 30
+    assert ov(ABAN)["selected"]["daily"][0]["credit_revenue"] == 0
+
+
 def test_daily_month_lengths(ledger, settings):
     assert len(ov("1405-01")["selected"]["daily"]) == 31
     assert len(ov("1405-07")["selected"]["daily"]) == 30
@@ -581,6 +612,9 @@ def test_overview_endpoint(ledger, settings, monkeypatch):
         data = body["data"]
         assert len(data["months"]) == 3
         assert set(data) >= {"settings", "months", "selected", "receivables", "black_friday"}
+        assert all(
+            {"revenue", "credit_revenue"} <= set(day) for day in data["selected"]["daily"]
+        )
         assert client.get(url).json()["data"]["selected"]["key"] == profit.month_key_of(
             profit._wanted_months(1, None)[1][0]
         )

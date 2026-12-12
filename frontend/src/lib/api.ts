@@ -676,7 +676,10 @@ export interface ProfitMonth extends ProfitFigures {
 export interface ProfitDay {
     day: number
     date: string
+    /** Net recognised revenue of the day: cash, wallet and credit sales, less waived discounts. */
     revenue: number
+    /** The part of the day's takings that was sold on credit (weekly purchases, not yet paid). */
+    credit_revenue: number
     gb_sold: number
     future: boolean
 }

@@ -116,3 +116,14 @@ export function versusPoints(current: number | null, previous: number | null | u
     const sign = rounded > 0 ? '+' : rounded < 0 ? '−' : ''
     return `\u2066${sign}${faDec(Math.abs(rounded))}\u2069 واحد درصد نسبت به ماه قبل`
 }
+
+/**
+ * How a day's revenue splits for the stacked daily bar. `credit` is the part
+ * sold on credit, never more than the day's revenue (a waived discount can
+ * make revenue smaller than the credit sold that day); `cash` is the rest —
+ * cash, card and wallet sales — and is only negative on a day whose revenue is.
+ */
+export function splitDayRevenue(day: { revenue: number; credit_revenue: number }): { cash: number; credit: number } {
+    const credit = Math.max(0, Math.min(day.credit_revenue, day.revenue))
+    return { cash: day.revenue - credit, credit }
+}
