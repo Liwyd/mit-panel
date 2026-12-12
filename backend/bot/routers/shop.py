@@ -270,6 +270,7 @@ async def _show_invoice(message: Message, state: FSMContext) -> None:
             )
             await message.answer(
                 texts.SHOP_CARD_INSTRUCTIONS.format(card=card, price=total),
+                reply_markup=keyboards.copy_card_kb(card),
             )
             await message.answer(texts.SHOP_RECEIPT_PROMPT)
         else:

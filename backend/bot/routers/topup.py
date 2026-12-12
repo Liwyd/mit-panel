@@ -18,6 +18,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 from requests import RequestException
 
 from backend.bot import auto_approve, channel_reminder, keyboards, notify, texts
+from backend.bot.card_payment import send_card_instructions
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for
 from backend.bot.panels import choose_panel, owned_panel
 from backend.bot.states import TopUp
@@ -345,9 +346,10 @@ async def show_card_payment(call: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     await call.answer()
     await state.set_state(TopUp.receipt)
-    await call.message.answer(
+    await send_card_instructions(
+        call.message,
         texts.CARD_PAYMENT_INSTRUCTIONS.format(price=data["total_price"], card_number=card_number),
-        reply_markup=keyboards.cancel_kb(),
+        card_number,
     )
 
 

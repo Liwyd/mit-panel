@@ -1,4 +1,4 @@
-from aiogram.types import InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 from backend.bot import black_friday, texts
@@ -197,6 +197,14 @@ def cancel_kb() -> ReplyKeyboardMarkup:
     kb.button(text=texts.BTN_CANCEL)
     kb.adjust(1)
     return kb.as_markup(resize_keyboard=True)
+
+
+def copy_card_kb(card_number: str) -> InlineKeyboardMarkup:
+    """One tap copies the card number (digits only, which banking apps accept)."""
+    digits = "".join(ch for ch in card_number if ch.isdigit()) or card_number.strip()
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_COPY_CARD, copy_text=CopyTextButton(text=digits[:256]))
+    return kb.as_markup()
 
 
 def force_join_kb(channel: str) -> InlineKeyboardMarkup:

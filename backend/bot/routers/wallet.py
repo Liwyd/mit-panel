@@ -21,6 +21,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from backend.bot import auto_approve, black_friday, keyboards, notify, texts
 from backend.bot.bills import open_bills, render_for_customer, urgency
+from backend.bot.card_payment import send_card_instructions
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for
 from backend.bot.states import DebtPayment, InvoicePayment, WalletTopUp
 from backend.bot import db
@@ -142,9 +143,10 @@ async def _ask_for_receipt(message: Message, state: FSMContext, amount: int, use
 
     await state.update_data(wallet_amount=amount)
     await state.set_state(WalletTopUp.receipt)
-    await message.answer(
+    await send_card_instructions(
+        message,
         texts.WALLET_CHARGE_INSTRUCTIONS.format(amount=amount, card_number=card_number),
-        reply_markup=keyboards.cancel_kb(),
+        card_number,
     )
 
 
@@ -260,11 +262,12 @@ async def start_invoice_payment(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
     await state.set_state(InvoicePayment.receipt)
     await state.update_data(invoice_id=invoice_id, invoice_amount=invoice.amount)
-    await call.message.answer(
+    await send_card_instructions(
+        call.message,
         texts.INVOICE_PAYMENT_INSTRUCTIONS.format(
             amount=invoice.amount, card_number=card_number
         ),
-        reply_markup=keyboards.cancel_kb(),
+        card_number,
     )
 
 
@@ -334,9 +337,10 @@ async def start_debt_payment(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
     await state.set_state(DebtPayment.receipt)
     await state.update_data(debt_username=username, debt_amount=amount)
-    await call.message.answer(
+    await send_card_instructions(
+        call.message,
         texts.DEBT_PAYMENT_INSTRUCTIONS.format(amount=amount, card_number=card_number),
-        reply_markup=keyboards.cancel_kb(),
+        card_number,
     )
 
 

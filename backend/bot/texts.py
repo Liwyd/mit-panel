@@ -129,11 +129,12 @@ BTN_PAY = "💳 پرداخت"
 PAYMENT_METHODS_TEXT = "💳 لطفاً روش پرداخت را انتخاب نمایید:"
 PAYMENT_PROCESSING = "⏳ در حال پردازش درخواست قبلی…"
 BTN_PAY_CARD = "💳 کارت به کارت"
+BTN_COPY_CARD = "📋 کپی شماره کارت"
+CARD_RECEIPT_PROMPT = "📸 پس از واریز، تصویر رسید را ارسال نمایید."
 CARD_NOT_CONFIGURED = "⚠️ شماره کارت هنوز توسط پشتیبانی تنظیم نشده است. لطفاً با پشتیبانی تماس بگیرید."
 CARD_PAYMENT_INSTRUCTIONS = (
     "💳 لطفاً مبلغ {price:,} تومان را به شماره کارت زیر واریز نمایید:\n\n"
-    "<code>{card_number}</code>\n\n"
-    "پس از واریز، تصویر رسید را ارسال نمایید."
+    "<code>{card_number}</code>"
 )
 
 BTN_PAY_DELAYED = "🗓 پرداخت با تاخیر"
@@ -177,8 +178,7 @@ UNLOCK_ADMIN_FAILED = "⚠️ باز کردن قفل انجام نشد؛ لطف�
 BTN_PAY_DEBT = "💳 پرداخت"
 DEBT_PAYMENT_INSTRUCTIONS = (
     "💳 لطفاً مبلغ {amount:,} تومان را به شماره کارت زیر واریز نمایید:\n\n"
-    "<code>{card_number}</code>\n\n"
-    "پس از واریز، تصویر رسید را ارسال نمایید."
+    "<code>{card_number}</code>"
 )
 NO_DEBT = "✅ در حال حاضر بدهی‌ای ثبت نشده است."
 SETTLEMENT_SUBMITTED = "⏳ رسید تسویه ثبت شد. پس از بررسی، بدهی شما تسویه خواهد شد."
@@ -281,8 +281,7 @@ WALLET_PRESETS = [1_000_000, 2_000_000, 5_000_000, 10_000_000]
 INVALID_WALLET_AMOUNT = "⚠️ مبلغ وارد شده معتبر نیست."
 WALLET_CHARGE_INSTRUCTIONS = (
     "💳 لطفاً مبلغ {amount:,} تومان را به شماره کارت زیر واریز نمایید:\n\n"
-    "<code>{card_number}</code>\n\n"
-    "پس از واریز، تصویر رسید را ارسال نمایید."
+    "<code>{card_number}</code>"
 )
 WALLET_CHARGE_SUBMITTED = "⏳ رسید شارژ کیف پول ثبت شد و پس از بررسی اعمال خواهد شد."
 WALLET_DEPOSIT_APPROVED = (
@@ -614,8 +613,7 @@ INVOICE_REMINDER = (
 BTN_PAY_INVOICE = "💳 پرداخت فاکتور"
 INVOICE_PAYMENT_INSTRUCTIONS = (
     "💳 لطفاً مبلغ {amount:,} تومان را به شماره کارت زیر واریز نمایید:\n\n"
-    "<code>{card_number}</code>\n\n"
-    "پس از واریز، تصویر رسید را ارسال نمایید."
+    "<code>{card_number}</code>"
 )
 INVOICE_RECEIPT_SUBMITTED = "⏳ رسید فاکتور ثبت شد. پس از بررسی، فاکتور تسویه خواهد شد."
 # The superadmin receipt caption for a paid invoice. The payer's @username and
@@ -1428,8 +1426,7 @@ BF_NO_OPEN_ITEMS = "✅ بدهی یا فاکتور بازی برای شما ثب
 
 BF_CARD_INSTRUCTIONS = (
     "💳 لطفاً مبلغ {price:,} تومان را به شماره کارت زیر واریز نمایید:\n\n"
-    "<code>{card_number}</code>\n\n"
-    "پس از واریز، تصویر رسید را ارسال نمایید."
+    "<code>{card_number}</code>"
 )
 BF_RECEIPT_BLOCKED = (
     "⚠️ رسید ثبت نشد، چون اکنون بدهی یا فاکتور بازی برای شما وجود دارد و خرید بلک‌فرایدی "

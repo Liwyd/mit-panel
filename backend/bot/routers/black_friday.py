@@ -23,6 +23,7 @@ from backend.bot import (
     approvals, auto_approve, black_friday, channel_reminder, db, keyboards, metering, notify, panel_client, texts,
     validation,
 )
+from backend.bot.card_payment import send_card_instructions
 from backend.bot.config import bot_config as settings
 from backend.bot.filters import SuperadminFilter
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for, superadmin_kb
@@ -906,9 +907,10 @@ async def show_card_payment(call: CallbackQuery, state: FSMContext) -> None:
         return
 
     await state.set_state(BlackFriday.receipt)
-    await call.message.answer(
+    await send_card_instructions(
+        call.message,
         texts.BF_CARD_INSTRUCTIONS.format(price=_amount_of(bf), card_number=card_number),
-        reply_markup=keyboards.cancel_kb(),
+        card_number,
     )
 
 
