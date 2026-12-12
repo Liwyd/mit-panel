@@ -3,6 +3,17 @@
 This script never imports the application or initializes its configured DB.
 It opens only the path supplied through --db. Dry-run is the default.
 
+Correction kinds (a manifest entry's "kind"):
+  invoice_gb         a paid invoice whose sale row has 0 GB gets the GB it sold
+  invoice_service    a paid invoice's sale row is classified as service revenue
+  invoice_from_grant a paid invoice whose GB was already delivered by an earlier
+                     free `grant` row: exactly what the bot's delivered-traffic
+                     payment books (the invoice sale gets the GB and the grant
+                     as parent, a `grant_reversal` row cancels the grant's GB
+                     at the payment date, and the grant is recorded as
+                     reclassified so it cannot be used a second time)
+  bf_gift_split      a Black Friday sale row is split into paid GB and gift GB
+
 Example (against a consistent local copy):
     python scripts/reconcile_sales_ledger.py --db /path/to/copy.db
 
@@ -26,6 +37,12 @@ from pathlib import Path
 from typing import Any
 
 MATCH_TOLERANCE_SECONDS = 5.0
+KINDS = ("invoice_gb", "bf_gift_split", "invoice_service", "invoice_from_grant")
+GB_TOLERANCE = 1e-5  # the bot's own tolerance when it matches a grant to an invoice
+
+
+def _registry_source_type(kind: str) -> str:
+    return {"bf_gift_split": "black_friday_purchase"}.get(kind, kind)
 
 
 class ReconciliationError(RuntimeError):
@@ -63,10 +80,25 @@ def _read_manifest(path: Path) -> dict[str, Any]:
                for row in manifest["corrections"]]
     if len(set(sale_ids)) != len(sale_ids) or len(set(sources)) != len(sources):
         raise ReconciliationError("sale_id and source IDs must each be unique in the manifest")
+    grant_ids = [row.get("grant_sale_id") for row in manifest["corrections"]
+                 if row.get("kind") == "invoice_from_grant"]
+    if len(set(grant_ids)) != len(grant_ids):
+        raise ReconciliationError("a grant can be reclassified by one invoice only")
     for row in manifest["corrections"]:
         kind = row.get("kind", "invoice_gb")
-        if kind not in ("invoice_gb", "bf_gift_split", "invoice_service"):
+        if kind not in KINDS:
             raise ReconciliationError(f"unsupported correction kind: {kind}")
+        if kind == "invoice_from_grant":
+            try:
+                gb = float(row["corrected_gb"])
+                int(row["grant_sale_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ReconciliationError("grant reclassification needs corrected_gb and grant_sale_id") from exc
+            if not math.isfinite(gb) or gb <= 0:
+                raise ReconciliationError("grant reclassification GB must be finite and positive")
+            if not str(row.get("source_evidence", "")).strip():
+                raise ReconciliationError("grant reclassification needs explicit source evidence")
+            continue
         if kind == "invoice_service":
             if not str(row.get("source_evidence", "")).strip():
                 raise ReconciliationError("service classification needs explicit source evidence")
@@ -113,6 +145,8 @@ def _fetch_and_validate(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[
         return _fetch_bf_and_validate(conn, item)
     if item.get("kind") == "invoice_service":
         return _fetch_invoice_service_and_validate(conn, item)
+    if item.get("kind") == "invoice_from_grant":
+        return _fetch_invoice_from_grant_and_validate(conn, item)
     required = (
         "correction_id", "sale_id", "invoice_id", "username", "amount", "method",
         "original_gb", "corrected_gb", "sale_created_at", "invoice_paid_at",
@@ -232,7 +266,11 @@ def _fetch_invoice_service_and_validate(conn: sqlite3.Connection, item: dict[str
                            "FROM invoices WHERE id=?", (item["invoice_id"],)).fetchone()
     if sale is None or invoice is None:
         raise ReconciliationError(f"{item['correction_id']}: invoice service source is missing")
-    expected_sale = {"username": item["username"], "amount": item["amount"], "method": "invoice",
+    # Invoices paid before the ledger booked a panel's sales under it have a
+    # sales row with no username. Such a row is named explicitly with
+    # "sale_username": null; by default the sale must carry the invoice's panel.
+    sale_username = item.get("sale_username", item["username"])
+    expected_sale = {"username": sale_username, "amount": item["amount"], "method": "invoice",
                      "created_at": item["sale_created_at"]}
     for key, expected in expected_sale.items():
         if sale[key] != expected:
@@ -270,10 +308,145 @@ def _fetch_invoice_service_and_validate(conn: sqlite3.Connection, item: dict[str
         raise ReconciliationError(f"{item['correction_id']}: service invoice link is not unique")
     return {"kind": "invoice_service", "correction_id": item["correction_id"], "source_id": item["invoice_id"],
             "sale_id": item["sale_id"], "invoice_id": item["invoice_id"], "username": item["username"],
+            "sale_username": sale_username,
             "amount": item["amount"], "method": "invoice", "sale_created_at": sale["created_at"],
             "original_gb": 0.0, "corrected_gb": 0.0, "current_gb": 0.0,
             "original_revenue_class": "legacy_unknown", "corrected_revenue_class": "service",
             "current_revenue_class": sale["revenue_class"], "source_evidence": item["source_evidence"]}
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def _fetch_invoice_from_grant_and_validate(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[str, Any]:
+    """A paid invoice for GB that an earlier free grant row already delivered.
+
+    The checks mirror what the bot's delivered-traffic path (db.insert_invoice
+    and _book_invoice_sale_conn) enforces: the grant is a `grant` row of the
+    same panel and exactly the same GB, and nothing has used it yet."""
+    cid = item.get("correction_id", "<unknown>")
+    required = ("correction_id", "sale_id", "invoice_id", "grant_sale_id", "username", "amount",
+                "corrected_gb", "sale_created_at", "invoice_paid_at", "invoice_created_at",
+                "grant_created_at", "invoice_description_sha256", "source_evidence")
+    missing = [key for key in required if key not in item]
+    if missing:
+        raise ReconciliationError(f"{cid}: missing fields {missing}")
+    for table in ("invoice_grant_reclassifications", "invoice_grant_reservations", "sales_source_keys"):
+        if not _table_exists(conn, table):
+            raise ReconciliationError(f"{table} is missing; run only against a schema-migrated local copy")
+    sales_cols = _table_columns(conn, "sales")
+    if not {"id", "telegram_id", "username", "amount", "method", "gb", "created_at",
+            "parent_sale_id", "revenue_class"} <= sales_cols:
+        raise ReconciliationError("sales table is missing columns needed for a grant reclassification")
+    gb = float(item["corrected_gb"])
+    sale_id, invoice_id, grant_id = int(item["sale_id"]), int(item["invoice_id"]), int(item["grant_sale_id"])
+    sale = conn.execute(
+        "SELECT id,telegram_id,username,amount,method,gb,created_at,parent_sale_id,revenue_class "
+        "FROM sales WHERE id=?", (sale_id,)).fetchone()
+    invoice = conn.execute(
+        "SELECT id,admin_username,amount,status,created_at,paid_at,traffic_gb,usage_gb,week_stamp,description "
+        "FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+    grant = conn.execute(
+        "SELECT id,telegram_id,username,amount,method,gb,created_at,parent_sale_id,revenue_class "
+        "FROM sales WHERE id=?", (grant_id,)).fetchone()
+    if sale is None or invoice is None:
+        raise ReconciliationError(f"{cid}: source sale or invoice row is missing")
+    if grant is None:
+        raise ReconciliationError(f"{cid}: source grant row {grant_id} does not exist")
+    for key, expected in {"username": item["username"], "amount": item["amount"], "method": "invoice",
+                          "created_at": item["sale_created_at"]}.items():
+        if sale[key] != expected:
+            raise ReconciliationError(f"{cid}: sales.{key} mismatch (expected {expected!r}, found {sale[key]!r})")
+    for key, expected in {"admin_username": item["username"], "amount": item["amount"], "status": "paid",
+                          "created_at": item["invoice_created_at"], "paid_at": item["invoice_paid_at"]}.items():
+        if invoice[key] != expected:
+            raise ReconciliationError(f"{cid}: invoices.{key} mismatch (expected {expected!r}, found {invoice[key]!r})")
+    if float(invoice["traffic_gb"] or 0) or float(invoice["usage_gb"] or 0) or invoice["week_stamp"] is not None:
+        raise ReconciliationError(f"{cid}: invoice carries structured traffic/usage of its own")
+    if _sha256((invoice["description"] or "").encode()) != item["invoice_description_sha256"]:
+        raise ReconciliationError(f"{cid}: invoice description fingerprint mismatch")
+    try:
+        sale_at = datetime.fromisoformat(sale["created_at"])
+        paid_at = datetime.fromisoformat(invoice["paid_at"])
+    except (TypeError, ValueError) as exc:
+        raise ReconciliationError(f"{cid}: source timestamps are invalid") from exc
+    if sale_at.tzinfo is None or paid_at.tzinfo is None or abs((sale_at - paid_at).total_seconds()) > MATCH_TOLERANCE_SECONDS:
+        raise ReconciliationError(f"{cid}: invoice/sale timestamp link is ambiguous")
+    candidates = []
+    for candidate in conn.execute("SELECT id,paid_at FROM invoices WHERE status='paid' AND admin_username=? AND amount=?",
+                                  (item["username"], item["amount"])):
+        try:
+            candidate_at = datetime.fromisoformat(candidate["paid_at"])
+        except (TypeError, ValueError):
+            continue
+        if candidate_at.tzinfo is not None and abs((sale_at - candidate_at).total_seconds()) <= MATCH_TOLERANCE_SECONDS:
+            candidates.append(candidate["id"])
+    if candidates != [invoice_id]:
+        raise ReconciliationError(f"{cid}: source invoice link is not unique")
+
+    # The grant: a free grant row of this panel for exactly the invoiced GB.
+    if grant["method"] != "grant" or grant["username"] != item["username"]:
+        raise ReconciliationError(f"{cid}: grant {grant_id} is not a grant row of {item['username']}")
+    if abs(float(grant["gb"]) - gb) > GB_TOLERANCE or int(grant["amount"] or 0) != 0:
+        raise ReconciliationError(f"{cid}: grant {grant_id} GB does not match the invoiced {gb:g} GB")
+    if grant["created_at"] != item["grant_created_at"]:
+        raise ReconciliationError(f"{cid}: grant {grant_id} created_at mismatch")
+    if grant["telegram_id"] is not None and grant["telegram_id"] != sale["telegram_id"]:
+        raise ReconciliationError(f"{cid}: grant belongs to another Telegram account")
+    if grant["parent_sale_id"] is not None:
+        raise ReconciliationError(f"{cid}: grant {grant_id} is itself a derived row")
+
+    current_gb = float(sale["gb"])
+    reversal = conn.execute(
+        "SELECT s.id,s.telegram_id,s.username,s.gb,s.amount,s.method,s.created_at,s.parent_sale_id,s.revenue_class "
+        "FROM sales_source_keys k JOIN sales s ON s.id=k.sale_id "
+        "WHERE k.source_type='invoice_grant_reversal' AND k.source_id=?", (str(invoice_id),)).fetchone()
+    reclass = conn.execute(
+        "SELECT invoice_id,source_grant_sale_id,grant_reversal_sale_id,invoice_sale_id "
+        "FROM invoice_grant_reclassifications WHERE invoice_id=? OR source_grant_sale_id=? OR invoice_sale_id=?",
+        (invoice_id, grant_id, sale_id)).fetchall()
+    result = {
+        "kind": "invoice_from_grant", "correction_id": item["correction_id"], "source_id": invoice_id,
+        "sale_id": sale_id, "invoice_id": invoice_id, "grant_sale_id": grant_id,
+        "username": item["username"], "amount": item["amount"], "method": "invoice",
+        "sale_created_at": sale["created_at"], "sale_telegram_id": sale["telegram_id"],
+        "invoice_paid_at": invoice["paid_at"], "grant_created_at": grant["created_at"],
+        "original_gb": float(item.get("original_gb", 0.0)), "corrected_gb": gb, "current_gb": current_gb,
+        "source_evidence": item["source_evidence"],
+    }
+    if result["original_gb"] != 0.0:
+        raise ReconciliationError(f"{cid}: original_gb of a grant reclassification must be 0")
+
+    if current_gb == gb and sale["parent_sale_id"] == grant_id:
+        # Already in the corrected state: it must be the exact shape this tool (and
+        # the bot) writes, otherwise something else changed these rows.
+        ok = (
+            reversal is not None and reversal["method"] == "grant_reversal"
+            and reversal["username"] == item["username"] and reversal["parent_sale_id"] == grant_id
+            and abs(float(reversal["gb"]) + gb) <= GB_TOLERANCE and int(reversal["amount"] or 0) == 0
+            and reversal["created_at"] == sale["created_at"] and sale["revenue_class"] == "traffic"
+            and len(reclass) == 1 and tuple(reclass[0]) == (invoice_id, grant_id, reversal["id"], sale_id)
+        )
+        if not ok:
+            raise ReconciliationError(f"{cid}: corrected rows exist but do not match the grant reclassification shape")
+        result.update(is_corrected=True, reversal_sale_id=int(reversal["id"]), current_revenue_class="traffic")
+        return result
+    if current_gb != 0.0 or sale["parent_sale_id"] is not None or sale["revenue_class"] != "legacy_unknown":
+        raise ReconciliationError(f"{cid}: invoice sale is neither in its original nor its corrected state")
+
+    # Original state: the grant must still be free to use.
+    if reclass:
+        raise ReconciliationError(f"{cid}: invoice or grant was already reclassified")
+    if reversal is not None:
+        raise ReconciliationError(f"{cid}: a grant reversal already exists for invoice {invoice_id}")
+    if conn.execute("SELECT 1 FROM invoice_grant_reservations WHERE source_grant_sale_id=? OR invoice_id=?",
+                    (grant_id, invoice_id)).fetchone():
+        raise ReconciliationError(f"{cid}: grant {grant_id} is reserved by a pending invoice")
+    if conn.execute("SELECT 1 FROM sales WHERE parent_sale_id=? AND id!=?", (grant_id, sale_id)).fetchone():
+        raise ReconciliationError(f"{cid}: grant {grant_id} already has derived sales rows (reversed or reclassified)")
+    result.update(is_corrected=False, reversal_sale_id=None, current_revenue_class=sale["revenue_class"])
+    return result
 
 
 def _fetch_bf_and_validate(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[str, Any]:
@@ -482,9 +655,7 @@ def reconcile(
                     "SELECT correction_id, source_type, source_id, sale_id, original_gb, corrected_gb, "
                     "grant_sale_id, manifest_sha256, status FROM financial_reconciliations "
                     "WHERE correction_id = ? OR (source_type = ? AND source_id = ?)",
-                    (state["correction_id"],
-                     "black_friday_purchase" if state["kind"] == "bf_gift_split" else (
-                         "invoice_service" if state["kind"] == "invoice_service" else "invoice_gb"),
+                    (state["correction_id"], _registry_source_type(state["kind"]),
                      item.get("purchase_id", item.get("invoice_id"))),
                 ).fetchall()
                 if len(registry) > 1:
@@ -492,13 +663,15 @@ def reconcile(
                 if registry:
                     reg = registry[0]
                     if (reg["correction_id"] != state["correction_id"] or
-                            reg["source_type"] != ("black_friday_purchase" if state["kind"] == "bf_gift_split" else ("invoice_service" if state["kind"] == "invoice_service" else "invoice_gb")) or
+                            reg["source_type"] != _registry_source_type(state["kind"]) or
                             int(reg["source_id"]) != int(item.get("purchase_id", item.get("invoice_id"))) or
                             reg["sale_id"] != state["sale_id"] or
                             float(reg["original_gb"]) != state["original_gb"] or
                             float(reg["corrected_gb"]) != state["corrected_gb"] or
                             reg["manifest_sha256"] != manifest_hash):
                         raise ReconciliationError(f"{item['correction_id']}: reconciliation registry conflicts with manifest")
+                    if state["kind"] == "invoice_from_grant" and reg["grant_sale_id"] != state["grant_sale_id"]:
+                        raise ReconciliationError(f"{item['correction_id']}: reconciliation registry names another grant")
                     state["registry_status"] = reg["status"]
                     state["grant_sale_id"] = reg["grant_sale_id"]
                     if reg["status"] == "applied":
@@ -533,6 +706,13 @@ def reconcile(
                 if state.get("registry_status") != "applied":
                     raise ReconciliationError(f"{item['correction_id']}: active applied reconciliation record is missing")
                 action = "rollback"
+            elif state["kind"] == "invoice_from_grant":
+                if state["is_corrected"]:
+                    if mode != "dry_run" and state.get("registry_status") != "applied":
+                        raise ReconciliationError(f"{item['correction_id']}: corrected data exists without matching reconciliation record")
+                    action = "already_applied"
+                else:
+                    action = "would_apply" if mode == "dry_run" else "applied"
             elif state["current_gb"] == state["corrected_gb"]:
                 corrected_state = (state.get("current_revenue_class") == state.get("corrected_revenue_class")
                                    if state["kind"] == "invoice_service" else True)
@@ -558,11 +738,17 @@ def reconcile(
         mutating = any(row["action"] in ("applied", "rollback") for row in actions)
         if mode != "dry_run" and mutating:
             backup_info = _backup_locked(conn, backup_path)
-            if any(row["kind"] == "bf_gift_split" and row["action"] == "applied" for row in actions):
+            if any(row["action"] == "applied" and row["kind"] in ("bf_gift_split", "invoice_from_grant")
+                   for row in actions):
                 next_id = int(conn.execute("SELECT coalesce(max(id),0)+1 FROM sales").fetchone()[0])
                 for state in actions:
                     if state["kind"] == "bf_gift_split" and state["action"] == "applied" and state["gift_gb"] > 0:
                         state["grant_sale_id"] = next_id
+                        next_id += 1
+                    elif state["kind"] == "invoice_from_grant" and state["action"] == "applied":
+                        # The reversal row this correction inserts; the prepared
+                        # receipt records its exact ID for recovery.
+                        state["reversal_sale_id"] = next_id
                         next_id += 1
             report = {
                 "report_version": 1,
@@ -581,19 +767,31 @@ def reconcile(
             _write_json_reserved(report_path, report)
             for item, state in zip(items, actions):
                 if state["action"] == "applied":
-                    if state["kind"] == "invoice_service":
-                        cur = conn.execute("UPDATE sales SET revenue_class='service' WHERE id=? AND gb=0 AND revenue_class='legacy_unknown' "
+                    if state["kind"] == "invoice_from_grant":
+                        cur = conn.execute("UPDATE sales SET gb=?, parent_sale_id=?, revenue_class='traffic' "
+                                           "WHERE id=? AND gb=0 AND parent_sale_id IS NULL AND revenue_class='legacy_unknown' "
                                            "AND username=? AND amount=? AND method='invoice' AND created_at=?",
-                                           (state["sale_id"], state["username"], state["amount"], state["sale_created_at"]))
+                                           (state["corrected_gb"], state["grant_sale_id"], state["sale_id"],
+                                            state["username"], state["amount"], state["sale_created_at"]))
+                    elif state["kind"] == "invoice_service":
+                        cur = conn.execute("UPDATE sales SET revenue_class='service' WHERE id=? AND gb=0 AND revenue_class='legacy_unknown' "
+                                           "AND username IS ? AND amount=? AND method='invoice' AND created_at=?",
+                                           (state["sale_id"], state["sale_username"], state["amount"], state["sale_created_at"]))
                     else:
                         cur = conn.execute("UPDATE sales SET gb=? WHERE id=? AND gb=? AND username=? AND amount=? AND created_at=?",
                                            (state["corrected_gb"], state["sale_id"], state["original_gb"],
                                             state["username"], state["amount"], state["sale_created_at"]))
                 elif state["action"] == "rollback":
-                    if state["kind"] == "invoice_service":
-                        cur = conn.execute("UPDATE sales SET revenue_class='legacy_unknown' WHERE id=? AND gb=0 AND revenue_class='service' "
+                    if state["kind"] == "invoice_from_grant":
+                        cur = conn.execute("UPDATE sales SET gb=0, parent_sale_id=NULL, revenue_class='legacy_unknown' "
+                                           "WHERE id=? AND gb=? AND parent_sale_id=? AND revenue_class='traffic' "
                                            "AND username=? AND amount=? AND method='invoice' AND created_at=?",
-                                           (state["sale_id"], state["username"], state["amount"], state["sale_created_at"]))
+                                           (state["sale_id"], state["corrected_gb"], state["grant_sale_id"],
+                                            state["username"], state["amount"], state["sale_created_at"]))
+                    elif state["kind"] == "invoice_service":
+                        cur = conn.execute("UPDATE sales SET revenue_class='legacy_unknown' WHERE id=? AND gb=0 AND revenue_class='service' "
+                                           "AND username IS ? AND amount=? AND method='invoice' AND created_at=?",
+                                           (state["sale_id"], state["sale_username"], state["amount"], state["sale_created_at"]))
                     else:
                         cur = conn.execute("UPDATE sales SET gb=? WHERE id=? AND gb=? AND username=? AND amount=? AND created_at=?",
                                            (state["original_gb"], state["sale_id"], state["corrected_gb"],
@@ -602,10 +800,30 @@ def reconcile(
                     continue
                 if cur.rowcount != 1:
                     raise ReconciliationError(f"{item['correction_id']}: guarded update affected {cur.rowcount} rows")
-                src_type = ("black_friday_purchase" if state["kind"] == "bf_gift_split" else
-                            "invoice_service" if state["kind"] == "invoice_service" else "invoice_gb")
+                src_type = _registry_source_type(state["kind"])
                 src_id = str(item.get("purchase_id", item.get("invoice_id")))
                 grant_id = None
+                if state["action"] == "applied" and state["kind"] == "invoice_from_grant":
+                    # Registry: the grant this invoice reclassified. grant_sale_id is
+                    # UNIQUE, so one grant can never back two corrections.
+                    grant_id = state["grant_sale_id"]
+                    # Exactly the rows the bot's delivered-traffic payment writes: a
+                    # grant_reversal dated at the payment (so the cost moves there),
+                    # the reclassification record, and the invoice sale pointing at
+                    # the grant as its parent.
+                    conn.execute("INSERT INTO sales (id,telegram_id,username,gb,amount,method,created_at,source_type,source_id,"
+                                 "parent_sale_id,source_event_at,revenue_class) "
+                                 "VALUES (?,?,?,?,0,'grant_reversal',?,'invoice_grant_reversal',?,?,?,'adjustment')",
+                                 (state["reversal_sale_id"], state["sale_telegram_id"], state["username"],
+                                  -state["corrected_gb"], state["sale_created_at"], src_id, grant_id,
+                                  state["sale_created_at"]))
+                    conn.execute("INSERT INTO sales_source_keys (source_type,source_id,sale_id) VALUES ('invoice_grant_reversal',?,?)",
+                                 (src_id, state["reversal_sale_id"]))
+                    conn.execute("INSERT INTO invoice_grant_reclassifications "
+                                 "(invoice_id,source_grant_sale_id,grant_reversal_sale_id,invoice_sale_id,applied_at) "
+                                 "VALUES (?,?,?,?,?)",
+                                 (state["invoice_id"], grant_id, state["reversal_sale_id"], state["sale_id"],
+                                  state["sale_created_at"]))
                 if state["action"] == "applied" and state["kind"] == "bf_gift_split" and state["gift_gb"] > 0:
                     grant_id = state["grant_sale_id"]
                     # The prepared receipt already records this exact ID for recovery.
@@ -620,13 +838,26 @@ def reconcile(
                                  "VALUES (?,?,?,?,?,?,?,?,?,'applied')",
                                  (state["correction_id"], src_type, int(src_id), state["sale_id"],
                                   state["original_gb"], state["corrected_gb"], grant_id, _utc_now(), manifest_hash))
-                    if state["kind"] in ("invoice_gb", "invoice_service"):
-                        source_key_type = "historical_invoice_service" if state["kind"] == "invoice_service" else "historical_invoice_gb"
+                    if state["kind"] in ("invoice_gb", "invoice_service", "invoice_from_grant"):
+                        source_key_type = {"invoice_service": "historical_invoice_service",
+                                           "invoice_from_grant": "historical_invoice_from_grant"}.get(state["kind"], "historical_invoice_gb")
                         conn.execute("UPDATE sales SET source_type=?,source_id=? WHERE id=? AND source_type IS NULL AND source_id IS NULL",
                                      (source_key_type, src_id, state["sale_id"]))
                         conn.execute("INSERT OR IGNORE INTO sales_source_keys (source_type,source_id,sale_id) VALUES (?,?,?)",
                                      (source_key_type, src_id, state["sale_id"]))
                 else:
+                    if state["kind"] == "invoice_from_grant":
+                        # Undo exactly what apply inserted; _fetch has just verified these rows.
+                        reversal_id = state["reversal_sale_id"]
+                        conn.execute("DELETE FROM invoice_grant_reclassifications WHERE invoice_id=? AND source_grant_sale_id=? "
+                                     "AND grant_reversal_sale_id=? AND invoice_sale_id=?",
+                                     (state["invoice_id"], state["grant_sale_id"], reversal_id, state["sale_id"]))
+                        conn.execute("DELETE FROM sales_source_keys WHERE source_type='invoice_grant_reversal' AND source_id=? AND sale_id=?",
+                                     (src_id, reversal_id))
+                        gone = conn.execute("DELETE FROM sales WHERE id=? AND method='grant_reversal' AND parent_sale_id=? AND gb=? AND amount=0",
+                                            (reversal_id, state["grant_sale_id"], -state["corrected_gb"]))
+                        if gone.rowcount != 1:
+                            raise ReconciliationError(f"{item['correction_id']}: grant reversal row differs; refusing rollback")
                     if state["kind"] == "bf_gift_split":
                         if state["gift_gb"] > 0:
                             key = conn.execute("SELECT sale_id FROM sales_source_keys WHERE source_type='historical_bf_gift' AND source_id=?", (src_id,)).fetchone()
@@ -643,9 +874,11 @@ def reconcile(
                     state["current_gb_after"] = state["corrected_gb"]
                     if state["kind"] == "invoice_service":
                         state["current_revenue_class_after"] = "service"
+                    elif state["kind"] == "invoice_from_grant":
+                        state["current_revenue_class_after"] = "traffic"
                 elif state["action"] == "rollback":
                     state["current_gb_after"] = state["original_gb"]
-                    if state["kind"] == "invoice_service":
+                    if state["kind"] in ("invoice_service", "invoice_from_grant"):
                         state["current_revenue_class_after"] = "legacy_unknown"
             check = conn.execute("PRAGMA integrity_check").fetchone()[0]
             if check != "ok":

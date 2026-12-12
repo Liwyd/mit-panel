@@ -322,3 +322,370 @@ def test_bf_apply_failure_rolls_back_sale_and_registry_atomically(tmp_path):
         assert conn.execute("SELECT count(*) FROM financial_reconciliations").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM sales_source_keys WHERE source_type='historical_bf_gift'").fetchone()[0] == 0
     assert json.loads(receipt.read_text())["status"] == "prepared"
+
+
+def test_service_sale_with_no_panel_name_is_named_explicitly_and_rolls_back(tmp_path, manifest):
+    import hashlib
+
+    path = _database(tmp_path / "unnamed-sale.db")
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE sales ADD COLUMN revenue_class TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        # An invoice paid before sales were booked under their panel: no username.
+        conn.execute("UPDATE sales SET username = NULL WHERE id = ?", (SALE_ID,))
+    item = json.loads(manifest.read_text())["corrections"][0]
+    item.update({"kind": "invoice_service", "correction_id": "synthetic-unnamed-service",
+                 "invoice_description_sha256": hashlib.sha256(DESCRIPTION.encode()).hexdigest()})
+    for key in ("original_gb", "corrected_gb", "method", "invoice_status", "invoice_traffic_gb",
+                "invoice_usage_gb", "invoice_week_stamp"):
+        item.pop(key, None)
+
+    # Without the explicit null the sale is expected to carry the invoice's panel.
+    strict = tmp_path / "strict.json"
+    strict.write_text(json.dumps({"schema_version": 1, "corrections": [item]}))
+    with pytest.raises(ReconciliationError, match="sales.username mismatch"):
+        reconcile(path, strict)
+
+    item["sale_username"] = None
+    explicit = tmp_path / "explicit.json"
+    explicit.write_text(json.dumps({"schema_version": 1, "corrections": [item]}))
+    assert reconcile(path, explicit)["corrections"][0]["action"] == "would_apply"
+    receipt = tmp_path / "applied.json"
+    reconcile(path, explicit, apply=True, backup_path=tmp_path / "before.db", report_path=receipt)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT username, gb, amount, revenue_class FROM sales WHERE id=?",
+                            (SALE_ID,)).fetchone() == (None, 0, AMOUNT, "service")
+    again = reconcile(path, explicit, apply=True,
+                      backup_path=tmp_path / "unused.db", report_path=tmp_path / "again.json")
+    assert again["status"] == "already_applied"
+    reconcile(path, explicit, apply=True, rollback_receipt=receipt,
+              backup_path=tmp_path / "before-rollback.db", report_path=tmp_path / "rolled-back.json")
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT username, revenue_class FROM sales WHERE id=?",
+                            (SALE_ID,)).fetchone() == (None, "legacy_unknown")
+
+
+# --- grant -> sale reclassification (invoice_from_grant) -------------------
+
+GRANT_ID = 1
+GRANT_AT = "2026-01-02T09:58:00.100000+00:00"
+LIVE_DESCRIPTION = "Demo 12.5 GB order"
+
+
+def _grant_database(path: Path) -> Path:
+    """A schema-migrated DB: a free 12.5 GB grant, then a paid invoice for it booked with 0 GB."""
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE sales (
+            id INTEGER PRIMARY KEY, telegram_id INTEGER, username TEXT, gb REAL NOT NULL DEFAULT 0,
+            amount INTEGER NOT NULL, method TEXT NOT NULL, created_at TEXT NOT NULL,
+            source_type TEXT, source_id TEXT, parent_sale_id INTEGER, source_event_at TEXT,
+            revenue_class TEXT NOT NULL DEFAULT 'legacy_unknown'
+        );
+        CREATE TABLE invoices (
+            id INTEGER PRIMARY KEY, admin_username TEXT, amount INTEGER NOT NULL,
+            status TEXT NOT NULL, created_at TEXT NOT NULL, paid_at TEXT,
+            traffic_gb REAL NOT NULL DEFAULT 0, usage_gb REAL NOT NULL DEFAULT 0,
+            week_stamp TEXT, description TEXT
+        );
+        CREATE TABLE sales_source_keys(source_type TEXT NOT NULL, source_id TEXT NOT NULL, sale_id INTEGER NOT NULL, PRIMARY KEY(source_type,source_id));
+        CREATE TABLE financial_reconciliations(
+            correction_id TEXT PRIMARY KEY, source_type TEXT NOT NULL, source_id INTEGER NOT NULL,
+            sale_id INTEGER NOT NULL UNIQUE, original_gb REAL NOT NULL, corrected_gb REAL NOT NULL,
+            grant_sale_id INTEGER UNIQUE, applied_at TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'applied', rolled_back_at TEXT,
+            UNIQUE(source_type,source_id));
+        CREATE TABLE invoice_grant_reclassifications (
+            invoice_id INTEGER PRIMARY KEY, source_grant_sale_id INTEGER NOT NULL UNIQUE,
+            grant_reversal_sale_id INTEGER NOT NULL UNIQUE, invoice_sale_id INTEGER NOT NULL UNIQUE,
+            applied_at TEXT NOT NULL);
+        CREATE TABLE invoice_grant_reservations (
+            source_grant_sale_id INTEGER PRIMARY KEY, invoice_id INTEGER NOT NULL UNIQUE,
+            created_at TEXT NOT NULL);
+        """
+    )
+    conn.execute(
+        "INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at) "
+        "VALUES (?, 555, 'demo_panel', 12.5, 0, 'grant', ?)", (GRANT_ID, GRANT_AT))
+    conn.execute(
+        "INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at) "
+        "VALUES (?, 555, 'demo_panel', 0, ?, 'invoice', ?)", (SALE_ID, AMOUNT, SALE_AT))
+    conn.execute(
+        "INSERT INTO invoices (id, admin_username, amount, status, created_at, paid_at, description) "
+        "VALUES (?, 'demo_panel', ?, 'paid', ?, ?, ?)",
+        (INVOICE_ID, AMOUNT, INVOICE_CREATED_AT, PAID_AT, LIVE_DESCRIPTION))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _grant_manifest(tmp_path: Path, **changes) -> Path:
+    import hashlib
+
+    item = {
+        "correction_id": "synthetic-invoice-from-grant",
+        "kind": "invoice_from_grant",
+        "sale_id": SALE_ID, "invoice_id": INVOICE_ID, "grant_sale_id": GRANT_ID,
+        "username": USERNAME, "amount": AMOUNT, "corrected_gb": 12.5,
+        "sale_created_at": SALE_AT, "invoice_paid_at": PAID_AT,
+        "invoice_created_at": INVOICE_CREATED_AT, "grant_created_at": GRANT_AT,
+        "invoice_description_sha256": hashlib.sha256(LIVE_DESCRIPTION.encode()).hexdigest(),
+        "source_evidence": "Synthetic fixture: the grant row delivered the GB this invoice charges for.",
+    }
+    item.update(changes)
+    path = tmp_path / f"grant-manifest-{len(list(tmp_path.glob('grant-manifest-*')))}.json"
+    path.write_text(json.dumps({"schema_version": 1, "corrections": [item]}))
+    return path
+
+
+def _rows(path: Path, query: str, args=()):
+    with sqlite3.connect(path) as conn:
+        return conn.execute(query, args).fetchall()
+
+
+def _grant_state(path: Path):
+    return {
+        "sales": _rows(path, "SELECT id, username, gb, amount, method, created_at, source_type, source_id, "
+                             "parent_sale_id, source_event_at, revenue_class FROM sales ORDER BY id"),
+        "reclassifications": _rows(path, "SELECT * FROM invoice_grant_reclassifications"),
+        "keys": _rows(path, "SELECT * FROM sales_source_keys ORDER BY source_type, source_id"),
+    }
+
+
+def test_grant_reclassification_writes_what_the_live_delivered_traffic_payment_writes(tmp_path):
+    path = _grant_database(tmp_path / "grant.db")
+    manifest_path = _grant_manifest(tmp_path)
+
+    dry = reconcile(path, manifest_path)
+    assert dry["status"] == "dry_run" and dry["corrections"][0]["action"] == "would_apply"
+    assert dry["corrections"][0]["grant_sale_id"] == GRANT_ID
+    before = _grant_state(path)
+    assert before["reclassifications"] == [] and len(before["sales"]) == 2  # a dry run writes nothing
+
+    applied = reconcile(path, manifest_path, apply=True,
+                        backup_path=tmp_path / "before.db", report_path=tmp_path / "applied.json")
+    assert applied["status"] == "applied"
+    after = _grant_state(path)
+    [reversal_id] = [row[0] for row in after["sales"] if row[4] == "grant_reversal"]
+    assert reversal_id == 3
+    by_id = {row[0]: row for row in after["sales"]}
+    # The grant itself is untouched.
+    assert by_id[GRANT_ID] == before["sales"][0]
+    # The invoice sale now sells the GB, with the grant as its parent.
+    assert by_id[SALE_ID][1:4] == (USERNAME, 12.5, AMOUNT)
+    assert by_id[SALE_ID][8] == GRANT_ID and by_id[SALE_ID][10] == "traffic"
+    # The reversal cancels the grant's GB on the payment date, at no money.
+    assert by_id[reversal_id] == (
+        reversal_id, USERNAME, -12.5, 0, "grant_reversal", SALE_AT,
+        "invoice_grant_reversal", str(INVOICE_ID), GRANT_ID, SALE_AT, "adjustment",
+    )
+    assert after["reclassifications"] == [(INVOICE_ID, GRANT_ID, reversal_id, SALE_ID, SALE_AT)]
+    assert ("invoice_grant_reversal", str(INVOICE_ID), reversal_id) in after["keys"]
+    assert _rows(path, "SELECT correction_id, source_type, source_id, sale_id, original_gb, corrected_gb, "
+                       "grant_sale_id, status FROM financial_reconciliations") == [
+        ("synthetic-invoice-from-grant", "invoice_from_grant", INVOICE_ID, SALE_ID, 0.0, 12.5, GRANT_ID, "applied")]
+    # Net GB of the panel: the grant (+12.5) and its reversal (-12.5) cancel, the sale carries 12.5.
+    assert sum(row[2] for row in after["sales"] if row[4] in ("grant", "grant_reversal")) == 0
+    assert applied["corrections"][0]["reversal_sale_id"] == reversal_id
+
+    repeated = reconcile(path, manifest_path, apply=True,
+                         backup_path=tmp_path / "unused.db", report_path=tmp_path / "repeat.json")
+    assert repeated["status"] == "already_applied"
+    assert repeated["corrections"][0]["action"] == "already_applied"
+    assert not (tmp_path / "unused.db").exists()
+    assert _grant_state(path) == after
+    assert reconcile(path, manifest_path)["corrections"][0]["action"] == "already_applied"
+
+    rolled = reconcile(path, manifest_path, apply=True, rollback_receipt=tmp_path / "applied.json",
+                       backup_path=tmp_path / "before-rollback.db", report_path=tmp_path / "rolled-back.json")
+    assert rolled["status"] == "rolled_back"
+    restored = _grant_state(path)
+    assert restored["reclassifications"] == []
+    assert len(restored["sales"]) == 2
+    # Everything but the audit source key (columns 6-7) is back as it was; that key
+    # stays on the invoice sale, as it does for the other invoice corrections.
+    strip = lambda rows: [row[:6] + row[8:] for row in rows]  # noqa: E731
+    assert strip(restored["sales"]) == strip(before["sales"])
+    assert restored["sales"][1][6:8] == ("historical_invoice_from_grant", str(INVOICE_ID))
+    assert not [key for key in restored["keys"] if key[0] == "invoice_grant_reversal"]
+    assert _rows(path, "SELECT status FROM financial_reconciliations") == [("rolled_back",)]
+
+
+def test_grant_reclassification_refuses_a_grant_that_was_already_reclassified(tmp_path):
+    path = _grant_database(tmp_path / "grant.db")
+    manifest_path = _grant_manifest(tmp_path)
+    with sqlite3.connect(path) as conn:
+        # Another invoice (id 99) already took this grant, the way the bot records it.
+        conn.execute("INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at, parent_sale_id) "
+                     "VALUES (50, 555, 'demo_panel', -12.5, 0, 'grant_reversal', '2026-01-01T00:00:00+00:00', ?)",
+                     (GRANT_ID,))
+        conn.execute("INSERT INTO invoice_grant_reclassifications VALUES (99, ?, 50, 51, '2026-01-01T00:00:00+00:00')",
+                     (GRANT_ID,))
+    before = _grant_state(path)
+    with pytest.raises(ReconciliationError, match="already reclassified"):
+        reconcile(path, manifest_path)
+    with pytest.raises(ReconciliationError, match="already reclassified"):
+        reconcile(path, manifest_path, apply=True,
+                  backup_path=tmp_path / "backup.db", report_path=tmp_path / "report.json")
+    assert _grant_state(path) == before
+    assert not (tmp_path / "backup.db").exists()
+
+
+@pytest.mark.parametrize("statement, message", [
+    ("INSERT INTO invoice_grant_reservations VALUES (1, 98, '2026-01-01T00:00:00+00:00')", "reserved by a pending invoice"),
+    ("INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at, parent_sale_id) "
+     "VALUES (50, 555, 'demo_panel', -12.5, 0, 'grant_reversal', '2026-01-01T00:00:00+00:00', 1)",
+     "already has derived sales rows"),
+    ("INSERT INTO sales_source_keys VALUES ('invoice_grant_reversal', '7', 50)", "grant reversal already exists"),
+])
+def test_grant_reclassification_refuses_a_grant_that_is_reserved_or_reversed(tmp_path, statement, message):
+    path = _grant_database(tmp_path / "grant.db")
+    with sqlite3.connect(path) as conn:
+        if "sales_source_keys" in statement:
+            conn.execute("INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at) "
+                         "VALUES (50, 555, 'demo_panel', -12.5, 0, 'grant_reversal', '2026-01-01T00:00:00+00:00')")
+        conn.execute(statement)
+    with pytest.raises(ReconciliationError, match=message):
+        reconcile(path, _grant_manifest(tmp_path))
+
+
+def test_grant_reclassification_refuses_gb_mismatch_wrong_user_and_non_grant_rows(tmp_path):
+    path = _grant_database(tmp_path / "grant.db")
+    before = _grant_state(path)
+    # The invoiced GB differs from the grant's.
+    with pytest.raises(ReconciliationError, match="GB does not match"):
+        reconcile(path, _grant_manifest(tmp_path, corrected_gb=12.0))
+    # The grant belongs to another panel.
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE sales SET username = 'someone_else' WHERE id = ?", (GRANT_ID,))
+    with pytest.raises(ReconciliationError, match="not a grant row of demo_panel"):
+        reconcile(path, _grant_manifest(tmp_path))
+    # A grant of the right panel, but sent to another Telegram account.
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE sales SET username = 'demo_panel', telegram_id = 556 WHERE id = ?", (GRANT_ID,))
+    with pytest.raises(ReconciliationError, match="another Telegram account"):
+        reconcile(path, _grant_manifest(tmp_path))
+    # The row is not a free grant at all.
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE sales SET telegram_id = 555, method = 'card' WHERE id = ?", (GRANT_ID,))
+    with pytest.raises(ReconciliationError, match="not a grant row"):
+        reconcile(path, _grant_manifest(tmp_path))
+    # The named grant does not exist.
+    with pytest.raises(ReconciliationError, match="does not exist"):
+        reconcile(path, _grant_manifest(tmp_path, grant_sale_id=404))
+    # The invoice sale belongs to another panel than the manifest says.
+    with pytest.raises(ReconciliationError, match="sales.username mismatch"):
+        reconcile(path, _grant_manifest(tmp_path, username="someone_else"))
+    assert _grant_state(path)["reclassifications"] == before["reclassifications"]
+    assert [row[2] for row in _grant_state(path)["sales"]] == [12.5, 0]
+
+
+def test_grant_reclassification_manifest_rules(tmp_path):
+    path = _grant_database(tmp_path / "grant.db")
+    for bad in (0, -1, float("nan")):
+        with pytest.raises(ReconciliationError, match="GB must be finite and positive"):
+            reconcile(path, _grant_manifest(tmp_path, corrected_gb=bad))
+    with pytest.raises(ReconciliationError, match="needs explicit source evidence"):
+        reconcile(path, _grant_manifest(tmp_path, source_evidence=" "))
+    # Two invoices cannot both claim the same grant.
+    item = json.loads(_grant_manifest(tmp_path).read_text())["corrections"][0]
+    twin = dict(item, correction_id="second", sale_id=8, invoice_id=8)
+    both = tmp_path / "both.json"
+    both.write_text(json.dumps({"schema_version": 1, "corrections": [item, twin]}))
+    with pytest.raises(ReconciliationError, match="one invoice only"):
+        reconcile(path, both)
+
+
+def test_grant_reclassification_refuses_rollback_after_the_rows_changed(tmp_path):
+    path = _grant_database(tmp_path / "grant.db")
+    manifest_path = _grant_manifest(tmp_path)
+    receipt = tmp_path / "applied.json"
+    reconcile(path, manifest_path, apply=True, backup_path=tmp_path / "before.db", report_path=receipt)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE sales SET gb = -1 WHERE method = 'grant_reversal'")
+    with pytest.raises(ReconciliationError, match="do not match the grant reclassification shape"):
+        reconcile(path, manifest_path, apply=True, rollback_receipt=receipt,
+                  backup_path=tmp_path / "before-rollback.db", report_path=tmp_path / "rollback.json")
+    assert not (tmp_path / "before-rollback.db").exists()
+
+
+def test_grant_reclassification_apply_failure_leaves_nothing_behind(tmp_path):
+    path = _grant_database(tmp_path / "grant.db")
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TRIGGER reject_reclass BEFORE INSERT ON invoice_grant_reclassifications "
+                     "BEGIN SELECT RAISE(ABORT, 'synthetic reclassification failure'); END")
+    before = _grant_state(path)
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic reclassification failure"):
+        reconcile(path, _grant_manifest(tmp_path), apply=True,
+                  backup_path=tmp_path / "backup.db", report_path=tmp_path / "prepared.json")
+    assert _grant_state(path) == before
+    assert _rows(path, "SELECT count(*) FROM financial_reconciliations") == [(0,)]
+
+
+def test_mixed_manifest_applies_every_kind_once_and_rolls_back_together(tmp_path):
+    """The shape of a real clean-up: traffic from a grant, traffic with no grant, and upkeep service."""
+    import hashlib
+
+    path = _grant_database(tmp_path / "mixed.db")
+    texts = {20: "Plain 60 GB invoice", 21: "Bot upkeep invoice"}
+    with sqlite3.connect(path) as conn:
+        # Invoice 20: traffic with no grant row behind it.
+        conn.execute("INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at) "
+                     "VALUES (20, 556, 'other_panel', 0, 174000, 'invoice', '2026-01-03T10:00:00.002000+00:00')")
+        conn.execute("INSERT INTO invoices (id, admin_username, amount, status, created_at, paid_at, description) "
+                     "VALUES (20, 'other_panel', 174000, 'paid', '2026-01-03T09:00:00+00:00', "
+                     "'2026-01-03T10:00:00.001000+00:00', ?)", (texts[20],))
+        # Invoice 21: upkeep whose sale predates panel attribution (no username).
+        conn.execute("INSERT INTO sales (id, telegram_id, username, gb, amount, method, created_at) "
+                     "VALUES (21, 557, NULL, 0, 292350, 'invoice', '2026-01-04T10:00:00.002000+00:00')")
+        conn.execute("INSERT INTO invoices (id, admin_username, amount, status, created_at, paid_at, description) "
+                     "VALUES (21, 'upkeep_panel', 292350, 'paid', '2026-01-04T09:00:00+00:00', "
+                     "'2026-01-04T10:00:00.001000+00:00', ?)", (texts[21],))
+    base = json.loads(_grant_manifest(tmp_path).read_text())["corrections"][0]
+    gb_item = {
+        "correction_id": "mixed-gb", "kind": "invoice_gb", "sale_id": 20, "invoice_id": 20,
+        "username": "other_panel", "amount": 174000, "method": "invoice", "original_gb": 0.0,
+        "corrected_gb": 60.0, "sale_created_at": "2026-01-03T10:00:00.002000+00:00",
+        "invoice_paid_at": "2026-01-03T10:00:00.001000+00:00", "invoice_status": "paid",
+        "invoice_created_at": "2026-01-03T09:00:00+00:00", "invoice_traffic_gb": 0.0,
+        "invoice_usage_gb": 0.0, "invoice_week_stamp": None,
+        "invoice_description_sha256": hashlib.sha256(texts[20].encode()).hexdigest(),
+        "source_evidence": "Synthetic: no grant row exists for this panel.",
+    }
+    service_item = {
+        "correction_id": "mixed-service", "kind": "invoice_service", "sale_id": 21, "invoice_id": 21,
+        "username": "upkeep_panel", "sale_username": None, "amount": 292350,
+        "sale_created_at": "2026-01-04T10:00:00.002000+00:00",
+        "invoice_paid_at": "2026-01-04T10:00:00.001000+00:00",
+        "invoice_created_at": "2026-01-04T09:00:00+00:00",
+        "invoice_description_sha256": hashlib.sha256(texts[21].encode()).hexdigest(),
+        "source_evidence": "Synthetic: bot upkeep invoice.",
+    }
+    manifest_path = tmp_path / "mixed.json"
+    manifest_path.write_text(json.dumps(
+        {"schema_version": 1, "corrections": [base, gb_item, service_item]}))
+    before = _grant_state(path)
+
+    dry = reconcile(path, manifest_path)
+    assert [row["action"] for row in dry["corrections"]] == ["would_apply"] * 3
+    assert _grant_state(path) == before
+
+    applied = reconcile(path, manifest_path, apply=True,
+                        backup_path=tmp_path / "before.db", report_path=tmp_path / "applied.json")
+    assert applied["status"] == "applied"
+    sales = {row[0]: row for row in _grant_state(path)["sales"]}
+    assert (sales[SALE_ID][2], sales[SALE_ID][8]) == (12.5, GRANT_ID)
+    assert (sales[20][2], sales[20][8], sales[20][10]) == (60.0, None, "legacy_unknown")
+    assert (sales[21][1], sales[21][2], sales[21][10]) == (None, 0, "service")
+    assert len([row for row in sales.values() if row[4] == "grant_reversal"]) == 1
+
+    again = reconcile(path, manifest_path, apply=True,
+                      backup_path=tmp_path / "unused.db", report_path=tmp_path / "again.json")
+    assert again["status"] == "already_applied"
+    assert [row["action"] for row in again["corrections"]] == ["already_applied"] * 3
+
+    rolled = reconcile(path, manifest_path, apply=True, rollback_receipt=tmp_path / "applied.json",
+                       backup_path=tmp_path / "before-rollback.db", report_path=tmp_path / "rolled-back.json")
+    assert rolled["status"] == "rolled_back"
+    assert [row[:5] for row in _grant_state(path)["sales"]] == [row[:5] for row in before["sales"]]
+    assert [row[10] for row in _grant_state(path)["sales"]] == [row[10] for row in before["sales"]]
