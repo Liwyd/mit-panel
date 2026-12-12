@@ -17,7 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 from requests import RequestException
 
-from backend.bot import auto_approve, keyboards, notify, texts
+from backend.bot import auto_approve, channel_reminder, keyboards, notify, texts
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for
 from backend.bot.panels import choose_panel, owned_panel
 from backend.bot.states import TopUp
@@ -192,6 +192,7 @@ async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> N
             ),
             reply_markup=keyboards.main_menu_kb(),
         )
+        channel_reminder.schedule(bot, telegram_id)
         for superadmin_id in settings.superadmin_id_list:
             try:
                 await bot.send_message(
@@ -261,6 +262,7 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
             ),
             reply_markup=keyboards.main_menu_kb(),
         )
+        channel_reminder.schedule(bot, telegram_id)
         for superadmin_id in settings.superadmin_id_list:
             try:
                 await bot.send_message(
@@ -315,6 +317,7 @@ async def pay_consumption_credit(call: CallbackQuery, state: FSMContext, bot: Bo
             ),
             reply_markup=keyboards.main_menu_kb(),
         )
+        channel_reminder.schedule(bot, telegram_id)
         for superadmin_id in settings.superadmin_id_list:
             try:
                 await bot.send_message(

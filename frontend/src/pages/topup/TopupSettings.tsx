@@ -18,6 +18,7 @@ function Editor({ api, d, onSaved }: { api: BotAPI; d: Settings; onSaved: (s: Se
     const [joinOn, setJoinOn] = useState(d.force_join_enabled)
     const [channel, setChannel] = useState(d.force_join_channel)
     const [autoApprove, setAutoApprove] = useState(d.auto_approve_enabled)
+    const [reminderOn, setReminderOn] = useState(d.channel_reminder_enabled ?? true)
     const [minGb, setMinGb] = useState(String(d.min_gb))
     const [maxGb, setMaxGb] = useState(String(d.max_gb))
     const [pin, setPin] = useState('')
@@ -29,6 +30,7 @@ function Editor({ api, d, onSaved }: { api: BotAPI; d: Settings; onSaved: (s: Se
     if (channel !== d.force_join_channel) body.force_join_channel = channel
     if (joinOn !== d.force_join_enabled) body.force_join_enabled = joinOn
     if (autoApprove !== d.auto_approve_enabled) body.auto_approve_enabled = autoApprove
+    if (reminderOn !== (d.channel_reminder_enabled ?? true)) body.channel_reminder_enabled = reminderOn
     if (Number(minGb) !== d.min_gb) body.min_gb = minGb
     if (Number(maxGb) !== d.max_gb) body.max_gb = maxGb
     if (pin.trim()) body.bulk_password_pin = pin
@@ -67,6 +69,12 @@ function Editor({ api, d, onSaved }: { api: BotAPI; d: Settings; onSaved: (s: Se
                 <Field label="کانال عضویت اجباری">
                     <Input dir="ltr" value={channel} placeholder="@channel" onChange={(e) => setChannel(e.target.value)} />
                 </Field>
+                <Switch
+                    checked={reminderOn}
+                    onChange={setReminderOn}
+                    label="یادآوری عضویت کانال بعد از شارژ"
+                    hint="مستقل از عضویت اجباری: بعد از هر شارژ پنل، اگر ساب‌ادمین عضو همین کانال نباشد، یک یادآوری برای کدهای تخفیف و اخبار برایش می‌رود."
+                />
                 <Field
                     label="رمز خروجی گرفتن از همه‌ی رمزها"
                     hint={d.has_bulk_pin ? 'یک رمز تنظیم شده است؛ برای عوض کردن، رمز تازه را بنویسید.' : 'هنوز تنظیم نشده؛ بدون آن «خروجی همه‌ی رمزها» در ربات کار نمی‌کند.'}

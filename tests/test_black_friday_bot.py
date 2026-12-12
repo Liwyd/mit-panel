@@ -711,6 +711,7 @@ class FakeForecastBot:
 def _run_forecast(monkeypatch, username="alice", telegram_id=ALICE):
     admins = [{"username": username, "telegram_id": telegram_id, "traffic": 100 * GB, "is_active": True}]
     monkeypatch.setattr(forecast.panel_client, "list_all_admins", AsyncMock(return_value=admins))
+    db.set_forecast_subscribed(telegram_id, True)  # the daily forecast is opt-in
     bot = FakeForecastBot()
     assert asyncio.run(forecast.send_daily_forecasts(bot)) == 1
     return bot.sent[0]
@@ -722,7 +723,8 @@ def test_the_forecast_is_unchanged_outside_the_event(ledger, event, monkeypatch)
     chat, text, markup = _run_forecast(monkeypatch)
     body, show_buy = forecast.render("alice", 100 * GB)
     assert text == texts.FORECAST_TITLE + body
-    assert markup == (keyboards.topup_panel_kb("alice") if show_buy else None)
+    data = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert data == (["pick:topup:alice"] if show_buy else []) + ["fc_sub:off"]
     assert "بلک‌فرایدی" not in text
 
 

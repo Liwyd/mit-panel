@@ -11,7 +11,7 @@ import os
 from aiogram import Bot, F, Router
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.media_group import MediaGroupBuilder
 
 from backend.bot import black_friday, keyboards, sales, texts
@@ -223,6 +223,8 @@ async def show_forecast(message: Message) -> None:
     admins = await safe_get_admins(message)
     if admins is None:
         return
+    # Metered panels are billed for real usage: nothing runs out, nothing to forecast.
+    admins = [a for a in admins if not a.get("metered")]
     if not admins:
         await message.answer(texts.FORECAST_NO_PANELS)
         return
@@ -235,6 +237,45 @@ async def show_forecast(message: Message) -> None:
             texts.FORECAST_TITLE + body,
             reply_markup=keyboards.topup_panel_kb(admin["username"]) if show_buy else None,
         )
+    subscribed = db.is_forecast_subscribed(message.from_user.id)
+    await message.answer(
+        texts.FORECAST_SUBSCRIPTION_ON if subscribed else texts.FORECAST_SUBSCRIPTION_OFF,
+        reply_markup=keyboards.forecast_subscription_kb(subscribed),
+    )
+
+
+@router.callback_query(F.data.in_({"fc_sub:on", "fc_sub:off"}))
+async def toggle_forecast_subscription(call: CallbackQuery) -> None:
+    turning_on = call.data == "fc_sub:on"
+    db.set_forecast_subscribed(call.from_user.id, turning_on)
+    await call.answer(
+        texts.FORECAST_SUBSCRIBED_TOAST if turning_on else texts.FORECAST_UNSUBSCRIBED_TOAST
+    )
+    try:
+        markup = call.message.reply_markup
+        rows = markup.inline_keyboard if markup else []
+        others = [
+            [b for b in row if not (b.callback_data or "").startswith("fc_sub:")] for row in rows
+        ]
+        others = [row for row in others if row]
+        if call.message.text != (
+            texts.FORECAST_SUBSCRIPTION_ON if not turning_on else texts.FORECAST_SUBSCRIPTION_OFF
+        ) and others:
+            # The daily forecast itself: keep its body and its other buttons.
+            await call.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=others)
+            )
+        elif call.message.text != (
+            texts.FORECAST_SUBSCRIPTION_ON if not turning_on else texts.FORECAST_SUBSCRIPTION_OFF
+        ):
+            await call.message.edit_reply_markup(reply_markup=None)
+        else:
+            await call.message.edit_text(
+                texts.FORECAST_SUBSCRIPTION_ON if turning_on else texts.FORECAST_SUBSCRIPTION_OFF,
+                reply_markup=keyboards.forecast_subscription_kb(turning_on),
+            )
+    except Exception:
+        pass  # message too old to edit; the toast already confirmed it
 
 
 @router.message(F.text == texts.BTN_CREATE_PANEL)

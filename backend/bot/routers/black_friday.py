@@ -20,7 +20,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from backend.bot import (
-    approvals, auto_approve, black_friday, db, keyboards, metering, notify, panel_client, texts,
+    approvals, auto_approve, black_friday, channel_reminder, db, keyboards, metering, notify, panel_client, texts,
     validation,
 )
 from backend.bot.config import bot_config as settings
@@ -675,6 +675,7 @@ async def _wallet_topup(call: CallbackQuery, state: FSMContext, bot: Bot, bf: di
         ),
         reply_markup=await menu_kb_for(user_id),
     )
+    channel_reminder.schedule(bot, user_id)
     await _notify_superadmins(
         bot,
         texts.BF_WALLET_NOTIFY_SUPERADMIN.format(

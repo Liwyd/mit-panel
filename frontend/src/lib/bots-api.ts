@@ -416,6 +416,7 @@ export interface TopupSettings {
     force_join_enabled: boolean
     force_join_channel: string
     auto_approve_enabled: boolean
+    channel_reminder_enabled?: boolean
     has_bulk_pin: boolean
     min_gb: number
     max_gb: number

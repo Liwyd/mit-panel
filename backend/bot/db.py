@@ -428,6 +428,14 @@ def init_db() -> None:
             )
             """
         )
+        # Daily usage forecast is opt-in: only a row with enabled = 1 receives it.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS forecast_subscriptions (
+                telegram_id INTEGER PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
             """
         )
         conn.execute(
@@ -1405,6 +1413,27 @@ def get_setting(key: str) -> str | None:
     with _connect() as conn:
         row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else None
+
+
+def is_forecast_subscribed(telegram_id: int) -> bool:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT enabled FROM forecast_subscriptions WHERE telegram_id = ?", (telegram_id,)
+        ).fetchone()
+        return bool(row and row["enabled"])
+
+
+def set_forecast_subscribed(telegram_id: int, enabled: bool) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO forecast_subscriptions (telegram_id, enabled, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                enabled = excluded.enabled, updated_at = excluded.updated_at
+            """,
+            (telegram_id, 1 if enabled else 0, datetime.now(timezone.utc).isoformat()),
+        )
 
 
 def set_setting(key: str, value: str) -> None:

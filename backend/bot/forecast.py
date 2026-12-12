@@ -112,6 +112,8 @@ async def send_daily_forecasts(bot: Bot) -> int:
             continue
         if admin.get("metered"):
             continue  # billed for real usage: nothing runs out, nothing to buy
+        if not db.is_forecast_subscribed(telegram_id):
+            continue  # opt-in: only admins who turned the daily message on get it
 
         rendered = render(username, admin.get("traffic") or 0)
         if rendered is None:

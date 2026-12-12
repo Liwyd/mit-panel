@@ -175,10 +175,11 @@ def settings_section_kb() -> ReplyKeyboardMarkup:
         texts.BTN_UNLOCK_ADMIN,
         texts.BTN_TOGGLE_FORCE_JOIN,
         texts.BTN_SET_FORCE_JOIN_CHANNEL,
+        texts.BTN_TOGGLE_CHANNEL_REMINDER,
         texts.BTN_ADD_REFERRAL_CODE,
         texts.BTN_MANAGE_REFERRALS,
         texts.BTN_BACK,
-        layout=(1, 2, 2, 2, 2, 1, 2, 2, 1),
+        layout=(1, 2, 2, 2, 2, 1, 2, 1, 2, 1),
     )
 
 
@@ -299,16 +300,32 @@ def bf_open_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def forecast_kb(username: str, show_buy: bool) -> InlineKeyboardMarkup | None:
-    """The daily forecast's buttons. Outside the event this is exactly the old
-    «شارژ پنل» button (or none); during it the Black Friday entry joins it."""
-    if not black_friday.is_active():
-        return topup_panel_kb(username) if show_buy else None
+def forecast_kb(username: str, show_buy: bool) -> InlineKeyboardMarkup:
+    """The daily forecast's buttons: «شارژ پنل» when it warrants one, the Black
+    Friday entry during the event, and always a way to stop the daily message."""
     kb = InlineKeyboardBuilder()
     if show_buy:
         kb.button(text=texts.BTN_TOPUP_THIS_PANEL, callback_data=f"pick:topup:{username}")
-    kb.button(text=texts.BTN_BF_OPEN, callback_data="bf_open")
+    if black_friday.is_active():
+        kb.button(text=texts.BTN_BF_OPEN, callback_data="bf_open")
+    kb.button(text=texts.BTN_FORECAST_UNSUBSCRIBE, callback_data="fc_sub:off")
     kb.adjust(1)
+    return kb.as_markup()
+
+
+def forecast_subscription_kb(subscribed: bool) -> InlineKeyboardMarkup:
+    """The opt-in toggle shown under the on-demand forecast."""
+    kb = InlineKeyboardBuilder()
+    if subscribed:
+        kb.button(text=texts.BTN_FORECAST_UNSUBSCRIBE, callback_data="fc_sub:off")
+    else:
+        kb.button(text=texts.BTN_FORECAST_SUBSCRIBE, callback_data="fc_sub:on")
+    return kb.as_markup()
+
+
+def channel_reminder_kb(channel: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📢 عضویت در کانال", url=f"https://t.me/{channel.lstrip('@')}")
     return kb.as_markup()
 
 

@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse, JSONResponse
 
 from backend.auth.auth import get_current_admin
-from backend.bot import auto_approve, db
+from backend.bot import auto_approve, channel_reminder, db
 from backend.bot.config import bot_config
 from backend.bot.content import DEFAULT_TEXTS, apply_text_overrides, configured_overrides, fields
 from backend.bot.service import is_running
@@ -158,6 +158,7 @@ async def api_settings(user: dict = Depends(get_current_admin)):
         "force_join_enabled": db.get_setting("force_join_enabled") == "1",
         "force_join_channel": db.get_setting("force_join_channel") or "",
         "auto_approve_enabled": auto_approve.is_enabled(),
+        "channel_reminder_enabled": channel_reminder.is_enabled(),
         "has_bulk_pin": bool(db.get_setting("bulk_password_pin")),
         "min_gb": settings["bot_min_gb"], "max_gb": settings["bot_max_gb"],
     })
@@ -167,7 +168,7 @@ async def api_settings(user: dict = Depends(get_current_admin)):
 async def api_update_settings(body: dict, user: dict = Depends(get_current_admin)):
     if denied := _superadmin_only(user):
         return denied
-    allowed = {"price_per_gb", "card_number", "force_join_enabled", "force_join_channel", "auto_approve_enabled", "bulk_password_pin", "min_gb", "max_gb"}
+    allowed = {"price_per_gb", "card_number", "force_join_enabled", "force_join_channel", "auto_approve_enabled", "channel_reminder_enabled", "bulk_password_pin", "min_gb", "max_gb"}
     unknown = set(body) - allowed
     if unknown:
         return _fail(f"Unsupported settings: {', '.join(sorted(unknown))}")
@@ -193,6 +194,8 @@ async def api_update_settings(body: dict, user: dict = Depends(get_current_admin
             db.set_setting("force_join_enabled", "1" if body["force_join_enabled"] else "0")
         if "auto_approve_enabled" in body:
             auto_approve.set_enabled(bool(body["auto_approve_enabled"]))
+        if "channel_reminder_enabled" in body:
+            channel_reminder.set_enabled(bool(body["channel_reminder_enabled"]))
         if "bulk_password_pin" in body and str(body["bulk_password_pin"]).strip():
             db.set_setting("bulk_password_pin", str(body["bulk_password_pin"]).strip())
         store_patch: dict[str, float] = {}

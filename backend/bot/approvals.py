@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from aiogram import Bot
 
-from backend.bot import black_friday, texts
+from backend.bot import black_friday, channel_reminder, texts
 from backend.bot import db
 from backend.bot import access_lock
 # Kept as a module attribute for integrations/tests that patch the legacy
@@ -103,6 +103,8 @@ async def approve_request(bot: Bot, request_id: int, reviewer_id: int) -> Outcom
                 texts.INVOICE_PAID_CUSTOMER.format(id=req.invoice_id),
             )
         await _maybe_unlock(bot, invoice["admin_username"], req.admin_telegram_id)
+        if invoice["traffic_gb"] > 0:
+            await channel_reminder.remind_after_topup(bot, req.admin_telegram_id)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
     if req.kind == "wallet":
@@ -217,6 +219,7 @@ async def approve_request(bot: Bot, request_id: int, reviewer_id: int) -> Outcom
                 ),
             )
         await _maybe_unlock(bot, req.admin_username, req.admin_telegram_id)
+        await channel_reminder.remind_after_topup(bot, req.admin_telegram_id)
         return Outcome(True, texts.APPROVED_TOAST, finished=True)
 
     # All recognized kinds are handled above with their ledger effects in one

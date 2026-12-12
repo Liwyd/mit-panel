@@ -165,6 +165,22 @@ async def toggle_force_join(message: Message, bot: Bot) -> None:
         await _report_channel_access(message, bot, channel)
 
 
+@router.message(F.text == texts.BTN_TOGGLE_CHANNEL_REMINDER)
+async def toggle_channel_reminder(message: Message) -> None:
+    from backend.bot import channel_reminder
+
+    turning_on = not channel_reminder.is_enabled()
+    channel_reminder.set_enabled(turning_on)
+    if not turning_on:
+        await message.answer(texts.CHANNEL_REMINDER_OFF)
+        return
+    channel = db.get_setting("force_join_channel")
+    await message.answer(
+        texts.CHANNEL_REMINDER_ON.format(channel=channel)
+        if channel else texts.CHANNEL_REMINDER_ON_NO_CHANNEL
+    )
+
+
 @router.message(F.text == texts.BTN_ALL_PANELS)
 async def list_all_panels(message: Message) -> None:
     try:
