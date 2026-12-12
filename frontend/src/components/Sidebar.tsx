@@ -16,6 +16,7 @@ import {
     Bot,
     Lock,
     Calculator,
+    HeartPulse,
 } from 'lucide-react'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { logout, getUserRole } from '@/lib/auth'
@@ -41,6 +42,12 @@ const navigationItems = [
         label: 'محاسبه سود',
         href: '/profit',
         icon: Calculator,
+        roles: ['superadmin'],
+    },
+    {
+        label: 'تحلیل مشتریان',
+        href: '/customers',
+        icon: HeartPulse,
         roles: ['superadmin'],
     },
     {

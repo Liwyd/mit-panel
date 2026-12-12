@@ -18,6 +18,7 @@ const HelpPage = lazyPage(() => import('@/pages/HelpPage'), 'HelpPage')
 const BotsPage = lazyPage(() => import('@/pages/BotsPage'), 'BotsPage')
 const TopupBotPage = lazyPage(() => import('@/pages/TopupBotPage'), 'TopupBotPage')
 const ProfitPage = lazyPage(() => import('@/pages/ProfitPage'), 'ProfitPage')
+const CustomersPage = lazyPage(() => import('@/pages/CustomersPage'), 'CustomersPage')
 import { Menu, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AppToaster } from '@/components/AppToaster'
@@ -72,6 +73,17 @@ function App() {
                         <ProtectedRoute allowedRoles={['superadmin']}>
                             <Layout>
                                 <ProfitPage />
+                            </Layout>
+                        </ProtectedRoute>
+                    }
+                />
+
+                <Route
+                    path="/customers"
+                    element={
+                        <ProtectedRoute allowedRoles={['superadmin']}>
+                            <Layout>
+                                <CustomersPage />
                             </Layout>
                         </ProtectedRoute>
                     }

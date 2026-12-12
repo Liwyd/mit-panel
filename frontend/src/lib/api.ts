@@ -803,3 +803,135 @@ export const profitAPI = {
         return response.data.data
     },
 }
+
+// ---------------------------------------------------------------------------
+// Customers («تحلیل مشتریان»): GET /superadmin/customers
+// ---------------------------------------------------------------------------
+
+export type CustomerHealth =
+    | 'insufficient'
+    | 'new'
+    | 'returned'
+    | 'inactive'
+    | 'churn_risk'
+    | 'severe_drop'
+    | 'drop'
+    | 'strong_growth'
+    | 'growth'
+    | 'stable'
+
+export type CustomerMetricKey =
+    | 'revenue'
+    | 'profit'
+    | 'gb_sold'
+    | 'credit_purchases'
+    | 'collections'
+    | 'purchases'
+    | 'consumption_gb'
+    | 'users_active'
+    | 'created'
+    | 'created_mit'
+    | 'resets'
+    | 'deletes'
+
+/** `insufficient`: a side has no data (shown as a dash, never 0); `new`: it was 0 and is not;
+ *  `inactive`: 0 in both; `no_pct`: a negative or zero baseline, only the absolute change is meaningful. */
+export type CustomerChangeState = 'ok' | 'new' | 'inactive' | 'no_pct' | 'insufficient'
+export type CustomerChangeClass =
+    | 'stable'
+    | 'up'
+    | 'strong_up'
+    | 'down'
+    | 'strong_down'
+    | 'severe_down'
+    | 'new'
+    | 'inactive'
+    | null
+
+export interface CustomerChange {
+    cur: number | null
+    prev: number | null
+    abs: number | null
+    pct: number | null
+    state: CustomerChangeState
+    cls: CustomerChangeClass
+}
+
+export interface CustomerTrendPoint {
+    key: string
+    label_fa: string
+    revenue: number | null
+    profit: number | null
+    gb_sold: number | null
+    consumption_gb: number | null
+}
+
+export interface CustomerRow {
+    username: string
+    health: CustomerHealth
+    health_label: string
+    health_reasons: string[]
+    payment_risk: boolean
+    payment_note: string | null
+    priority: number
+    metrics: Record<CustomerMetricKey, CustomerChange>
+    trend: CustomerTrendPoint[]
+    consecutive: { direction: 'up' | 'down' | 'flat'; months: number; metric: string }
+    last_purchase_at: string | null
+    remaining_gb: number | null
+    debt: number
+    insight: string
+}
+
+export interface CustomersCoverage {
+    ledger_from: string | null
+    consumption_from: string | null
+    snapshots_from: string | null
+    mutations_from: string | null
+}
+
+export interface CustomersReport {
+    month: { key: string; label_fa: string; is_current: boolean; mtd: boolean; fraction: number }
+    compare: { key: string; label_fa: string }
+    threshold: number
+    coverage: CustomersCoverage
+    /** The same dates as Persian text, ready to print. */
+    coverage_fa: Record<keyof CustomersCoverage, string | null>
+    summary: {
+        total: number
+        counts: Record<CustomerHealth, number>
+        payment_risk: number
+        revenue_up_total: number
+        /** Zero or negative. */
+        revenue_down_total: number
+        net_revenue_change: number
+        net_profit_change: number
+    }
+    health_labels: Record<CustomerHealth, string>
+    metric_labels: { key: CustomerMetricKey; label_fa: string; unit: 'toman' | 'gb' | 'count' }[]
+    customers: CustomerRow[]
+    months: { key: string; label_fa: string }[]
+}
+
+export const customersAPI = {
+    report: async (month?: string | null, compare?: string | null, signal?: AbortSignal): Promise<CustomersReport> => {
+        const response = await api.get<ResponseModel<CustomersReport>>(`/superadmin/customers`, {
+            params: { ...(month ? { month } : {}), ...(compare ? { compare } : {}) },
+            signal,
+        })
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to load the customer report')
+        }
+        return response.data.data
+    },
+
+    /** The «stable» band of the report, in percent (1-50). */
+    setThreshold: async (value: number): Promise<void> => {
+        const response = await api.put<ResponseModel<unknown>>(`/superadmin/settings`, {
+            customer_change_threshold: value,
+        })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to save the threshold')
+        }
+    },
+}
