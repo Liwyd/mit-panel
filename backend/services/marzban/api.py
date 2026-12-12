@@ -5,10 +5,8 @@ import requests
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from threading import Lock
-from uuid import uuid4
 
 from backend.schema._input import ClientInput, ClientUpdateInput
-from backend.utils.logger import logger
 
 # Every upstream call runs to completion on a worker thread (APIService._call)
 # so the event loop keeps answering while the Marzban host is slow; this bound
@@ -45,8 +43,6 @@ class APIService:
         self.session = requests.Session()
         self.headers: dict[str, str] | None = None
         self._cache_key = f"{self.url}|{self.username}"
-        self.user_inventory_verified = False
-        self.customer_tracking: tuple[int, int] | None = None
 
         if isinstance(inbounds, str):
             try:
@@ -199,24 +195,21 @@ class APIService:
         total: int | None = None
         seen_first: str | None = None
         seen_users: set[str] = set()
-        verified = True
-        self.user_inventory_verified = False
 
         while True:
-            page, page_total = await self.get_users_page(
-                offset, page_size, owners=owners, timeout=page_timeout
-            )
-            if total is not None and page_total is not None and page_total != total:
-                raise MarzbanAPIError("Could not verify the billing user count" if owners else "The user count changed while paging")
-            verified &= page_total is not None
-            for user in page:
-                username = user.get("username") if isinstance(user, dict) else None
-                if not isinstance(username, str) or not username or username in seen_users:
-                    raise MarzbanAPIError("Incomplete or shifting user listing at pagination offset")
-                verified &= "admin" in user
-                seen_users.add(username)
-            if owners is not None and not verified:
-                raise MarzbanAPIError("Could not verify the billing user count and ownership")
+            if owners is None:
+                page, page_total = await self.get_users_page(offset, page_size, timeout=page_timeout)
+            else:
+                page, page_total = await self.get_users_page(
+                    offset, page_size, owners=owners, timeout=page_timeout
+                )
+                if page_total is None or (total is not None and page_total != total):
+                    raise MarzbanAPIError("Could not verify the billing user count")
+                for user in page:
+                    username = user.get("username") if isinstance(user, dict) else None
+                    if not username or username in seen_users or "admin" not in user:
+                        raise MarzbanAPIError("Incomplete or shifting billing user listing")
+                    seen_users.add(username)
             if page_total is not None:
                 total = page_total
             if not page:
@@ -245,25 +238,9 @@ class APIService:
             raise MarzbanAPIError(
                 f"Incomplete user read: got {len(collected)} of {total}"
             )
-        if total is not None and len(collected) != total:
-            raise MarzbanAPIError("Unexpected user count")
-        self.user_inventory_verified = verified and total is not None
+        if owners is not None and len(collected) != total:
+            raise MarzbanAPIError("Unexpected billing user count")
         return collected
-
-    async def _record_mutation(self, response, username: str, kind: str) -> None:
-        if response.status_code != 200 or self.customer_tracking is None:
-            return
-        from backend.services.marzban.customer_activity import confirmed
-
-        try:
-            payload = response.json()
-        except ValueError:
-            payload = {}
-        identity = {key: payload.get(key) for key in ("id", "created_at")} if isinstance(payload, dict) else {}
-        try:
-            await asyncio.to_thread(confirmed, *self.customer_tracking, username, kind, identity, uuid4().hex)
-        except Exception:
-            logger.exception("Could not track acknowledged Marzban %s", kind)
 
     async def get_billing_user(self, username: str) -> dict | None:
         await self._login()
@@ -364,7 +341,6 @@ class APIService:
             json=data,
             timeout=REQUEST_TIMEOUT,
         )
-        await self._record_mutation(response, user.email, "created")
         return response.status_code
 
     async def update_user(self, username: str, user_data: ClientUpdateInput) -> int:
@@ -399,7 +375,6 @@ class APIService:
             headers=self.headers,
             timeout=REQUEST_TIMEOUT,
         )
-        await self._record_mutation(response, username, "reset")
         return response.status_code
 
     async def revoke_subscription(self, username: str) -> dict:
@@ -450,7 +425,6 @@ class APIService:
             headers=self.headers,
             timeout=REQUEST_TIMEOUT,
         )
-        await self._record_mutation(response, username, "deleted")
         return response.status_code
 
     async def get_admin(self, username: str) -> dict | None:

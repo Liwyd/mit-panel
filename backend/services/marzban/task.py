@@ -18,7 +18,6 @@ class AdminTaskService:
             password=self.admin.marzban_password,
             inbounds=self.admin.marzban_inbounds,
         )
-        self.api_service.customer_tracking = (self.panel.id, self.admin.id)
         self.api_service_for_main_tasks = APIService(
             url=self.panel.url,
             username=self.panel.username,

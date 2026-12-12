@@ -92,7 +92,6 @@ DEFAULTS = {
     "fixed_monthly_cost": 0,
     # Revenue the owner wants each month, in toman. 0 means no target.
     "monthly_revenue_target": 0,
-    "retention_change_threshold": 10,
 }
 
 

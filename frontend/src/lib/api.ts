@@ -1,5 +1,4 @@
 import { getApiClient } from './api-client'
-import type { CustomerReport } from '@/pages/profit/customerReport'
 import { v4 as uuidv4 } from 'uuid'
 import {
     LoginResponse,
@@ -447,7 +446,6 @@ export interface PanelSettings {
     traffic_multiplier: number
     fixed_monthly_cost: number
     monthly_revenue_target: number
-    retention_change_threshold: number
 }
 
 export interface BlackFridayState {
@@ -780,7 +778,6 @@ export interface ProfitSettings {
     cost_per_credit_gb: number
     fixed_monthly_cost: number
     monthly_revenue_target: number
-    retention_change_threshold: number
 }
 
 /** Every section may be null: the server returns null for one that failed. */
@@ -793,16 +790,6 @@ export interface ProfitOverview {
 }
 
 export const profitAPI = {
-    customers: async (month: string, comparison: string | null, trend: number, signal: AbortSignal): Promise<CustomerReport> => {
-        const response = await api.get<ResponseModel<CustomerReport>>('/superadmin/profit/customers', {
-            params: { month, comparison: comparison ?? undefined, trend },
-            signal,
-        })
-        if (!response.data.success || !response.data.data) {
-            throw new Error(response.data.message || 'Customer analytics is unavailable')
-        }
-        return response.data.data
-    },
     overview: async (months = 12, month?: string | null): Promise<ProfitOverview> => {
         const response = await api.get<ResponseModel<ProfitOverview>>(`/superadmin/profit/overview`, {
             params: { months, ...(month ? { month } : {}) },

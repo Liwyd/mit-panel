@@ -762,7 +762,6 @@ def overview(
         "cost_per_credit_gb": unit_cost,
         "fixed_monthly_cost": fixed_monthly_cost(),
         "monthly_revenue_target": monthly_revenue_target(),
-        "retention_change_threshold": max(1, min(24, _amount_setting("retention_change_threshold") or 10)),
     }
 
     # The whole ledger: "first ever purchase" needs every row, and the volume

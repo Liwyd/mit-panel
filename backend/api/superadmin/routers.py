@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, Query, status, UploadFile, File, Form
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, FileResponse
 from starlette.background import BackgroundTask
@@ -115,27 +115,6 @@ async def get_profit_overview(
     except Exception:
         logger.exception("Profit overview failed")
         return ResponseModel(success=False, message="Profit overview is unavailable")
-    return ResponseModel(success=True, message="ok", data=data)
-
-
-@router.get("/profit/customers", description="Calendar-month customer performance and retention")
-async def get_customer_analytics(
-    month: str | None = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
-    comparison: str | None = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
-    trend: int = Query(12, ge=3, le=12),
-    admin: dict = Depends(get_current_superadmin),
-):
-    from backend.bot import customer_analytics
-
-    if trend not in (3, 6, 12):
-        raise HTTPException(422, "Trend must be 3, 6 or 12 calendar months")
-    try:
-        data = await run_in_threadpool(customer_analytics.report, month, comparison, trend)
-    except ValueError:
-        raise HTTPException(422, "Choose two different calendar months through the current month") from None
-    except Exception:
-        logger.exception("Customer analytics report failed")
-        return ResponseModel(success=False, message="Customer analytics is unavailable")
     return ResponseModel(success=True, message="ok", data=data)
 
 

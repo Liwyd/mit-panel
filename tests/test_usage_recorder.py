@@ -117,12 +117,11 @@ def test_the_recorder_reads_pages_with_its_own_longer_timeout(monkeypatch):
         id=1, url="http://panel.test", username="sudo", password="pw"
     )
 
-    rows, inventory = asyncio.run(usage_recorder._read_panel(panel))
+    rows = asyncio.run(usage_recorder._read_panel(panel))
 
     assert seen["page_timeout"] == usage_recorder.PAGE_TIMEOUT
     assert seen["page_timeout"] > marzban_api.REQUEST_TIMEOUT
     assert rows == []
-    assert inventory is None
 
 
 # --- booking ----------------------------------------------------------------

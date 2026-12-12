@@ -156,7 +156,6 @@ class SettingsInput(BaseModel):
     traffic_multiplier: Optional[float] = Field(default=None, ge=0.1, le=10)
     fixed_monthly_cost: Optional[float] = Field(default=None, ge=0, le=1_000_000_000_000)
     monthly_revenue_target: Optional[float] = Field(default=None, ge=0, le=1_000_000_000_000)
-    retention_change_threshold: Optional[float] = Field(default=None, ge=1, le=24)
 
     @field_validator("black_friday_ends_at")
     @classmethod

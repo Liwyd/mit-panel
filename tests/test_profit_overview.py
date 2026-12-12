@@ -475,7 +475,7 @@ def test_settings_in_the_overview(ledger, settings):
     settings.update(fixed_monthly_cost=5, monthly_revenue_target=9)
     assert ov()["settings"] == {
         "cost_per_gb": 1000, "traffic_multiplier": 1.0, "cost_per_credit_gb": 1000.0,
-        "fixed_monthly_cost": 5, "monthly_revenue_target": 9, "retention_change_threshold": 10,
+        "fixed_monthly_cost": 5, "monthly_revenue_target": 9,
     }
 
 

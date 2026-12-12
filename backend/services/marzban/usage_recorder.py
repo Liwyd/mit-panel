@@ -30,8 +30,6 @@ from datetime import datetime, timedelta
 
 from backend.db import crud, engin
 from backend.db.model import AdminTrafficLog
-from backend.services.marzban import customer_activity
-from backend.services.marzban.api import MarzbanAPIError
 from backend.services.marzban.sync import _created_at
 from backend.utils import analytics
 from backend.utils.logger import logger
@@ -79,7 +77,7 @@ def _slim(user: dict) -> dict | None:
     }
 
 
-async def _read_panel(panel) -> tuple[list[dict], list[customer_activity.User] | None]:
+async def _read_panel(panel) -> list[dict]:
     """One panel's users, slimmed, with the blocking read off the event loop.
 
     The HTTP calls and the JSON parsing are synchronous, so they run in a
@@ -89,7 +87,7 @@ async def _read_panel(panel) -> tuple[list[dict], list[customer_activity.User] |
     users had stopped using.
     """
 
-    def read() -> tuple[list[dict], list[customer_activity.User] | None]:
+    def read() -> list[dict]:
         from backend.services.marzban.api import APIService
 
         api = APIService(url=panel.url, username=panel.username, password=panel.password)
@@ -105,13 +103,7 @@ async def _read_panel(panel) -> tuple[list[dict], list[customer_activity.User] |
             entry = _slim(user)
             if entry is not None:
                 slim.append(entry)
-        inventory = None
-        if api.user_inventory_verified:
-            try:
-                inventory = [customer_activity.inventory_user(user) for user in raw]
-            except MarzbanAPIError:
-                logger.warning("Usage recorder: incomplete customer inventory on panel #%s", panel.id)
-        return slim, inventory
+        return slim
 
     return await asyncio.to_thread(read)
 
@@ -234,12 +226,8 @@ async def _pass() -> None:
     for panel in panels:
         try:
             now = datetime.utcnow()
-            rows, inventory = await _read_panel(panel)
+            rows = await _read_panel(panel)
             await asyncio.to_thread(_record_panel, panel.name, rows, now)
-            if inventory is not None:
-                await asyncio.to_thread(
-                    customer_activity.record_inventory, panel.id, panel.name, inventory, now
-                )
         except Exception as exc:
             # One unreachable panel must not stop the others being read.
             logger.warning(f"Usage recorder: could not read panel {panel.name}: {exc}")
@@ -257,8 +245,6 @@ async def run_usage_recorder() -> None:
             passes += 1
             if passes % PRUNE_EVERY == 0:
                 await asyncio.to_thread(_prune)
-            if passes % (24 * PRUNE_EVERY) == 1:
-                await asyncio.to_thread(customer_activity.prune, datetime.utcnow())
         except asyncio.CancelledError:
             raise
         except Exception as exc:

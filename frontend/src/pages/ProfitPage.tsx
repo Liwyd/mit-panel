@@ -11,7 +11,6 @@ import { MainChart } from './profit/MainChart'
 import { DailyChart } from './profit/DailyChart'
 import { PanelTable } from './profit/PanelTable'
 import { SettingsDialog } from './profit/SettingsDialog'
-import { CustomerAnalytics } from './profit/CustomerAnalytics'
 import { Num, Quiet, SectionCard, SkeletonCard } from './profit/parts'
 import {
     BlackFridayCard,
@@ -180,8 +179,6 @@ export function ProfitPage() {
                                     <Quiet />
                                 </SectionCard>
                             )}
-
-                            {activeKey && <CustomerAnalytics month={monthKey ?? activeKey} months={months ?? []} refresh={reload} />}
 
                             {/* 3. Target and forecast */}
                             {selected && settings && (selected.target || selected.forecast) && (
