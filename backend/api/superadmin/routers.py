@@ -1,9 +1,11 @@
-from fastapi import APIRouter, Depends, Query, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File, Form
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, FileResponse
 from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 import os
+import re
+import time
 
 from backend.schema.output import (
     ResponseModel,
@@ -115,6 +117,54 @@ async def get_profit_overview(
     except Exception:
         logger.exception("Profit overview failed")
         return ResponseModel(success=False, message="Profit overview is unavailable")
+    return ResponseModel(success=True, message="ok", data=data)
+
+
+_CUSTOMERS_TTL = 60
+_CUSTOMERS_CACHE: dict[tuple, tuple[float, dict]] = {}
+_MONTH_PARAM = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _build_customers(month: str | None, compare: str | None) -> dict:
+    from backend.bot import db as bot_db, customers
+
+    bot_db.init_db()
+    return customers.report(month, compare)
+
+
+@router.get(
+    "/customers",
+    description="Customer performance and retention: a month against another, per customer",
+)
+async def get_customers_report(
+    month: str | None = Query(None),
+    compare: str | None = Query(None),
+    admin: dict = Depends(get_current_superadmin),
+):
+    from datetime import datetime
+    from backend.bot import customers
+    from backend.bot.sales import TEHRAN
+
+    for value in (month, compare):
+        if value is not None and not _MONTH_PARAM.match(value):
+            raise HTTPException(status_code=400, detail="Month must look like 1405-09")
+    # One computation per (months, threshold, hour) a minute: the page's month
+    # switches and refreshes should not each fold the whole ledger.
+    now = time.monotonic()
+    key = (month, compare, customers.threshold(), datetime.now(TEHRAN).strftime("%Y%m%d%H"))
+    cached = _CUSTOMERS_CACHE.get(key)
+    if cached and now - cached[0] < _CUSTOMERS_TTL:
+        return ResponseModel(success=True, message="ok", data=cached[1])
+    try:
+        data = await run_in_threadpool(_build_customers, month, compare)
+    except customers.ReportRequestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Customer report failed")
+        return ResponseModel(success=False, message="Customer report is unavailable")
+    for stale in [k for k, (at, _) in _CUSTOMERS_CACHE.items() if now - at >= _CUSTOMERS_TTL]:
+        del _CUSTOMERS_CACHE[stale]
+    _CUSTOMERS_CACHE[key] = (now, data)
     return ResponseModel(success=True, message="ok", data=data)
 
 
