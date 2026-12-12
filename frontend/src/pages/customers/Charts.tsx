@@ -37,7 +37,14 @@ function ShowAll({ total, onToggle, expanded }: { total: number; onToggle: () =>
 
 /** (a) % change of one metric per customer, green up and red down from a shared zero. */
 export function ChangeChart({ report }: { report: CustomersReport }) {
-    const [metric, setMetric] = useState<CustomerMetricKey>('consumption_gb')
+    // Open on the first metric that actually has comparable data: consumption
+    // history is short, and an empty chart on arrival reads as a broken page.
+    const [metric, setMetric] = useState<CustomerMetricKey>(
+        () =>
+            PCT_METRICS.map((m) => m.key).find((key) =>
+                report.customers.some((c) => c.metrics[key].state === 'ok')
+            ) ?? 'revenue'
+    )
     const [everyone, setEveryone] = useState(false)
     const [expanded, setExpanded] = useState(false)
     const label = PCT_METRICS.find((m) => m.key === metric)?.label ?? ''
