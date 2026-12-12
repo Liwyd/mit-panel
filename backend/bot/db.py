@@ -187,6 +187,19 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
         -- Certificates the superadmin chose to stop watching. A table of its
         -- own (not a column of mon_certs) so a rescan, which upserts and
         -- deletes mon_certs rows, can never clear it.
+        -- An alert closed by hand from the panel: it is not reopened until its rule
+        -- sees the condition clear (resolve), or until expires_at.
+        CREATE TABLE IF NOT EXISTS mon_dismissals (
+            server_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            key TEXT NOT NULL DEFAULT '',
+            event_id INTEGER,
+            dismissed_by TEXT,
+            dismissed_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (server_id, kind, key)
+        );
+
         CREATE TABLE IF NOT EXISTS mon_cert_ignores (
             server_id INTEGER NOT NULL,
             domain TEXT NOT NULL,

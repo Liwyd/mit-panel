@@ -15,7 +15,7 @@ from backend.auth.auth import get_current_superadmin
 from backend.db import crud
 from backend.db.engin import get_db
 from backend.services.monitoring import admin as mon_admin
-from backend.services.monitoring import commands, insights, store, views
+from backend.services.monitoring import alerts, commands, insights, store, views
 from backend.utils.logger import logger
 
 router = APIRouter(
@@ -174,6 +174,16 @@ def get_events(
 def ack_event(event_id: int, admin: dict = Depends(get_current_superadmin)):
     with store.connect() as conn:
         ev = views.ack_event(conn, event_id, admin.get("username") or "superadmin", store.now())
+    if ev is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return ev
+
+
+@router.post("/events/{event_id}/dismiss", description="Close an incident by hand and keep it closed until it clears")
+def dismiss_event(event_id: int, admin: dict = Depends(get_current_superadmin)):
+    with store.connect() as conn:
+        ev = alerts.dismiss_event(conn, event_id, admin.get("username") or "superadmin", store.now())
+        conn.commit()
     if ev is None:
         raise HTTPException(status_code=404, detail="Event not found")
     return ev

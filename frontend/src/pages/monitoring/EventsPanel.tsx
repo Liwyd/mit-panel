@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { Check as CheckIcon, Loader2 } from 'lucide-react'
+import { BellOff, Check as CheckIcon, Loader2 } from 'lucide-react'
 import { monitoringAPI } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -39,6 +39,8 @@ function EventRow({
     showServer,
     onAck,
     acking,
+    onDismiss,
+    dismissing,
     now,
 }: {
     event: MonEvent
@@ -46,6 +48,8 @@ function EventRow({
     showServer: boolean
     onAck: (id: number) => void
     acking: boolean
+    onDismiss: (id: number) => void
+    dismissing: boolean
     now: number
 }) {
     const active = event.resolved_at === null
@@ -75,6 +79,12 @@ function EventRow({
             </div>
             <div className="flex items-center gap-2">
                 <Chip tone={active ? 'warn' : 'good'}>{active ? 'فعال' : 'برطرف شد'}</Chip>
+                {active && (
+                    <Button size="sm" variant="outline" disabled={dismissing} onClick={() => onDismiss(event.id)} className="gap-1.5" title="هشدار بسته می‌شود و تا وقتی وضعیت عادی نشود (حداکثر ۲۴ ساعت) دوباره نمایش داده نمی‌شود">
+                        {dismissing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <BellOff className="h-3.5 w-3.5" />}
+                        رفع هشدار
+                    </Button>
+                )}
                 {event.acked_at ? (
                     <Chip title={event.acked_by ? `توسط ${event.acked_by}` : undefined}>
                         <CheckIcon className="h-3 w-3" />
@@ -114,6 +124,7 @@ export function EventsPanel({
     const [toDay, setToDay] = useState('')
     const [shown, setShown] = useState(PAGE)
     const [acking, setAcking] = useState<number | null>(null)
+    const [dismissing, setDismissing] = useState<number | null>(null)
     const now = useNow()
 
     const effectiveServer = serverId ?? (server ? Number(server) : null)
@@ -155,6 +166,18 @@ export function EventsPanel({
             })
             .catch((error: unknown) => toast.error(error instanceof Error ? error.message : 'تأیید انجام نشد'))
             .finally(() => setAcking(null))
+    }
+
+    const dismiss = (id: number) => {
+        setDismissing(id)
+        monitoringAPI
+            .dismissEvent(id)
+            .then(() => {
+                toast.success('هشدار رفع شد؛ تا عادی شدن وضعیت دوباره نمایش داده نمی‌شود')
+                events.reload()
+            })
+            .catch((error: unknown) => toast.error(error instanceof Error ? error.message : 'رفع هشدار انجام نشد'))
+            .finally(() => setDismissing(null))
     }
 
     const reset = () => {
@@ -232,6 +255,8 @@ export function EventsPanel({
                                 showServer={serverId === undefined}
                                 onAck={ack}
                                 acking={acking === event.id}
+                                onDismiss={dismiss}
+                                dismissing={dismissing === event.id}
                                 now={now}
                             />
                         ))}

@@ -787,6 +787,10 @@ export const monitoringAPI = {
     ackEvent: (eventId: number) =>
         monWrite<MonEvent>('post', `/superadmin/monitoring/events/${eventId}/ack`, 'acknowledge the event'),
 
+    /** Close an alert by hand; it stays closed until its condition clears (at most 24 h). */
+    dismissEvent: (eventId: number) =>
+        monWrite<MonEvent>('post', `/superadmin/monitoring/events/${eventId}/dismiss`, 'dismiss the alert'),
+
     getSettings: () => monGet<MonSettings>('/superadmin/monitoring/settings', 'load the settings'),
 
     /** Partial: only what is sent changes. Returns the full settings. */

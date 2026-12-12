@@ -109,7 +109,7 @@ MONITORING_DEFAULTS = {
         "container_restart": {
             "enabled": True, "count": 3, "window_min": 15, "stable_min": 30, "notify": "all",
         },
-        "container_oom": {"enabled": True, "notify": "all"},
+        "container_oom": {"enabled": True, "resolve_min": 60, "notify": "all"},
         "service_failed": {"enabled": True, "notify": "all"},
         "check_failed": {"enabled": True, "fails": 3, "recover_oks": 2, "notify": "all"},
         "node_down": {"enabled": True, "down_min": 3, "notify": "all"},

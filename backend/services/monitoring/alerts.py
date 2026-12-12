@@ -102,6 +102,8 @@ def raise_event(conn: sqlite3.Connection, server_id: int, server_name: str, kind
     updated_at). Announces it when the notification rules allow."""
     stamp = store.iso(at)
     existing = open_event(conn, server_id, kind, key)
+    if existing is None and is_dismissed(conn, server_id, kind, key, at):
+        return None  # closed by hand: stays closed until the condition clears
     if existing is None:
         try:
             conn.execute(
@@ -121,8 +123,53 @@ def raise_event(conn: sqlite3.Connection, server_id: int, server_name: str, kind
     return ev
 
 
+def is_dismissed(conn: sqlite3.Connection, server_id: int, kind: str, key: str, at: datetime) -> bool:
+    row = conn.execute(
+        "SELECT expires_at FROM mon_dismissals WHERE server_id = ? AND kind = ? AND key = ?",
+        (server_id, kind, key),
+    ).fetchone()
+    if row is None:
+        return False
+    expires = store.parse_iso(row["expires_at"])
+    if expires is not None and expires <= at:
+        conn.execute("DELETE FROM mon_dismissals WHERE server_id = ? AND kind = ? AND key = ?",
+                     (server_id, kind, key))
+        return False
+    return True
+
+
+DISMISS_HOURS = 24
+
+
+def dismiss_event(conn: sqlite3.Connection, event_id: int, by: str, at: datetime) -> dict | None:
+    """Close an open incident by hand, quietly (no recovery message), and keep it
+    closed until its rule sees the condition clear or DISMISS_HOURS pass."""
+    ev = _event(conn.execute("SELECT * FROM mon_events WHERE id = ?", (event_id,)).fetchone())
+    if ev is None:
+        return None
+    stamp = store.iso(at)
+    if ev["resolved_at"] is None:
+        conn.execute(
+            "UPDATE mon_events SET resolved_at = ?, updated_at = ?, acked_at = COALESCE(acked_at, ?),"
+            " acked_by = COALESCE(acked_by, ?) WHERE id = ?",
+            (stamp, stamp, stamp, by, event_id),
+        )
+        conn.execute(
+            "INSERT INTO mon_dismissals (server_id, kind, key, event_id, dismissed_by, dismissed_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(server_id, kind, key) DO UPDATE SET"
+            " event_id = excluded.event_id, dismissed_by = excluded.dismissed_by,"
+            " dismissed_at = excluded.dismissed_at, expires_at = excluded.expires_at",
+            (ev["server_id"], ev["kind"], ev["key"] or "", event_id, by, stamp,
+             store.iso(at + timedelta(hours=DISMISS_HOURS))),
+        )
+    return _event(conn.execute("SELECT * FROM mon_events WHERE id = ?", (event_id,)).fetchone())
+
+
 def resolve_event(conn: sqlite3.Connection, server_id: int, server_name: str, kind: str, at: datetime,
                   key: str = "", announce: bool = True) -> bool:
+    # The rule saw the condition clear: a hand-closed alert may fire again next time.
+    conn.execute("DELETE FROM mon_dismissals WHERE server_id = ? AND kind = ? AND key = ?",
+                 (server_id, kind, key))
     ev = open_event(conn, server_id, kind, key)
     if ev is None:
         return False
@@ -650,9 +697,7 @@ def _docker(conn, ctx: Ctx, rules: dict[str, dict]) -> None:
 
         if rules["container_oom"].get("enabled", True):
             if c.get("oom_killed"):
-                raise_event(conn, sid, name, "container_oom", "critical", {
-                    "text": f"کانتینر {cname} به‌دلیل کمبود حافظه کشته شده است",
-                }, at, key=cname)
+                _container_oom(conn, ctx, c, rules["container_oom"])
             else:
                 resolve_event(conn, sid, name, "container_oom", at, key=cname)
 
@@ -680,6 +725,36 @@ def _docker(conn, ctx: Ctx, rules: dict[str, dict]) -> None:
         ).fetchall():
             if row["key"] not in present:
                 resolve_event(conn, sid, name, kind, at, key=row["key"])
+
+
+def _container_oom(conn, ctx: Ctx, c: dict, p: dict) -> None:
+    """Docker keeps State.OOMKilled true until the container restarts, even when
+    only a child process was killed and the container kept running. So this is
+    an event, not a condition: one alert per container start, closed quietly
+    after resolve_min; the same start never alerts again."""
+    sid, name, at = ctx.server_id, ctx.server_name, ctx.ts
+    cname, started = c["name"], c.get("started_at") or ""
+    ev = open_event(conn, sid, "container_oom", cname)
+    if ev is not None:
+        if not ev["detail"].get("started_at"):
+            ev["detail"]["started_at"] = started
+            conn.execute("UPDATE mon_events SET detail_json = ? WHERE id = ?",
+                         (store.dumps(ev["detail"]), ev["id"]))
+        opened = store.parse_iso(ev["started_at"])
+        if opened is not None and (at - opened).total_seconds() >= float(p.get("resolve_min", 60)) * 60:
+            conn.execute("UPDATE mon_events SET resolved_at = ?, updated_at = ? WHERE id = ?",
+                         (store.iso(at), store.iso(at), ev["id"]))
+        return
+    seen = conn.execute(
+        "SELECT 1 FROM mon_events WHERE server_id = ? AND kind = 'container_oom' AND key = ?"
+        " AND json_extract(detail_json, '$.started_at') = ? LIMIT 1",
+        (sid, cname, started),
+    ).fetchone()
+    if seen is None:
+        raise_event(conn, sid, name, "container_oom", "critical", {
+            "text": f"کانتینر {cname} به‌دلیل کمبود حافظه کشته شده است",
+            "started_at": started,
+        }, at, key=cname)
 
 
 def _services(conn, ctx: Ctx, p: dict) -> None:

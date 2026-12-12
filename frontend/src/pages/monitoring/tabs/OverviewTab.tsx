@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { Check as CheckIcon, Lightbulb, Loader2 } from 'lucide-react'
+import { BellOff, Check as CheckIcon, Lightbulb, Loader2 } from 'lucide-react'
 import { monitoringAPI } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Num, SectionCard } from '../../profit/parts'
@@ -52,6 +52,19 @@ export function OverviewTab({ detail, onChanged }: TabProps) {
             })
             .catch((error: unknown) => toast.error(error instanceof Error ? error.message : 'تأیید انجام نشد'))
             .finally(() => setAcking(null))
+    }
+
+    const [dismissing, setDismissing] = useState<number | null>(null)
+    const dismiss = (id: number) => {
+        setDismissing(id)
+        monitoringAPI
+            .dismissEvent(id)
+            .then(() => {
+                toast.success('هشدار رفع شد؛ تا عادی شدن وضعیت دوباره نمایش داده نمی‌شود')
+                onChanged()
+            })
+            .catch((error: unknown) => toast.error(error instanceof Error ? error.message : 'رفع هشدار انجام نشد'))
+            .finally(() => setDismissing(null))
     }
 
     const used = memUsedPct(s?.mem_total, s?.mem_avail)
@@ -188,6 +201,10 @@ export function OverviewTab({ detail, onChanged }: TabProps) {
                                             {kindLabel(event.kind)} · از {dateTime(event.started_at)}
                                         </p>
                                     </div>
+                                    <Button size="sm" variant="outline" disabled={dismissing === event.id} onClick={() => dismiss(event.id)} className="gap-1.5" title="هشدار بسته می‌شود و تا وقتی وضعیت عادی نشود (حداکثر ۲۴ ساعت) دوباره نمایش داده نمی‌شود">
+                                        {dismissing === event.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <BellOff className="h-3.5 w-3.5" />}
+                                        رفع هشدار
+                                    </Button>
                                     {event.acked_at ? (
                                         <Chip><CheckIcon className="h-3 w-3" />تأیید شد</Chip>
                                     ) : (

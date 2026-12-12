@@ -285,6 +285,7 @@ _ROW_KEY = {
     "mon_silences": "id",
     "mon_certs": "server_id, domain, path",
     "mon_cert_ignores": "server_id, domain",
+    "mon_dismissals": "server_id, kind, key",
 }
 
 
@@ -316,7 +317,8 @@ def purge_server(server_id: int) -> dict[str, int]:
     removed: dict[str, int] = {}
     with connect() as conn:
         for table in ("mon_samples", "mon_rollup", "mon_proc_samples", "mon_events",
-                      "mon_commands", "mon_certs", "mon_cert_ignores", "mon_silences"):
+                      "mon_commands", "mon_certs", "mon_cert_ignores", "mon_silences",
+                      "mon_dismissals"):
             removed[table], _ = delete_in_batches(conn, table, "server_id = ?", (server_id,))
         for table in ("mon_state", "mon_config"):
             cur = conn.execute(f"DELETE FROM {table} WHERE server_id = ?", (server_id,))
