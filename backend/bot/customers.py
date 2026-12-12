@@ -138,7 +138,7 @@ def day_label(iso_day: str | None) -> str | None:
 
 
 def fa_int(value: float) -> str:
-    return f"{int(round(value)):,}".replace(",", "٬").translate(_FA)
+    return f"{round(value):,}".replace(",", "٬").translate(_FA)
 
 
 def threshold() -> float:
