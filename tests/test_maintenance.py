@@ -120,6 +120,10 @@ def test_invoice_freezes_rate_and_price_without_granting_traffic(shared_db):
     assert invoice.admin_username == "buyer"
     assert invoice.traffic_gb == 0
     assert invoice.due_at is None
+    # Upkeep is a service with no traffic, never "unknown" money.
+    assert (invoice.billing_kind, invoice.sold_gb, invoice.usage_gb) == (
+        "nontraffic_service", 0.0, 0.0,
+    )
     period = sql(ledger, "SELECT * FROM maintenance_periods")[0]
     assert period["source"] == "PriceDB / TGJU"
     assert period["rate_irr"] == "2907605"
@@ -444,8 +448,31 @@ def test_delivered_invoice_enters_existing_lock_rules_and_payment_unlocks(
     assert topup.await_count == 0
     with factory() as session:
         assert session.get(Admins, 1).traffic == 1000
-    assert len(sql(ledger, "SELECT * FROM sales WHERE method = 'invoice'")) == 1
+    [sale] = sql(ledger, "SELECT * FROM sales WHERE method = 'invoice'")
+    assert sale["revenue_class"] == "service"
+    assert (sale["gb"], sale["username"]) == (0, "buyer")
     assert not asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
+
+
+def test_paid_maintenance_invoice_is_service_revenue_not_unknown_gb(shared_db, monkeypatch):
+    from backend.bot import profit
+
+    ledger, _ = shared_db
+    invoice = enroll_and_issue(ledger)
+    amount = ledger.get_invoice(invoice).amount
+    request = ledger.create_request(
+        admin_telegram_id=123, admin_username="buyer", requested_gb=0,
+        toman_amount=amount, receipt_path="", kind="invoice", invoice_id=invoice,
+    )
+    monkeypatch.setattr(approvals.panel_client, "topup", AsyncMock())
+    assert asyncio.run(approvals.approve_request(FakeBot(), request, 999)).ok
+
+    [month] = profit.monthly_report(1)["months"]
+    assert month["service_revenue"] == amount
+    assert month["unknown_gb_revenue"] == 0
+    assert month["gb_sold"] == 0
+    [panel] = [row for row in month["per_admin"] if row["username"] == "buyer"]
+    assert (panel["service_revenue"], panel["unknown_gb_revenue"]) == (amount, 0)
 
 
 def test_api_requires_superadmin_and_validates_input(shared_db, monkeypatch):

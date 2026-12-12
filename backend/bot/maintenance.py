@@ -385,6 +385,9 @@ def issue(bot_id: int, quote: Quote, now: datetime) -> int | None:
             description=description,
             due_at=None,
             admin_username=bot["admin_username"],
+            # Bot upkeep is a service with no traffic: booked as service
+            # revenue, not as unclassified money.
+            billing_kind="nontraffic_service",
         )
         conn.execute(
             """
