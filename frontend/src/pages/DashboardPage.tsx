@@ -7,8 +7,6 @@ import {
     ChevronLeft,
     ChevronRight,
     Plus,
-    Edit2,
-    RotateCcw,
     UserX,
     UserCog,
     Server,
@@ -17,19 +15,17 @@ import {
     Search,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import { dashboardAPI, userAPI, serverAPI } from '@/lib/api'
+import { dashboardAPI, userAPI } from '@/lib/api'
 import { bytesToGB, formatTraffic } from '@/lib/traffic-converter'
 import { formatDate, cn } from '@/lib/utils'
 import { getUserRole, getUsername } from '@/lib/auth'
 import { readPersistedDashboard, writePersistedDashboard } from '@/lib/dashboard-cache'
-import { DashboardData, ClientsOutput, MeteredUsage, MarzbanOverview, MarzbanPeriod, MARZBAN_PERIODS, MarzbanNodeStatus, NewsFeedItem, ServerOutput } from '@/types'
+import { DashboardData, ClientsOutput, MeteredUsage, MarzbanOverview, MarzbanPeriod, MARZBAN_PERIODS, MarzbanNodeStatus, NewsFeedItem } from '@/types'
 import { useBannerImage } from '@/hooks/useBannerImage'
-import { ManageServersDialog } from './components/ManageServersDialog'
 import { UserList } from './components/UserList'
 import { StatusFilter, type UserStatusFilter } from './components/StatusFilter'
 import { buildSubUrl, lastOnlineInfo } from '@/lib/users'
 import { Donut, Gauge, SEGMENT_COLORS } from '@/components/charts/Donut'
-import { SegmentedBar } from '@/components/charts/SegmentedBar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -166,12 +162,6 @@ function NewsCarousel({ items }: { items: NewsFeedItem[] }) {
     )
 }
 
-const SERVER_STATUS_META: Record<string, { dot: string; label: string }> = {
-    connected: { dot: 'bg-emerald-500', label: 'Connected' },
-    connecting: { dot: 'bg-amber-500', label: 'Connecting' },
-    disconnected: { dot: 'bg-destructive', label: 'Disconnected' },
-}
-
 // Marzban's own node enum, matching the Active/Inactive badge convention the
 // rest of the dashboard uses rather than an unlabelled coloured dot.
 const NODE_STATUS_BADGE: Record<
@@ -183,18 +173,6 @@ const NODE_STATUS_BADGE: Record<
     error: { variant: 'destructive', label: 'Error' },
     disabled: { variant: 'outline', label: 'Disabled' },
     unknown: { variant: 'outline', label: 'Unknown' },
-}
-
-function ServerStatusDot({ status }: { status: string }) {
-    const meta = SERVER_STATUS_META[status] || SERVER_STATUS_META.disconnected
-    return (
-        <span className="relative flex h-2.5 w-2.5 shrink-0" title={meta.label}>
-            {status !== 'disconnected' && (
-                <span className={cn('absolute inline-flex h-full w-full animate-ping rounded-full opacity-75', meta.dot)} />
-            )}
-            <span className={cn('relative inline-flex h-2.5 w-2.5 rounded-full', meta.dot)} />
-        </span>
-    )
 }
 
 // The last dashboard payload. Held in memory for coming back to the page, and
@@ -240,9 +218,6 @@ export function DashboardPage() {
     const [marzbanPeriod, setMarzbanPeriod] = useState<MarzbanPeriod>('1d')
     const [marzbanAdminsLoaded, setMarzbanAdminsLoaded] = useState(false)
     const [statsRefreshing, setStatsRefreshing] = useState(false)
-    const [servers, setServers] = useState<ServerOutput[]>([])
-    const [showManageServers, setShowManageServers] = useState(false)
-    const [serverToReboot, setServerToReboot] = useState<number | null>(null)
     const [usersPerPage, setUsersPerPage] = useState(() => {
         const saved = localStorage.getItem('usersPerPage')
         return saved ? parseInt(saved, 10) : 5
@@ -358,45 +333,6 @@ export function DashboardPage() {
             clearInterval(interval)
         }
     }, [userRole])
-
-    // Monitored servers: the agent heartbeats every ~10s, so polling faster
-    // than that would only ever return the same row again.
-    const fetchServers = async () => {
-        try {
-            setServers(await serverAPI.getServers())
-        } catch (err) {
-            console.warn('Failed to fetch servers:', err)
-        }
-    }
-
-    useEffect(() => {
-        if (userRole !== 'superadmin') return
-
-        const controller = new AbortController()
-
-        fetchServers()
-        const interval = setInterval(() => {
-            if (!controller.signal.aborted) {
-                fetchServers()
-            }
-        }, 30000) // 30 seconds
-        return () => {
-            controller.abort()
-            clearInterval(interval)
-        }
-    }, [userRole])
-
-    const handleRebootServer = async () => {
-        if (!serverToReboot) return
-        try {
-            await serverAPI.rebootServer(serverToReboot)
-            setServerToReboot(null)
-            fetchServers()
-        } catch (err: any) {
-            console.error('Failed to queue reboot:', err)
-            toast.error(err?.message || 'Failed to queue reboot')
-        }
-    }
 
     // Refreshes in place: after the first load the current list stays on screen
     // (scroll position and open rows included) until the new data replaces it.
@@ -1013,102 +949,6 @@ export function DashboardPage() {
                 </Card>
             )}
 
-            {/* Servers - monitored via the lightweight MIT Panel agent */}
-            {userRole === 'superadmin' && (
-                <Card>
-                    <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                        <CardTitle className="text-base">Servers</CardTitle>
-                        <div className="flex items-center gap-1">
-                            <Button size="sm" variant="ghost" onClick={fetchServers} title="Refresh">
-                                <RefreshCw className="h-4 w-4" />
-                            </Button>
-                            <Button size="sm" variant="ghost" onClick={() => setShowManageServers(true)} title="Manage servers">
-                                <Edit2 className="h-4 w-4" />
-                            </Button>
-                        </div>
-                    </CardHeader>
-                    <CardContent>
-                        {servers.length === 0 ? (
-                            <p className="py-6 text-center text-sm text-muted-foreground">
-                                No servers added yet. Use the pencil icon above to add one.
-                            </p>
-                        ) : (
-                            <div className="divide-y">
-                                {servers.map((server) => {
-                                    const ramPercent = server.ram_total ? ((server.ram_used || 0) / server.ram_total) * 100 : null
-                                    const swapPercent = server.swap_total ? ((server.swap_used || 0) / server.swap_total) * 100 : null
-                                    const diskPercent = server.disk_total ? ((server.disk_used || 0) / server.disk_total) * 100 : null
-                                    const hasMetrics = server.status !== 'disconnected' || server.last_seen_at
-
-                                    return (
-                                        <div
-                                            key={server.id}
-                                            className="flex flex-wrap items-center gap-x-6 gap-y-2 py-3"
-                                        >
-                                            <div className="flex w-full shrink-0 items-center gap-2 sm:w-36">
-                                                <ServerStatusDot status={server.status} />
-                                                <span className="truncate text-sm font-bold">{server.name}</span>
-                                            </div>
-
-                                            {hasMetrics && server.cpu_percent !== null && server.cpu_percent !== undefined ? (
-                                                <div className="grid min-w-[240px] flex-1 grid-cols-2 gap-x-5 gap-y-3 xl:grid-cols-4">
-                                                    <SegmentedBar
-                                                        percent={server.cpu_percent}
-                                                        label="CPU"
-                                                        caption={server.cpu_cores ? `${server.cpu_cores} cores` : undefined}
-                                                    />
-                                                    <SegmentedBar
-                                                        percent={ramPercent ?? 0}
-                                                        label="RAM"
-                                                        caption={
-                                                            server.ram_used !== undefined && server.ram_used !== null
-                                                                ? `${bytesToGB(server.ram_used).toFixed(1)}/${bytesToGB(server.ram_total || 0).toFixed(1)} GB`
-                                                                : undefined
-                                                        }
-                                                    />
-                                                    <SegmentedBar
-                                                        percent={swapPercent ?? 0}
-                                                        label="Swap"
-                                                        caption={
-                                                            server.swap_total
-                                                                ? `${bytesToGB(server.swap_used || 0).toFixed(1)}/${bytesToGB(server.swap_total || 0).toFixed(1)} GB`
-                                                                : 'None'
-                                                        }
-                                                    />
-                                                    <SegmentedBar
-                                                        percent={diskPercent ?? 0}
-                                                        label="Storage"
-                                                        caption={
-                                                            server.disk_used !== undefined && server.disk_used !== null
-                                                                ? `${bytesToGB(server.disk_used).toFixed(1)}/${bytesToGB(server.disk_total || 0).toFixed(1)} GB`
-                                                                : undefined
-                                                        }
-                                                    />
-                                                </div>
-                                            ) : (
-                                                <span className="text-xs text-muted-foreground">
-                                                    {server.status === 'connecting' ? 'Waiting for first check-in...' : 'No data'}
-                                                </span>
-                                            )}
-
-                                            <Button
-                                                size="sm"
-                                                variant="outline"
-                                                className="ml-auto"
-                                                onClick={() => setServerToReboot(server.id)}
-                                            >
-                                                <RotateCcw className="h-4 w-4 mr-2" />
-                                                Reboot
-                                            </Button>
-                                        </div>
-                                    )
-                                })}
-                            </div>
-                        )}
-                    </CardContent>
-                </Card>
-            )}
-
             {/* Admin News - Only for admin role. No Card wrapper on purpose:
                 a banner image is meant to be the whole visual, not a picture
                 inside another frame - so there's nothing here but the
@@ -1364,30 +1204,6 @@ export function DashboardPage() {
                 </DialogContent>
             </Dialog>
 
-            {/* Manage Servers Dialog */}
-            <ManageServersDialog
-                isOpen={showManageServers}
-                onClose={() => setShowManageServers(false)}
-                onChanged={fetchServers}
-            />
-
-            {/* Reboot Server Confirmation */}
-            <AlertDialog open={!!serverToReboot} onOpenChange={() => serverToReboot && setServerToReboot(null)}>
-                <AlertDialogContent>
-                    <AlertDialogHeader>
-                        <AlertDialogTitle>Reboot this server?</AlertDialogTitle>
-                        <AlertDialogDescription>
-                            It will restart as soon as its agent picks up the request, usually within a few seconds. Any active connections on it will drop.
-                        </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <div className="flex justify-end gap-3">
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction onClick={handleRebootServer} className="bg-destructive">
-                            Reboot
-                        </AlertDialogAction>
-                    </div>
-                </AlertDialogContent>
-            </AlertDialog>
         </div>
         </PageLayout>
     )

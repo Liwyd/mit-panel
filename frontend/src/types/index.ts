@@ -427,3 +427,490 @@ export interface NodeNamesPanel {
     /** key is Marzban's node id, or "master"; name is '' when not renamed. */
     nodes: { key: string; marzban_name: string; name: string }[]
 }
+
+// ---------------------------------------------------------------------------
+// Infrastructure monitoring («مانیتورینگ زیرساخت»): docs/monitoring.md §4.
+// The monitoring endpoints answer with the bare payload (no success/message
+// wrapper). A missing number is `null`/absent, never zero.
+// ---------------------------------------------------------------------------
+
+export type MonServerStatus = 'online' | 'stale' | 'offline' | 'connecting'
+export type MonSeverity = 'info' | 'warning' | 'critical'
+/** Ranges the history API accepts. «زنده» is a UI mode, not an API range. */
+export type MonApiRange = '1h' | '6h' | '24h' | '7d' | '30d' | '90d'
+export type MonRange = 'live' | MonApiRange
+
+export interface MonFleetSummary {
+    total: number
+    online: number
+    offline: number
+    warning: number
+    critical: number
+    no_data: number
+    alerts: number
+    oom_24h: number
+    unhealthy_services: number
+    certs_expiring: number
+    stale?: number
+    connecting?: number
+}
+
+/** The newest sample of one server (null when it has never reported). */
+export interface MonFleetLatest {
+    ts?: string | null
+    cpu: number | null
+    cores: number | null
+    mem_used_pct: number | null
+    /** Bytes. */
+    mem_avail: number | null
+    /** Bytes. */
+    swap_used: number | null
+    disk_pct: number | null
+    /** Bytes per second (the same convention as disk_read_bps); shown as bits/s. */
+    net_rx_bps: number | null
+    net_tx_bps: number | null
+    psi_cpu10: number | null
+    load1: number | null
+    /** True when the server is not online: these numbers are not live. */
+    stale?: boolean
+    /** Optional extras: a table column is shown only when some server has a value. */
+    swap_io_ps?: number | null
+    tcp_retrans_pct?: number | null
+}
+
+export interface MonFleetAlert {
+    kind: string
+    severity: MonSeverity
+    title: string
+}
+
+export interface MonFleetServer {
+    id: number
+    name: string
+    role: string | null
+    location: string | null
+    status: MonServerStatus
+    last_seen_at: string | null
+    agent_version: string | null
+    /** The worst active alert; null when there is none (the API's "ok"). */
+    severity: MonSeverity | null
+    latest: MonFleetLatest | null
+    alerts: MonFleetAlert[]
+    services_bad: number
+    /** Days until the nearest certificate expires; null when none is known. */
+    certs_min_days: number | null
+}
+
+/** An incident that belongs to no monitored server (a Marzban node not mapped to one). */
+export interface MonNodeAlert {
+    kind: string
+    severity: MonSeverity
+    title: string
+    key?: string | null
+    text?: string | null
+}
+
+export interface MonFleet {
+    generated_at: string
+    summary: MonFleetSummary
+    servers: MonFleetServer[]
+    node_alerts?: MonNodeAlert[]
+}
+
+/** One row of mon_samples (every column nullable: NULL = unknown, not zero). */
+export interface MonSample {
+    ts: string | null
+    cpu: number | null
+    cpu_user: number | null
+    cpu_sys: number | null
+    cpu_iowait: number | null
+    cpu_steal: number | null
+    load1: number | null
+    load5: number | null
+    load15: number | null
+    psi_cpu10: number | null
+    psi_mem10: number | null
+    psi_memfull10: number | null
+    psi_io10: number | null
+    mem_total: number | null
+    mem_avail: number | null
+    swap_total: number | null
+    swap_used: number | null
+    swapin_ps: number | null
+    swapout_ps: number | null
+    oom_kills: number | null
+    disk_total: number | null
+    disk_used: number | null
+    disk_avail: number | null
+    inode_pct: number | null
+    disk_read_bps: number | null
+    disk_write_bps: number | null
+    net_rx_bps: number | null
+    net_tx_bps: number | null
+    tcp_retrans_pct: number | null
+    tcp_estab: number | null
+    tcp_timewait: number | null
+    conntrack_pct: number | null
+    net_errs: number | null
+    net_drops: number | null
+    procs_running: number | null
+    procs_blocked: number | null
+    /** From the server's state row, not the sample. */
+    cpu_cores?: number | null
+}
+
+export interface MonStaticInfo {
+    ts?: string | null
+    hostname?: string | null
+    kernel?: string | null
+    os?: string | null
+    arch?: string | null
+    cpu_model?: string | null
+    virt?: string | null
+    tcp_cc?: string | null
+    qdisc?: string | null
+    ipv4?: boolean | null
+    ipv6?: boolean | null
+    ifaces_default?: string | null
+}
+
+export interface MonContainer {
+    id: string
+    name: string
+    image?: string | null
+    state: string
+    status?: string | null
+    restart_count?: number | null
+    oom_killed?: boolean | null
+    health?: 'healthy' | 'unhealthy' | 'starting' | 'none' | string | null
+    started_at?: string | null
+    cpu_pct?: number | null
+    mem?: number | null
+    log_bytes?: number | null
+}
+
+export interface MonDocker {
+    ts?: string | null
+    available: boolean
+    containers?: MonContainer[]
+    images?: number | null
+    volumes?: number | null
+}
+
+export interface MonService {
+    name: string
+    load?: string | null
+    active: string
+    sub?: string | null
+    restarts?: number | null
+    since?: string | null
+}
+
+export interface MonCheckResult {
+    id: string
+    ok: boolean
+    ms?: number | null
+    error?: string | null
+}
+
+/** A top process. The agent never sends command lines, and none is typed here. */
+export interface MonTopProcess {
+    pid: number
+    name: string
+    cpu_pct: number | null
+    rss: number | null
+    uptime_s?: number | null
+    container?: string | null
+}
+
+export interface MonMount {
+    path: string
+    fs?: string | null
+    total: number | null
+    used: number | null
+    avail: number | null
+    inodes_total?: number | null
+    inodes_used?: number | null
+}
+
+export interface MonIface {
+    name: string
+    up?: boolean | null
+    speed_mbps?: number | null
+    mtu?: number | null
+    qdisc?: string | null
+    tcp_cc?: string | null
+}
+
+export interface MonCert {
+    server_id?: number
+    server_name?: string | null
+    domain: string
+    sans?: string[]
+    source: 'acme.sh' | 'certbot' | 'file' | string
+    path?: string | null
+    not_before?: string | null
+    not_after: string | null
+    issuer?: string | null
+    renewable: boolean
+    auto_renew: boolean
+    days_left?: number | null
+}
+
+export interface MonEvent {
+    id: number
+    server_id: number | null
+    server_name?: string | null
+    kind: string
+    key?: string | null
+    severity: MonSeverity
+    title: string
+    detail?: Record<string, unknown> | string | null
+    started_at: string
+    updated_at?: string | null
+    resolved_at: string | null
+    acked_at: string | null
+    acked_by?: string | null
+}
+
+/** One evidence line of an insight: a label and the figure it rests on. */
+export interface MonEvidence {
+    label: string
+    value: string
+}
+
+/** A finding of the analysis layer, with the numbers that back it (GET /servers/{id}/insights). */
+export interface MonInsight {
+    kind: string
+    severity: 'info' | 'warning'
+    title_fa: string
+    detail_fa: string
+    evidence: MonEvidence[]
+    /** The window the evidence covers: "24h" or "7d". */
+    window: string
+}
+
+export interface MonInsights {
+    window: string
+    from: string
+    to: string
+    /** Share (0-1) of the window that has data. */
+    coverage: number
+    /** Set when less than half of the window has data: the only insight is that. */
+    insufficient?: boolean
+    insights: MonInsight[]
+}
+
+export interface MonCheckConfig {
+    id: string
+    type: 'tcp' | 'http'
+    target: string
+    timeout_ms: number
+}
+
+/** Alert-rule overrides: {rule: {parameter: number | boolean}}. */
+export type MonRuleValues = Record<string, Record<string, number | boolean>>
+
+export interface MonServerConfig {
+    role: string
+    location: string
+    services: string[]
+    checks: MonCheckConfig[]
+    cert_paths: string[]
+    /** Empty = every interface. */
+    ifaces: string[]
+    overrides: MonRuleValues
+    /** "<panel id>:<node id>" or just "<node id>". */
+    marzban_node_ids: string[]
+    version: number
+}
+
+/** The body of PUT /servers/{id}/config: any subset of the editable fields. */
+export type MonServerConfigInput = Partial<Omit<MonServerConfig, 'version'>>
+
+/** GET /servers/{id} as the API sends it. */
+export interface MonServerDetailWire {
+    id: number
+    name: string
+    status: MonServerStatus
+    severity?: string | null
+    last_seen_at: string | null
+    agent: {
+        version: string | null
+        boot_id: string | null
+        capabilities: string[]
+        interval_s: number | null
+        clock_skew_s: number | null
+    }
+    latest: MonFleetLatest | null
+    sample: MonSample | null
+    static: MonStaticInfo | null
+    docker: MonDocker | null
+    services: { ts?: string | null; services: MonService[] } | null
+    checks: { ts?: string | null; checks: MonCheckResult[] } | null
+    top: { ts?: string | null; processes: MonTopProcess[] } | null
+    certs: MonCert[]
+    config: MonServerConfig
+    events: MonEvent[]
+}
+
+/** The server page's model: the wire shape flattened for the tabs. */
+export interface MonServerDetail {
+    id: number
+    name: string
+    role: string | null
+    location: string | null
+    status: MonServerStatus
+    last_seen_at: string | null
+    agent_version: string | null
+    capabilities: string[]
+    boot_id: string | null
+    interval_s: number | null
+    /** Agent clock minus panel clock, seconds. */
+    clock_skew_s: number | null
+    /** The newest full sample, plus the core count from the state row. */
+    latest: MonSample | null
+    static: MonStaticInfo | null
+    docker: MonDocker | null
+    services: MonService[]
+    checks: MonCheckResult[]
+    top: { processes: MonTopProcess[]; ts?: string | null } | null
+    certs: MonCert[]
+    config: MonServerConfig
+    /** Active (unresolved) events. */
+    events: MonEvent[]
+}
+
+/** [timestamp, avg, min, max]; the timestamp is an ISO string (or epoch seconds). */
+export type MonHistoryPoint = [number | string, number | null, number | null, number | null]
+
+export interface MonHistorySeries {
+    server_id: number
+    metric: string
+    kind?: 'avg' | 'sum'
+    points: MonHistoryPoint[]
+}
+
+export interface MonHistory {
+    range?: string
+    /** Seconds per point (after any coarsening to stay within 2000 points). */
+    res: number
+    source?: 'raw' | 'rollup'
+    from: number | string
+    to: number | string
+    series: MonHistorySeries[]
+}
+
+export interface MonTrafficDay {
+    /** UTC day, yyyy-mm-dd. */
+    day: string
+    rx: number
+    tx: number
+}
+
+export interface MonTraffic {
+    range?: string
+    from?: string
+    to?: string
+    tz?: string
+    servers: { server_id: number; days: MonTrafficDay[]; rx_total?: number; tx_total?: number }[]
+}
+
+export interface MonProcessAgg {
+    name: string
+    container?: string | null
+    avg_cpu: number | null
+    max_cpu: number | null
+    max_rss: number | null
+    avg_rss?: number | null
+    samples?: number | null
+}
+
+export interface MonProcesses {
+    range?: string
+    processes: MonProcessAgg[]
+}
+
+export interface MonEventFilters {
+    server_id?: number | null
+    severity?: MonSeverity | null
+    kind?: string | null
+    status?: 'active' | 'resolved' | 'all'
+    from?: string | null
+    to?: string | null
+    limit?: number
+}
+
+export interface MonSettings {
+    interval_s: number
+    top_interval_s: number
+    docker_interval_s: number
+    notify: {
+        enabled: boolean
+        severities: MonSeverity[]
+        cooldown_min: number
+        recovery: boolean
+    }
+    retention: {
+        raw_hours: number
+        m1_days: number
+        m5_days: number
+        h1_days: number
+        procs_days: number
+        events_days: number
+        commands_days: number
+    }
+    /** {alert kind: {parameter: default}}; a parameter is a number or `enabled`. */
+    rules: MonRuleValues
+}
+
+/** PUT /settings takes any subset of the settings. */
+export interface MonSettingsInput {
+    interval_s?: number
+    top_interval_s?: number
+    docker_interval_s?: number
+    notify?: Partial<MonSettings['notify']>
+    retention?: Partial<MonSettings['retention']>
+    rules?: MonRuleValues
+}
+
+export interface MonSilence {
+    id: number
+    server_id: number | null
+    kind: string | null
+    starts_at: string
+    ends_at: string
+    reason: string | null
+    created_by?: string | null
+}
+
+export interface MonSilenceInput {
+    server_id: number | null
+    kind: string | null
+    minutes: number
+    reason: string
+}
+
+export type MonCommandStatus = 'pending' | 'delivered' | 'ok' | 'failed' | 'rejected' | 'expired'
+
+export interface MonCommand {
+    id: number
+    server_id: number
+    type: 'reboot' | 'cert_renew' | string
+    args?: Record<string, unknown> | null
+    requested_by?: string | null
+    requested_at: string
+    delivered_at?: string | null
+    finished_at?: string | null
+    status: MonCommandStatus
+    exit_code?: number | null
+    output?: string | null
+    error?: string | null
+}
+
+export interface MonStorage {
+    tables?: { table: string; rows: number; bytes: number | null }[]
+    db_bytes?: number | null
+    wal_bytes?: number | null
+    retention?: Record<string, number>
+}

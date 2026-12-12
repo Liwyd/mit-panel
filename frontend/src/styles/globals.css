@@ -231,6 +231,13 @@
         --pf-o3-ink: #ffffff;
         --pf-o4-ink: #ffffff;
         --pf-o5-ink: #ffffff;
+        /* The monitoring page needs up to eight series on one chart: slots
+           4-8 continue the categorical palette after --pf-s1..3. */
+        --mon-c4: #7c3aed;
+        --mon-c5: #0891b2;
+        --mon-c6: #be123c;
+        --mon-c7: #a16207;
+        --mon-c8: #64748b;
         line-height: 1.7;
         letter-spacing: 0;
     }
@@ -250,6 +257,11 @@
         --pf-o3-ink: #ffffff;
         --pf-o4-ink: #0b0b0b;
         --pf-o5-ink: #0b0b0b;
+        --mon-c4: #a78bfa;
+        --mon-c5: #22d3ee;
+        --mon-c6: #fb7185;
+        --mon-c7: #eab308;
+        --mon-c8: #94a3b8;
     }
 
     .profit-page h1,

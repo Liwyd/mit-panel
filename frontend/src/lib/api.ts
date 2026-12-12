@@ -16,6 +16,27 @@ import {
     AnalyticsNodePeriod,
     NodeNamesPanel,
 } from '@/types'
+import type {
+    MonApiRange,
+    MonCert,
+    MonCommand,
+    MonEvent,
+    MonEventFilters,
+    MonFleet,
+    MonHistory,
+    MonInsights,
+    MonProcesses,
+    MonServerConfig,
+    MonServerConfigInput,
+    MonServerDetail,
+    MonServerDetailWire,
+    MonSettings,
+    MonSettingsInput,
+    MonSilence,
+    MonSilenceInput,
+    MonStorage,
+    MonTraffic,
+} from '@/types'
 
 
 const api = getApiClient()
@@ -601,6 +622,221 @@ export const serverAPI = {
             throw new Error(response.data.message || 'Failed to reorder servers')
         }
     },
+}
+
+// ---------------------------------------------------------------------------
+// Infrastructure monitoring (docs/monitoring.md §4), all superadmin-only.
+// ---------------------------------------------------------------------------
+
+/**
+ * Identical GETs that are in flight at the same moment share one request: the
+ * page, a card's sparkline and a tab can all ask for the same series at once.
+ * A write clears the map so a read made after it never joins an older one.
+ */
+const inflightGets = new Map<string, Promise<unknown>>()
+
+function queryKey(params: Record<string, unknown>): string {
+    return Object.keys(params)
+        .sort()
+        .map((k) => `${k}=${String(params[k])}`)
+        .join('&')
+}
+
+/** Drops empty values and joins lists with commas, as the endpoints expect. */
+function cleanParams(params: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(params)) {
+        if (value === undefined || value === null || value === '') continue
+        out[key] = Array.isArray(value) ? value.join(',') : value
+    }
+    return out
+}
+
+/**
+ * The monitoring endpoints answer with the bare payload; a `{success, message,
+ * data}` envelope (the rest of the panel's API) is unwrapped too.
+ */
+function unwrap<T>(body: unknown, what: string): T {
+    if (body && typeof body === 'object' && 'success' in body && 'message' in body) {
+        const envelope = body as ResponseModel<T>
+        if (!envelope.success) throw new Error(envelope.message || `Failed to ${what}`)
+        return envelope.data as T
+    }
+    return body as T
+}
+
+function monGet<T>(url: string, what: string, params: Record<string, unknown> = {}): Promise<T> {
+    const clean = cleanParams(params)
+    const key = `${url}?${queryKey(clean)}`
+    const shared = inflightGets.get(key)
+    if (shared) return shared as Promise<T>
+    const request = api
+        .get<unknown>(url, { params: clean })
+        .then((response) => unwrap<T>(response.data, what))
+        .finally(() => {
+            inflightGets.delete(key)
+        })
+    inflightGets.set(key, request)
+    return request
+}
+
+async function monWrite<T>(
+    method: 'post' | 'put' | 'delete',
+    url: string,
+    what: string,
+    body?: unknown
+): Promise<T> {
+    inflightGets.clear()
+    const response = await api.request<unknown>({ method, url, data: body })
+    return unwrap<T>(response.data, what)
+}
+
+/** Lists arrive bare or wrapped in an object; both read the same. */
+function listOf<T>(data: unknown, ...keys: string[]): T[] {
+    if (Array.isArray(data)) return data as T[]
+    if (data && typeof data === 'object') {
+        for (const key of keys) {
+            const value = (data as Record<string, unknown>)[key]
+            if (Array.isArray(value)) return value as T[]
+        }
+    }
+    return []
+}
+
+/** The API's "ok" severity means no alert: the page reads it as null. */
+function normalizeFleet(raw: MonFleet): MonFleet {
+    return {
+        ...raw,
+        servers: (raw.servers ?? []).map((server) => ({
+            ...server,
+            role: server.role || null,
+            location: server.location || null,
+            severity: (server.severity as string | null) === 'ok' ? null : server.severity ?? null,
+            alerts: server.alerts ?? [],
+        })),
+    }
+}
+
+/** The wire detail flattened into the model the server page works with. */
+function normalizeDetail(raw: MonServerDetailWire): MonServerDetail {
+    const agent = raw.agent ?? { version: null, boot_id: null, capabilities: [], interval_s: null, clock_skew_s: null }
+    return {
+        id: raw.id,
+        name: raw.name,
+        role: raw.config?.role || null,
+        location: raw.config?.location || null,
+        status: raw.status,
+        last_seen_at: raw.last_seen_at,
+        agent_version: agent.version ?? null,
+        capabilities: agent.capabilities ?? [],
+        boot_id: agent.boot_id ?? null,
+        interval_s: agent.interval_s ?? null,
+        clock_skew_s: agent.clock_skew_s ?? null,
+        latest: raw.sample ? { ...raw.sample, cpu_cores: raw.latest?.cores ?? null } : null,
+        static: raw.static ?? null,
+        docker: raw.docker ?? null,
+        services: raw.services?.services ?? [],
+        checks: raw.checks?.checks ?? [],
+        top: raw.top ?? null,
+        certs: raw.certs ?? [],
+        config: raw.config,
+        events: raw.events ?? [],
+    }
+}
+
+export const monitoringAPI = {
+    fleet: async () => normalizeFleet(await monGet<MonFleet>('/superadmin/monitoring/fleet', 'load the fleet')),
+
+    server: async (serverId: number) =>
+        normalizeDetail(
+            await monGet<MonServerDetailWire>(`/superadmin/monitoring/servers/${serverId}`, 'load the server')
+        ),
+
+    insights: (serverId: number, window: '24h' | '7d') =>
+        monGet<MonInsights>(`/superadmin/monitoring/servers/${serverId}/insights`, 'load the insights', { window }),
+
+    history: (serverIds: number[], metrics: string[], range: MonApiRange) =>
+        monGet<MonHistory>('/superadmin/monitoring/history', 'load the history', {
+            server_ids: serverIds,
+            metrics,
+            range,
+        }),
+
+    traffic: (range: '24h' | '7d' | '30d', serverIds?: number[]) =>
+        monGet<MonTraffic>('/superadmin/monitoring/traffic', 'load the traffic', { range, server_ids: serverIds }),
+
+    processes: (serverId: number, range: '24h' = '24h') =>
+        monGet<MonProcesses>(`/superadmin/monitoring/processes/${serverId}`, 'load the processes', { range }),
+
+    events: async (filters: MonEventFilters = {}): Promise<MonEvent[]> =>
+        listOf<MonEvent>(
+            await monGet<unknown>('/superadmin/monitoring/events', 'load the events', {
+                server_id: filters.server_id,
+                severity: filters.severity,
+                kind: filters.kind,
+                status: filters.status,
+                from: filters.from,
+                to: filters.to,
+                limit: filters.limit ?? 200,
+            }),
+            'events',
+            'items'
+        ),
+
+    ackEvent: (eventId: number) =>
+        monWrite<MonEvent>('post', `/superadmin/monitoring/events/${eventId}/ack`, 'acknowledge the event'),
+
+    getSettings: () => monGet<MonSettings>('/superadmin/monitoring/settings', 'load the settings'),
+
+    /** Partial: only what is sent changes. Returns the full settings. */
+    putSettings: (patch: MonSettingsInput) =>
+        monWrite<MonSettings>('put', '/superadmin/monitoring/settings', 'save the settings', patch),
+
+    getConfig: (serverId: number) =>
+        monGet<MonServerConfig>(`/superadmin/monitoring/servers/${serverId}/config`, 'load the server config'),
+
+    /** Partial: only the fields sent change. Returns the stored config. */
+    putConfig: (serverId: number, config: MonServerConfigInput) =>
+        monWrite<MonServerConfig>(
+            'put',
+            `/superadmin/monitoring/servers/${serverId}/config`,
+            'save the server config',
+            config
+        ),
+
+    silences: async (): Promise<MonSilence[]> =>
+        listOf<MonSilence>(
+            await monGet<unknown>('/superadmin/monitoring/silences', 'load the silences'),
+            'silences',
+            'items'
+        ),
+
+    createSilence: (input: MonSilenceInput) =>
+        monWrite<MonSilence>('post', '/superadmin/monitoring/silences', 'create the silence', input),
+
+    deleteSilence: (silenceId: number) =>
+        monWrite<unknown>('delete', `/superadmin/monitoring/silences/${silenceId}`, 'delete the silence'),
+
+    certs: async (): Promise<MonCert[]> =>
+        listOf<MonCert>(await monGet<unknown>('/superadmin/monitoring/certs', 'load the certificates'), 'certs', 'items'),
+
+    /** 409 when a command is already pending for that server; 400 for an unknown or non-renewable domain. */
+    renewCert: (serverId: number, domain: string, force: boolean) =>
+        monWrite<{ id: number; status: string }>(
+            'post',
+            `/superadmin/monitoring/servers/${serverId}/certs/renew`,
+            'queue the renewal',
+            { domain, force }
+        ),
+
+    commands: async (serverId?: number): Promise<MonCommand[]> =>
+        listOf<MonCommand>(
+            await monGet<unknown>('/superadmin/monitoring/commands', 'load the commands', { server_id: serverId }),
+            'commands',
+            'items'
+        ),
+
+    storage: () => monGet<MonStorage>('/superadmin/monitoring/storage', 'load the storage figures'),
 }
 
 // Profit page (superadmin)

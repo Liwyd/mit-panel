@@ -17,6 +17,7 @@ import {
     Lock,
     Calculator,
     HeartPulse,
+    Activity,
 } from 'lucide-react'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { logout, getUserRole } from '@/lib/auth'
@@ -48,6 +49,12 @@ const navigationItems = [
         label: 'تحلیل مشتریان',
         href: '/customers',
         icon: HeartPulse,
+        roles: ['superadmin'],
+    },
+    {
+        label: 'مانیتورینگ زیرساخت',
+        href: '/monitoring',
+        icon: Activity,
         roles: ['superadmin'],
     },
     {
@@ -157,7 +164,9 @@ export function Sidebar({ onItemClick }: SidebarProps) {
             <nav className="flex-1 space-y-2 p-4">
                 {filteredItems.map((item) => {
                     const Icon = item.icon
-                    const isActive = location.pathname === item.href
+                    const isActive =
+                        location.pathname === item.href ||
+                        (item.href !== '/' && location.pathname.startsWith(`${item.href}/`))
 
                     return (
                         <Button
