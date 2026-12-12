@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -41,12 +42,19 @@ func TestCommandWhitelistRejectsEverythingElse(t *testing.T) {
 		atomic.AddInt32(&execCalls, 1)
 		return nil, 0, false, nil
 	}
-	types := []string{"shell", "exec", "update", "restart_service", "REBOOT", "Cert_Renew", "cert_renew ", "", "rm -rf /", "docker_restart"}
+	types := []string{"shell", "exec", "update", "restart_service", "REBOOT", "Cert_Renew", "cert_renew ", "", "rm -rf /", "docker_restart",
+		"CERT_REMOVE", "Cert_Remove", "cert_remove ", "cert_delete", "cert_revoke", "acme_remove"}
 	var cmds []command
 	for i, ty := range types {
 		cmds = append(cmds, cmd(int64(i+1), ty, `{"cmd":"id; rm -rf /","domain":"example.com"}`))
 	}
-	a.handleCommands(context.Background(), cmds)
+	for i := 0; i < len(cmds); i += maxCommandsPerRsp { // a response carries at most maxCommandsPerRsp
+		end := i + maxCommandsPerRsp
+		if end > len(cmds) {
+			end = len(cmds)
+		}
+		a.handleCommands(context.Background(), cmds[i:end])
+	}
 	a.wg.Wait()
 	rs := a.results.peek()
 	if len(rs) != len(types) {
@@ -363,6 +371,320 @@ func TestCertRenewOutputIsRedactedAndBounded(t *testing.T) {
 	}
 	if !strings.HasSuffix(strings.TrimSpace(r.Output), "Renew success") {
 		t.Errorf("the tail of the output must be kept: ...%q", r.Output[len(r.Output)-60:])
+	}
+}
+
+// ---- cert_remove --------------------------------------------------------------
+
+type removeEnv struct {
+	a     *agent
+	f     *certFixture
+	calls [][]string
+	envs  [][]string
+	mu    sync.Mutex
+	// behaviour of the fake acme.sh
+	out  string
+	code int
+	err  error
+	// renew bookkeeping, to prove the two commands never overlap
+	inFlight int32
+	maxFlite int32
+}
+
+// setupRemove has an ECC acme.sh domain, an RSA one, a certbot one and a file one.
+func setupRemove(t *testing.T) *removeEnv {
+	t.Helper()
+	f := useCertFixture(t, true)
+	f.installAcmeScript(t)
+	now := time.Now()
+	mk := func(d string) []byte {
+		return makeCertPEM(t, d, []string{d}, "Let's Encrypt", now.Add(-80*24*time.Hour), now.Add(10*24*time.Hour))
+	}
+	f.writeAcme(t, "example.com_ecc", mk("example.com"), true)
+	f.writeAcme(t, "rsa.example.com", mk("rsa.example.com"), false)
+	writeFile(t, filepath.Join(f.live, "le.example.com", "fullchain.pem"), string(mk("le.example.com")))
+	custom := filepath.Join(f.dir, "custom.pem")
+	writeFile(t, custom, string(mk("file.example.com")))
+	writeFile(t, f.cronRoot, "17 3 * * * /root/.acme.sh/acme.sh --cron --home /root/.acme.sh\n")
+
+	e := &removeEnv{f: f, out: "[Sat Dec 12] example.com has been removed. The key and cert files are in /root/.acme.sh/example.com_ecc\n[Sat Dec 12] You can remove them by yourself.\n"}
+	e.a = newTestAgent(t, "http://127.0.0.1:1")
+	e.a.certs.scan([]string{custom})
+	e.a.exec = func(ctx context.Context, name string, args, env []string) ([]byte, int, bool, error) {
+		n := atomic.AddInt32(&e.inFlight, 1)
+		for {
+			m := atomic.LoadInt32(&e.maxFlite)
+			if n <= m || atomic.CompareAndSwapInt32(&e.maxFlite, m, n) {
+				break
+			}
+		}
+		defer atomic.AddInt32(&e.inFlight, -1)
+		e.mu.Lock()
+		e.calls = append(e.calls, append([]string{name}, args...))
+		e.envs = append(e.envs, env)
+		e.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		if e.err != nil {
+			if errors.Is(e.err, context.DeadlineExceeded) {
+				<-ctx.Done()
+				return []byte("partial output"), -1, false, ctx.Err()
+			}
+			return nil, -1, false, e.err
+		}
+		// What the real thing does on success: rename <domain>.conf, nothing else.
+		if e.code == 0 && len(args) > 2 && args[0] == "--remove" {
+			dir := args[2]
+			for _, a := range args {
+				if a == "--ecc" {
+					dir += "_ecc"
+				}
+			}
+			conf := filepath.Join(f.acmeHome, dir, args[2]+".conf")
+			if err := os.Rename(conf, conf+".removed"); err != nil {
+				return []byte(err.Error()), 1, false, nil
+			}
+		}
+		return []byte(e.out), e.code, false, nil
+	}
+	return e
+}
+
+func (e *removeEnv) run(t *testing.T, id int64, args string) *cmdResult {
+	t.Helper()
+	e.a.handleCommands(context.Background(), []command{cmd(id, "cert_remove", args)})
+	e.a.wg.Wait()
+	r := resultByID(e.a.results.peek(), id)
+	if r == nil {
+		t.Fatalf("no result for %d", id)
+	}
+	return r
+}
+
+func TestCertRemoveIsWhitelistedAndAdvertised(t *testing.T) {
+	e := setupRemove(t)
+	r := e.run(t, 1, `{"domain":"unknown.example.com"}`)
+	if r.Status != "rejected" || strings.Contains(*r.Error, "command type not allowed") {
+		t.Fatalf("cert_remove must be a known type: %+v", r)
+	}
+	found := false
+	for _, c := range detectCapabilities() {
+		found = found || c == "cert_remove"
+	}
+	if !found {
+		t.Errorf("capabilities = %v", detectCapabilities())
+	}
+}
+
+func TestCertRemoveEccArgvResultAndRescan(t *testing.T) {
+	e := setupRemove(t)
+	home := e.f.acmeHome
+	r := e.run(t, 31, `{"domain":"example.com"}`)
+	if r.Status != "ok" || r.Error != nil || r.ExitCode == nil || *r.ExitCode != 0 || !strings.Contains(r.Output, "You can remove them by yourself") {
+		t.Fatalf("%+v", r)
+	}
+	want := []string{filepath.Join(home, "acme.sh"), "--remove", "-d", "example.com", "--ecc", "--home", home}
+	if len(e.calls) != 1 || strings.Join(e.calls[0], " ") != strings.Join(want, " ") {
+		t.Fatalf("argv = %v, want %v", e.calls, want)
+	}
+	if env := strings.Join(e.envs[0], "\n"); !strings.Contains(env, "LE_WORKING_DIR="+home) || !strings.Contains(env, "HOME="+filepath.Dir(home)) {
+		t.Errorf("acme.sh env: %v", e.envs[0])
+	}
+
+	// the re-scan is queued for the next beat: the domain is listed, but no longer renewable
+	s := e.a.slow.take()
+	if !s.certsSet {
+		t.Fatal("certs were not re-scanned")
+	}
+	by := map[string]certInfo{}
+	for _, c := range s.certs {
+		by[c.Domain] = c
+	}
+	if c, ok := by["example.com"]; !ok || c.Renewable || c.AutoRenew || c.Source != "acme.sh" {
+		t.Errorf("example.com after removal: %+v ok=%v", c, ok)
+	}
+	if c := by["rsa.example.com"]; !c.Renewable || !c.AutoRenew {
+		t.Errorf("another domain must be untouched: %+v", c)
+	}
+
+	// no file was deleted: certificate and key are still there, only the conf was renamed
+	dir := filepath.Join(home, "example.com_ecc")
+	for _, name := range []string{"fullchain.cer", "example.com.key", "example.com.conf.removed"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// asking again is refused without running anything: it is already out of renewal
+	e.calls = nil
+	r = e.run(t, 32, `{"domain":"example.com"}`)
+	if r.Status != "rejected" || !strings.Contains(*r.Error, "already removed") || len(e.calls) != 0 {
+		t.Errorf("second remove: %+v calls=%v", r, e.calls)
+	}
+}
+
+func TestCertRemoveNonEccArgv(t *testing.T) {
+	e := setupRemove(t)
+	home := e.f.acmeHome
+	r := e.run(t, 1, `{"domain":"rsa.example.com"}`)
+	if r.Status != "ok" {
+		t.Fatalf("%+v", r)
+	}
+	want := []string{filepath.Join(home, "acme.sh"), "--remove", "-d", "rsa.example.com", "--home", home}
+	if strings.Join(e.calls[0], " ") != strings.Join(want, " ") {
+		t.Fatalf("argv = %v, want %v", e.calls[0], want)
+	}
+	for _, a := range e.calls[0] {
+		if a == "--ecc" || a == "--force" {
+			t.Errorf("unexpected flag %q in %v", a, e.calls[0])
+		}
+	}
+}
+
+func TestCertRemoveStatusRules(t *testing.T) {
+	e := setupRemove(t)
+	e.code, e.out = 1, "[..] example.com is not an issued domain, skipping.\n"
+	r := e.run(t, 1, `{"domain":"example.com"}`)
+	if r.Status != "failed" || r.Error == nil || *r.Error != "remove exited with code 1" || *r.ExitCode != 1 || !strings.Contains(r.Output, "not an issued domain") {
+		t.Errorf("exit 1: %+v", r)
+	}
+	// a failed remove leaves the domain renewable
+	if rec, _ := e.a.certs.find("example.com"); !rec.Renewable {
+		t.Error("nothing changed on disk, the domain must still be renewable")
+	}
+	e.err = errors.New("fork/exec: permission denied")
+	r = e.run(t, 2, `{"domain":"example.com"}`)
+	if r.Status != "failed" || r.ExitCode != nil || !strings.Contains(*r.Error, "permission denied") {
+		t.Errorf("start failure: %+v", r)
+	}
+}
+
+func TestCertRemoveTimeout(t *testing.T) {
+	e := setupRemove(t)
+	if removeTimeout != 60*time.Second {
+		t.Fatalf("remove timeout = %v, want 60 s", removeTimeout)
+	}
+	old := removeTimeout
+	removeTimeout = 80 * time.Millisecond
+	defer func() { removeTimeout = old }()
+	e.err = context.DeadlineExceeded
+	r := e.run(t, 1, `{"domain":"example.com"}`)
+	if r.Status != "failed" || r.Error == nil || !strings.Contains(*r.Error, "timed out") || !strings.Contains(r.Output, "partial output") {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestCertRemoveRejections(t *testing.T) {
+	e := setupRemove(t)
+	cases := map[string]string{
+		`{"domain":"unknown.example.com"}`: "not in the agent's latest certificate scan",
+		`{"domain":"le.example.com"}`:      "certbot certificates are not removed by the agent (certbot delete would delete files nginx may use)",
+		`{"domain":"file.example.com"}`:    "source file",
+		`{"domain":"example.com; reboot"}`: "invalid domain",
+		`{"domain":"$(id)"}`:               "invalid domain",
+		`{"domain":"-d"}`:                  "invalid domain",
+		`{"domain":""}`:                    "invalid domain",
+		`{}`:                               "invalid domain",
+		`not json`:                         "invalid arguments",
+		`{"domain":"` + strings.Repeat("a", 300) + `"}`: "invalid domain",
+	}
+	id := int64(100)
+	for args, wantErr := range cases {
+		id++
+		r := e.run(t, id, args)
+		if r.Status != "rejected" || r.Error == nil || !strings.Contains(*r.Error, wantErr) || r.ExitCode != nil {
+			t.Errorf("%s => %+v, want rejected/%q", args, r, wantErr)
+		}
+	}
+
+	// the acme.sh script is gone: still listed, but the agent has nothing to run
+	if err := os.Remove(filepath.Join(e.f.acmeHome, "acme.sh")); err != nil {
+		t.Fatal(err)
+	}
+	e.a.certs.scan(nil)
+	r := e.run(t, 300, `{"domain":"example.com"}`)
+	if r.Status != "rejected" || !strings.Contains(*r.Error, "acme.sh script is not present") {
+		t.Errorf("no script: %+v", r)
+	}
+	// a stale record is judged against the latest scan, not remembered
+	if err := os.RemoveAll(filepath.Join(e.f.acmeHome, "rsa.example.com")); err != nil {
+		t.Fatal(err)
+	}
+	e.a.certs.scan(nil)
+	r = e.run(t, 301, `{"domain":"rsa.example.com"}`)
+	if r.Status != "rejected" || !strings.Contains(*r.Error, "not in the agent's latest certificate scan") {
+		t.Errorf("vanished: %+v", r)
+	}
+	if len(e.calls) != 0 {
+		t.Fatalf("nothing may run for rejected commands: %v", e.calls)
+	}
+}
+
+func TestCertRemoveWorksOnACertbotAndAcmeDomain(t *testing.T) {
+	// The same name from certbot and acme.sh: remove acts on the acme.sh one only.
+	e := setupRemove(t)
+	now := time.Now()
+	writeFile(t, filepath.Join(e.f.live, "example.com", "fullchain.pem"),
+		string(makeCertPEM(t, "example.com", []string{"example.com"}, "LE", now, now.Add(60*24*time.Hour))))
+	e.a.certs.scan(nil)
+	if r := e.run(t, 1, `{"domain":"example.com"}`); r.Status != "ok" {
+		t.Fatalf("%+v", r)
+	}
+	if got := e.calls[0][1]; got != "--remove" || e.calls[0][0] != filepath.Join(e.f.acmeHome, "acme.sh") {
+		t.Errorf("argv = %v", e.calls[0])
+	}
+}
+
+func TestCertRemoveDedupeAndSerialisation(t *testing.T) {
+	e := setupRemove(t)
+	// redelivery of an id that already ran never executes again
+	e.a.handleCommands(context.Background(), []command{cmd(7, "cert_remove", `{"domain":"rsa.example.com"}`)})
+	e.a.wg.Wait()
+	e.a.handleCommands(context.Background(), []command{
+		cmd(7, "cert_remove", `{"domain":"rsa.example.com"}`),
+		cmd(7, "cert_remove", `{"domain":"rsa.example.com"}`),
+	})
+	e.a.wg.Wait()
+	if len(e.calls) != 1 || len(e.a.results.peek()) != 1 {
+		t.Fatalf("id 7 ran %d times, %d results", len(e.calls), len(e.a.results.peek()))
+	}
+	// the id is shared with every other type: a cert_renew reusing it is not run either
+	e.a.handleCommands(context.Background(), []command{cmd(7, "cert_renew", `{"domain":"example.com"}`)})
+	e.a.wg.Wait()
+	if len(e.calls) != 1 {
+		t.Errorf("a repeated id must not run as another command: %v", e.calls)
+	}
+
+	// remove and renew share one mutex: never two acme.sh runs at once
+	e.a.handleCommands(context.Background(), []command{
+		cmd(10, "cert_remove", `{"domain":"example.com"}`),
+		cmd(11, "cert_renew", `{"domain":"rsa.example.com"}`),
+		cmd(12, "cert_remove", `{"domain":"unknown.example.com"}`),
+		cmd(13, "cert_renew", `{"domain":"example.com"}`),
+	})
+	e.a.wg.Wait()
+	if m := atomic.LoadInt32(&e.maxFlite); m != 1 {
+		t.Errorf("acme.sh runs overlapped: max in flight %d", m)
+	}
+	for _, id := range []int64{10, 11, 12, 13} {
+		if resultByID(e.a.results.peek(), id) == nil {
+			t.Errorf("no result for %d", id)
+		}
+	}
+}
+
+func TestCertRemoveOutputIsRedacted(t *testing.T) {
+	e := setupRemove(t)
+	e.out = "CF_Key=0123456789abcdef0123456789abcdef\ntoken: abc\nexample.com has been removed.\n"
+	r := e.run(t, 1, `{"domain":"example.com"}`)
+	if r.Status != "ok" {
+		t.Fatalf("%+v", r)
+	}
+	for _, leak := range []string{"0123456789abcdef", "token: abc"} {
+		if strings.Contains(r.Output, leak) {
+			t.Errorf("leaked %q in %q", leak, r.Output)
+		}
+	}
+	if !strings.Contains(r.Output, "has been removed") {
+		t.Errorf("output = %q", r.Output)
 	}
 }
 

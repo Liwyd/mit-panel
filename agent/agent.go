@@ -376,7 +376,7 @@ func detectCapabilities() []string {
 	if _, err := lookPath("systemctl"); err == nil {
 		caps = append(caps, "systemd")
 	}
-	return append(caps, "certs", "cert_renew", "reboot")
+	return append(caps, "certs", "cert_renew", "cert_remove", "reboot")
 }
 
 // ---- payload ----------------------------------------------------------------

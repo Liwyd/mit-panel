@@ -585,7 +585,7 @@ func TestPayloadMatchesContract(t *testing.T) {
 	}
 	// field types spot checks
 	ag := m["agent"].(map[string]interface{})
-	if ag["version"] != "2.0.0" || ag["boot_id"] != "abcd-1234" || ag["uptime_s"].(float64) != 12345 {
+	if ag["version"] != "2.1.0" || ag["boot_id"] != "abcd-1234" || ag["uptime_s"].(float64) != 12345 {
 		t.Errorf("agent = %v", ag)
 	}
 	if m["v"].(float64) != 2 {

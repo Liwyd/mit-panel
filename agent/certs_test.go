@@ -58,7 +58,21 @@ func (f *certFixture) writeAcme(t *testing.T, name string, certPEM []byte, fullc
 	writeFile(t, p, string(certPEM))
 	// an acme.sh domain dir also holds the private key: it must never be touched
 	writeFile(t, filepath.Join(f.acmeHome, name, domain+".key"), "-----BEGIN EC PRIVATE KEY-----\nSECRETKEYMATERIAL\n-----END EC PRIVATE KEY-----\n")
+	// ... and the <domain>.conf acme.sh renews from (it can carry hook settings).
+	writeFile(t, filepath.Join(f.acmeHome, name, domain+".conf"),
+		"Le_Domain='"+domain+"'\nLe_Alt='no'\nLe_PostHook='systemctl reload nginx # SECRETCONFMATERIAL'\n")
 	return p
+}
+
+// removeAcme does what `acme.sh --remove` does: <domain>.conf is renamed to
+// <domain>.conf.removed; the certificate and key files stay.
+func (f *certFixture) removeAcme(t *testing.T, name string) {
+	t.Helper()
+	domain := strings.TrimSuffix(name, "_ecc")
+	conf := filepath.Join(f.acmeHome, name, domain+".conf")
+	if err := os.Rename(conf, conf+".removed"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (f *certFixture) installAcmeScript(t *testing.T) {
@@ -148,6 +162,63 @@ func TestCertScanLayouts(t *testing.T) {
 	}
 	if _, ok := m.find("nope.example.com"); ok {
 		t.Error("unknown domain")
+	}
+}
+
+func TestCertScanAfterAcmeRemove(t *testing.T) {
+	f := useCertFixture(t, true)
+	now := time.Now()
+	f.installAcmeScript(t)
+	writeFile(t, f.cronRoot, "17 3 * * * /root/.acme.sh/acme.sh --cron --home /root/.acme.sh\n")
+	for _, d := range []string{"keep.example.com", "gone.example.com", "noconf.example.com", "blank.example.com", "nodomain.example.com"} {
+		f.writeAcme(t, d+"_ecc", makeCertPEM(t, d, []string{d}, "LE", now, now.Add(30*24*time.Hour)), true)
+	}
+	m := &certManager{}
+	by := func() map[string]certInfo {
+		out := map[string]certInfo{}
+		for _, c := range m.scan(nil) {
+			out[c.Domain] = c
+		}
+		return out
+	}
+	for d, c := range by() {
+		if !c.Renewable || !c.AutoRenew {
+			t.Fatalf("%s before removal: %+v", d, c)
+		}
+	}
+
+	// what acme.sh --remove does: rename the conf away, keep every other file
+	f.removeAcme(t, "gone.example.com_ecc")
+	// robustness: a conf that was deleted outright, an empty one, one without Le_Domain
+	if err := os.Remove(filepath.Join(f.acmeHome, "noconf.example.com_ecc", "noconf.example.com.conf")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.acmeHome, "blank.example.com_ecc", "blank.example.com.conf"), "")
+	writeFile(t, filepath.Join(f.acmeHome, "nodomain.example.com_ecc", "nodomain.example.com.conf"),
+		"Le_Alt='no'\nLe_Domain=''\n# Le_Domain='nodomain.example.com'\n")
+
+	got := by()
+	if len(got) != 5 {
+		t.Fatalf("the certificate files stay, so every domain is still listed: %d", len(got))
+	}
+	if k := got["keep.example.com"]; !k.Renewable || !k.AutoRenew {
+		t.Errorf("an untouched domain stays renewable: %+v", k)
+	}
+	for _, d := range []string{"gone.example.com", "noconf.example.com", "blank.example.com", "nodomain.example.com"} {
+		c := got[d]
+		if c.Renewable || c.AutoRenew || c.Source != "acme.sh" || !c.ECC {
+			t.Errorf("%s: renewable=%v auto=%v source=%s ecc=%v", d, c.Renewable, c.AutoRenew, c.Source, c.ECC)
+		}
+		if _, err := os.Stat(c.Path); err != nil {
+			t.Errorf("%s: the certificate file must be untouched: %v", d, err)
+		}
+	}
+	if b := marshalForTest(t, got); strings.Contains(b, "SECRETCONFMATERIAL") || strings.Contains(b, "systemctl") {
+		t.Error("nothing from the acme.sh conf may leave the host")
+	}
+	// the script is still there: the removed domain simply isn't renewable any more
+	if r, ok := m.find("gone.example.com"); !ok || r.Renewable || !r.scriptOK || r.confOK {
+		t.Errorf("record = %+v", r)
 	}
 }
 

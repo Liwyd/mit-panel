@@ -14,8 +14,8 @@ import (
 	"unicode/utf8"
 )
 
-// Remote commands. The whitelist is exactly {reboot, cert_renew}; anything else
-// is answered with a `rejected` result and never executed. Commands are
+// Remote commands. The whitelist is exactly {reboot, cert_renew, cert_remove};
+// anything else is answered with a `rejected` result and never executed. Commands are
 // delivered at-least-once, so executed ids are remembered (bounded) and an id
 // never runs twice in this process.
 
@@ -26,7 +26,10 @@ const (
 	maxResultOutput   = 8 << 10
 )
 
-var renewTimeout = 300 * time.Second
+var (
+	renewTimeout  = 300 * time.Second
+	removeTimeout = 60 * time.Second
+)
 
 type command struct {
 	ID   int64           `json:"id"`
@@ -164,6 +167,12 @@ func (a *agent) handleCommands(ctx context.Context, cmds []command) {
 				defer a.wg.Done()
 				a.runCertRenew(ctx, c)
 			}(c)
+		case "cert_remove":
+			a.wg.Add(1)
+			go func(c command) {
+				defer a.wg.Done()
+				a.runCertRemove(ctx, c)
+			}(c)
 		default:
 			a.results.add(rejectedResult(c.ID, "command type not allowed"))
 		}
@@ -275,6 +284,15 @@ func renewCommand(rec certRecord, force bool) (name string, args, env []string, 
 	return "", nil, nil, fmt.Errorf("source %q is not renewable", rec.Source)
 }
 
+// acmeEnv is the environment acme.sh runs with, for renew and remove alike.
+func acmeEnv(home string) []string {
+	extra := []string{"LE_WORKING_DIR=" + home}
+	if filepath.Base(home) == ".acme.sh" {
+		extra = append(extra, "HOME="+filepath.Dir(home))
+	}
+	return environWith(extra...)
+}
+
 var notDueMarkers = []string{"skipped", "skipping", "skip,", "not due", "not yet due", "next renewal time"}
 
 func looksNotDue(out string) bool {
@@ -354,6 +372,103 @@ func (a *agent) runCertRenew(ctx context.Context, c command) {
 		res.Status, res.Error = "failed", ptr("renew exited 0 but the certificate expiry did not change")
 	default:
 		res.Status, res.Error = "failed", ptr(fmt.Sprintf("renew exited with code %d", code))
+	}
+	a.results.add(res)
+}
+
+// ---- cert_remove ------------------------------------------------------------
+
+type removeArgs struct {
+	Domain string `json:"domain"`
+}
+
+// removeCommand builds the argv that takes an acme.sh certificate out of
+// automatic renewal. `acme.sh --remove` only renames <domain>.conf to
+// <domain>.conf.removed: no certificate or key file is deleted, by acme.sh or
+// by the agent. Never a shell; the domain is a single argv element.
+func removeCommand(rec certRecord) (name string, args, env []string, err error) {
+	if rec.Source != "acme.sh" {
+		return "", nil, nil, fmt.Errorf("source %q is not managed by acme.sh", rec.Source)
+	}
+	if rec.home == "" {
+		return "", nil, nil, errors.New("acme.sh home unknown")
+	}
+	args = []string{"--remove", "-d", rec.Domain}
+	if rec.ECC {
+		args = append(args, "--ecc")
+	}
+	args = append(args, "--home", rec.home)
+	return filepath.Join(rec.home, "acme.sh"), args, acmeEnv(rec.home), nil
+}
+
+// runCertRemove stops acme.sh from renewing one domain. It shares renewMu with
+// cert_renew (one acme.sh run at a time) and always queues a result.
+func (a *agent) runCertRemove(ctx context.Context, c command) {
+	var args removeArgs
+	if len(c.Args) > 0 {
+		if err := json.Unmarshal(c.Args, &args); err != nil {
+			a.results.add(rejectedResult(c.ID, "invalid arguments"))
+			return
+		}
+	}
+	if !validDomain(args.Domain) {
+		a.results.add(rejectedResult(c.ID, "invalid domain"))
+		return
+	}
+
+	a.renewMu.Lock()
+	defer a.renewMu.Unlock()
+
+	rec, ok := a.certs.findSource(args.Domain, "acme.sh")
+	if !ok {
+		other, seen := a.certs.find(args.Domain)
+		switch {
+		case !seen:
+			a.results.add(rejectedResult(c.ID, "domain is not in the agent's latest certificate scan"))
+		case other.Source == "certbot":
+			a.results.add(rejectedResult(c.ID, "certbot certificates are not removed by the agent (certbot delete would delete files nginx may use)"))
+		default:
+			a.results.add(rejectedResult(c.ID, fmt.Sprintf("certificates from source %s have no acme.sh renewal to remove", other.Source)))
+		}
+		return
+	}
+	if !rec.scriptOK {
+		a.results.add(rejectedResult(c.ID, "the acme.sh script is not present (or not executable) on this server"))
+		return
+	}
+	if !rec.confOK {
+		a.results.add(rejectedResult(c.ID, "acme.sh has no active configuration for this domain; it was already removed from automatic renewal"))
+		return
+	}
+	name, argv, env, err := removeCommand(rec)
+	if err != nil {
+		a.results.add(rejectedResult(c.ID, err.Error()))
+		return
+	}
+
+	started := nowFn()
+	rctx, cancel := context.WithTimeout(ctx, removeTimeout)
+	out, code, truncated, runErr := a.exec(rctx, name, argv, env)
+	cancel()
+	finished := nowFn()
+
+	// Re-scan so the panel sees renewable=false on the next beat.
+	a.slow.setCerts(a.certs.scan(a.config().CertPaths))
+
+	res := cmdResult{ID: c.ID, StartedAt: rfc3339(started), FinishedAt: rfc3339(finished),
+		Output: finalizeOutput(string(out), truncated)}
+	if code >= 0 {
+		res.ExitCode = ptr(code)
+	}
+	switch {
+	case runErr != nil && errors.Is(runErr, context.DeadlineExceeded):
+		res.Status, res.Error = "failed", ptr(fmt.Sprintf("timed out after %d s", int(removeTimeout/time.Second)))
+	case runErr != nil:
+		res.Status, res.Error = "failed", ptr("could not run the remove command: "+shortError(runErr))
+	case code == 0:
+		res.Status = "ok"
+	default:
+		res.Status, res.Error = "failed", ptr(fmt.Sprintf("remove exited with code %d", code))
 	}
 	a.results.add(res)
 }

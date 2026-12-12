@@ -23,6 +23,7 @@ const (
 	maxCertFile   = 256 << 10
 	maxCronFile   = 64 << 10
 	maxCronDFiles = 64
+	maxAcmeConf   = 64 << 10
 )
 
 // Locations, as variables so tests can point them at fixtures.
@@ -60,6 +61,10 @@ type certRecord struct {
 	certInfo
 	home     string // acme.sh home (source acme.sh only)
 	notAfter time.Time
+	// acme.sh only: the script is executable / acme.sh still has an active
+	// <domain>.conf for the directory (`acme.sh --remove` renames it away).
+	scriptOK bool
+	confOK   bool
 }
 
 func defaultAcmeHomes() []string {
@@ -142,13 +147,36 @@ func executableFile(p string) bool {
 	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
 }
 
+// acmeConfActive reports whether acme.sh still manages the domain directory:
+// <dir>/<domain>.conf exists and names a Le_Domain. `acme.sh --remove` renames
+// that file to <domain>.conf.removed and leaves the certificate and key files,
+// so a directory without it is still scanned but is no longer renewed. The file
+// can hold hook settings, so only the presence of the Le_Domain line is used;
+// nothing from it is kept.
+func acmeConfActive(dir, domain string) bool {
+	var rd fileReader
+	b, err := rd.readMax(filepath.Join(dir, domain+".conf"), maxAcmeConf)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "Le_Domain=") {
+			continue
+		}
+		v := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "Le_Domain=")), `'"`)
+		return strings.TrimSpace(v) != ""
+	}
+	return false
+}
+
 func scanAcmeHome(home string) []certRecord {
 	entries, err := os.ReadDir(home)
 	if err != nil {
 		return nil
 	}
 	script := filepath.Join(home, "acme.sh")
-	renewable := executableFile(script)
+	scriptOK := executableFile(script)
 	var out []certRecord
 	for _, e := range entries {
 		name := e.Name()
@@ -177,7 +205,9 @@ func scanAcmeHome(home string) []certRecord {
 		r := newCertRecord(c, domain, "acme.sh", path)
 		r.ECC = ecc // for acme.sh the directory layout is authoritative (--ecc)
 		r.home = home
-		r.Renewable = renewable
+		r.scriptOK = scriptOK
+		r.confOK = acmeConfActive(dir, domain)
+		r.Renewable = scriptOK && r.confOK
 		out = append(out, r)
 	}
 	return out
@@ -333,7 +363,9 @@ func (m *certManager) scan(extraPaths []string) []certInfo {
 		}
 		seenHome[real] = true
 		for _, r := range scanAcmeHome(h) {
-			r.AutoRenew = acmeAuto
+			// A domain acme.sh no longer has a config for is not renewed by
+			// its cron job either.
+			r.AutoRenew = acmeAuto && r.confOK
 			recs = append(recs, r)
 		}
 	}
@@ -391,6 +423,30 @@ func (m *certManager) find(domain string) (certRecord, bool) {
 	sort.SliceStable(cands, func(i, j int) bool {
 		if cands[i].Renewable != cands[j].Renewable {
 			return cands[i].Renewable
+		}
+		return cands[i].notAfter.After(cands[j].notAfter)
+	})
+	return cands[0], true
+}
+
+// findSource returns the record cert_remove should act on: among the records
+// of a domain that come from one source, the one acme.sh still manages, then the
+// most recently issued.
+func (m *certManager) findSource(domain, source string) (certRecord, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var cands []certRecord
+	for _, r := range m.records {
+		if r.Domain == domain && r.Source == source {
+			cands = append(cands, r)
+		}
+	}
+	if len(cands) == 0 {
+		return certRecord{}, false
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].confOK != cands[j].confOK {
+			return cands[i].confOK
 		}
 		return cands[i].notAfter.After(cands[j].notAfter)
 	})
