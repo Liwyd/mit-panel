@@ -617,6 +617,32 @@ def init_db() -> None:
                 ON admin_traffic_log(admin_id);
             CREATE INDEX IF NOT EXISTS ix_admin_traffic_log_created_at
                 ON admin_traffic_log(created_at);
+            -- «تحلیل مشتریان» (see backend/bot/customer_stats.py). `day` is the
+            -- Tehran calendar date. The users_* columns come from the usage
+            -- recorder's hourly census and are NULL on a day that only has
+            -- mutation counts; created/resets/deletes count what was done
+            -- through MIT Panel and are never touched by the census.
+            CREATE TABLE IF NOT EXISTS customer_daily (
+                day TEXT NOT NULL,
+                admin TEXT NOT NULL,
+                users_total INTEGER,
+                users_active INTEGER,
+                users_with_traffic INTEGER,
+                created INTEGER NOT NULL DEFAULT 0,
+                resets INTEGER NOT NULL DEFAULT 0,
+                deletes INTEGER NOT NULL DEFAULT 0,
+                snapshot_at TEXT,
+                PRIMARY KEY (day, admin)
+            );
+            -- Users that exist on the panel, by the Tehran day Marzban made
+            -- them. A lower bound: a user deleted before it was first seen
+            -- is not in it, and a count never goes down once recorded.
+            CREATE TABLE IF NOT EXISTS customer_created (
+                day TEXT NOT NULL,
+                admin TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, admin)
+            );
             """
         )
 

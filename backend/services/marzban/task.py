@@ -2,6 +2,7 @@ from sqlalchemy.orm import Session
 
 from backend.schema._input import ClientInput, ClientUpdateInput
 from backend.services.marzban import APIService
+from backend.bot import customer_stats
 from backend.db import crud
 from backend.utils.logger import logger
 
@@ -95,6 +96,7 @@ class AdminTaskService:
             logger.info(
                 f"Client {username} deleted from panel by admin {self.admin_username}"
             )
+            customer_stats.record_mutation(self.admin_username, "delete")
             return True
         except Exception as e:
             logger.error(
@@ -114,6 +116,7 @@ class AdminTaskService:
             logger.info(
                 f"Usage for client {username} reset in panel by admin {self.admin_username}"
             )
+            customer_stats.record_mutation(self.admin_username, "reset")
             return True
         except Exception as e:
             logger.error(

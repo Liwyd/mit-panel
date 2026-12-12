@@ -70,6 +70,8 @@ def test_slim_keeps_only_what_recording_needs():
             "used_traffic": 4_000,
             "data_limit": 10_000,
             "created_at": "2026-05-01T10:00:00Z",
+            "status": "active",
+            "online_at": "2026-05-10T08:00:00",
             "proxies": {"vless": {"id": "..." * 10}},
         }
     )
@@ -79,6 +81,8 @@ def test_slim_keeps_only_what_recording_needs():
         "used": 4_000,
         "limit": 10_000,
         "created": datetime(2026, 5, 1, 10, 0),
+        "status": "active",
+        "online": datetime(2026, 5, 10, 8, 0),
     }
 
 

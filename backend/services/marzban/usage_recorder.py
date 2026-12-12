@@ -28,8 +28,9 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 
+from backend.bot import customer_stats
 from backend.db import crud, engin
-from backend.db.model import AdminTrafficLog
+from backend.db.model import Admins, AdminTrafficLog
 from backend.services.marzban.sync import _created_at
 from backend.utils import analytics
 from backend.utils.logger import logger
@@ -54,8 +55,13 @@ PRUNE_EVERY = 12
 _totals: dict[int, int] = {}
 
 
+def _online_at(user: dict) -> datetime | None:
+    """When Marzban last saw the user online, as naive UTC; None if never."""
+    return _created_at({"created_at": user.get("online_at")})
+
+
 def _slim(user: dict) -> dict | None:
-    """The four fields the recording needs; None for a user we can't attribute.
+    """The fields the recording needs; None for a user we can't attribute.
 
     Full user records are large (every inbound's links included), so the
     reduction happens here, in the worker thread, before the raw list is
@@ -74,6 +80,9 @@ def _slim(user: dict) -> dict | None:
         "used": max(used, 0),
         "limit": max(limit, 0),
         "created": _created_at(user),
+        # For the customer census (backend/bot/customer_stats.py) only.
+        "status": str(user.get("status") or ""),
+        "online": _online_at(user),
     }
 
 
@@ -200,6 +209,24 @@ def _record_panel(panel_name: str, rows: list[dict], now: datetime) -> None:
         db.close()
 
 
+def _record_census(panel_name: str, rows: list[dict], now: datetime) -> None:
+    """Count each of the panel's admins' users for «تحلیل مشتریان».
+
+    Same read as the usage recording, so no extra Marzban request. An admin
+    with no users is counted too (as zero): that is a signal, not a gap. The
+    admins are matched to Marzban's owner names case-insensitively, with the
+    same guard as `_record_panel`: a name on another panel is nobody's here.
+    """
+    counts = customer_stats.census_of(rows, now)
+    db = engin.sessionLocal()
+    try:
+        names = [name for (name,) in db.query(Admins.username).filter(Admins.panel == panel_name)]
+    finally:
+        db.close()
+    per_admin = {name: counts.get(name.lower(), customer_stats.Census()) for name in names}
+    customer_stats.record_census(panel_name, per_admin, now)
+
+
 def _prune() -> None:
     """Drop analytics rows past the retention window."""
     db = engin.sessionLocal()
@@ -228,6 +255,11 @@ async def _pass() -> None:
             now = datetime.utcnow()
             rows = await _read_panel(panel)
             await asyncio.to_thread(_record_panel, panel.name, rows, now)
+            try:
+                await asyncio.to_thread(_record_census, panel.name, rows, now)
+            except Exception as exc:
+                # A statistic: it may lose a pass, never the usage recording.
+                logger.warning(f"Customer census of {panel.name} failed: {exc}")
         except Exception as exc:
             # One unreachable panel must not stop the others being read.
             logger.warning(f"Usage recorder: could not read panel {panel.name}: {exc}")

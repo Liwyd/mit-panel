@@ -19,7 +19,7 @@ from backend.services.tx_ui import APIService as txui_APIService
 from backend.services.marzban import APIService as marzban_APIService
 from backend.services.guard import APIService as guard_APIService
 from backend.db import crud
-from backend.bot import consumption
+from backend.bot import consumption, customer_stats
 from backend.bot.consumption_ledger import BillingDeferred
 from backend.services.marzban.api import MarzbanAPIError
 from backend.services.user_list_cache import (
@@ -442,6 +442,7 @@ async def _consumption_change(admin, task, username, operation, request, limit=N
         code, message = 503, "Could not confirm the Marzban change. Refresh before retrying."
     if code != 200:
         return JSONResponse(status_code=code, content={"success": False, "message": message})
+    customer_stats.record_mutation(owner, operation)
     return ResponseModel(success=True, message=message)
 
 
@@ -502,6 +503,7 @@ def _finalize_marzban_create(db, admin_check, admin_username: str, user_input) -
         data_limit=int(user_input.total or 0),
         source="bot",
     )
+    customer_stats.record_mutation(admin_username, "create")
     admin_check.reduce_usage(user_input.total, user_input.total)
     return ResponseModel(success=True, message="User added successfully")
 
