@@ -92,6 +92,9 @@ DEFAULTS = {
     "fixed_monthly_cost": 0,
     # Revenue the owner wants each month, in toman. 0 means no target.
     "monthly_revenue_target": 0,
+    # «تحلیل مشتریان»: a customer's metric is "stable" while it moved by no more
+    # than this many percent against the comparison month (1-50).
+    "customer_change_threshold": 10,
 }
 
 
