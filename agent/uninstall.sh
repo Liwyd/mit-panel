@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Removes the MIT Panel monitoring agent from this server: stops and disables
-# the systemd service, then deletes the unit and binary it installed.
+# the systemd service, then deletes the unit and the binaries it installed
+# (including the .prev copy kept for --rollback).
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/liwyd/mit-panel/main/agent/uninstall.sh \
@@ -25,8 +26,8 @@ if [[ -f "$SERVICE_PATH" ]]; then
   systemctl disable --now mit-agent 2>/dev/null || true
 fi
 
-rm -f "$SERVICE_PATH" "$BIN_PATH"
-rm -rf /opt/mit-agent
+rm -f "$SERVICE_PATH" "$SERVICE_PATH.new" "$BIN_PATH" "$BIN_PATH.new" "$BIN_PATH.prev" "$BIN_PATH.prev.tmp"
+rm -rf /opt/mit-agent   # left behind by installers older than v2
 
 systemctl daemon-reload
 
