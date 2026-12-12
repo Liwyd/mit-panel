@@ -44,7 +44,203 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
+def _enable_wal() -> None:
+    """Switch the database file to WAL once (the mode is persistent).
+
+    The monitoring agents write a sample every few seconds, and WAL keeps those
+    writes from blocking the panel's readers (and the other way round). It has
+    to run outside any transaction, hence its own short connection. A failure
+    (for instance a writer holding the file at that instant) is harmless: the
+    next start tries again."""
+    conn = None
+    try:
+        conn = _connect()
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        logging.getLogger(__name__).warning("could not enable WAL mode", exc_info=True)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+_MON_SAMPLE_REAL = (
+    "cpu cpu_user cpu_sys cpu_iowait cpu_steal load1 load5 load15 "
+    "psi_cpu10 psi_mem10 psi_memfull10 psi_io10 "
+    "psi_cpu60 psi_mem60 psi_memfull60 psi_io60 "
+    "swapin_ps swapout_ps inode_pct disk_read_bps disk_write_bps "
+    "net_rx_bps net_tx_bps tcp_retrans_pct conntrack_pct net_errs net_drops"
+).split()
+_MON_SAMPLE_INT = (
+    "mem_total mem_avail swap_total swap_used oom_kills disk_total disk_used "
+    "disk_avail net_rx_bytes net_tx_bytes tcp_estab tcp_timewait "
+    "procs_running procs_blocked"
+).split()
+
+
+def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
+    """Infrastructure monitoring tables (docs/monitoring.md section 2).
+
+    Idempotent DDL only. Rows are keyed by the id of a `servers` row; nothing
+    here is a foreign key because the servers table belongs to SQLAlchemy and
+    the monitoring writers must keep working on their own connections."""
+    sample_cols = ",\n                ".join(
+        [f"{c} REAL" for c in _MON_SAMPLE_REAL] + [f"{c} INTEGER" for c in _MON_SAMPLE_INT]
+    )
+    conn.executescript(
+        f"""
+        CREATE TABLE IF NOT EXISTS mon_samples (
+            server_id INTEGER NOT NULL,
+            ts TEXT NOT NULL,
+            {sample_cols},
+            PRIMARY KEY (server_id, ts)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS ix_mon_samples_ts ON mon_samples(ts);
+
+        -- res is the bucket width in seconds (60, 300, 3600). For the sum-kind
+        -- metrics (traffic bytes) `avg` holds the SUM over the bucket and
+        -- min/max the smallest/largest per-sample value; see monitoring/store.py.
+        CREATE TABLE IF NOT EXISTS mon_rollup (
+            server_id INTEGER NOT NULL,
+            res INTEGER NOT NULL,
+            ts TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            avg REAL,
+            min REAL,
+            max REAL,
+            n INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_id, res, ts, metric)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS ix_mon_rollup_res_ts ON mon_rollup(res, ts);
+        CREATE TABLE IF NOT EXISTS mon_rollup_state (
+            res INTEGER PRIMARY KEY,
+            watermark TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mon_state (
+            server_id INTEGER PRIMARY KEY,
+            boot_id TEXT,
+            seq INTEGER,
+            last_ts TEXT,
+            agent_version TEXT,
+            capabilities TEXT,
+            static_json TEXT,
+            docker_json TEXT,
+            services_json TEXT,
+            checks_json TEXT,
+            top_json TEXT,
+            prev_counters_json TEXT,
+            updated_at TEXT,
+            interval_s INTEGER,
+            cpu_cores INTEGER,
+            clock_skew_s REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS mon_proc_samples (
+            server_id INTEGER NOT NULL,
+            ts TEXT NOT NULL,
+            name TEXT NOT NULL,
+            cpu_pct REAL,
+            rss INTEGER,
+            PRIMARY KEY (server_id, ts, name)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS ix_mon_proc_samples_ts ON mon_proc_samples(ts);
+
+        CREATE TABLE IF NOT EXISTS mon_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            server_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            key TEXT NOT NULL DEFAULT '',
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail_json TEXT,
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            resolved_at TEXT,
+            acked_at TEXT,
+            acked_by TEXT,
+            notified_at TEXT,
+            notified_severity TEXT
+        );
+        -- One open incident per (server, kind, key): the dedup the alert
+        -- engine relies on, enforced by the database as well.
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_mon_events_open
+            ON mon_events(server_id, kind, key) WHERE resolved_at IS NULL;
+        CREATE INDEX IF NOT EXISTS ix_mon_events_server ON mon_events(server_id, started_at);
+        CREATE INDEX IF NOT EXISTS ix_mon_events_started ON mon_events(started_at);
+        CREATE INDEX IF NOT EXISTS ix_mon_events_notified ON mon_events(server_id, kind, notified_at);
+
+        CREATE TABLE IF NOT EXISTS mon_certs (
+            server_id INTEGER NOT NULL,
+            domain TEXT NOT NULL,
+            source TEXT,
+            path TEXT NOT NULL,
+            not_after TEXT,
+            not_before TEXT,
+            issuer TEXT,
+            sans_json TEXT,
+            renewable INTEGER NOT NULL DEFAULT 0,
+            auto_renew INTEGER NOT NULL DEFAULT 0,
+            seen_at TEXT,
+            PRIMARY KEY (server_id, domain, path)
+        );
+
+        CREATE TABLE IF NOT EXISTS mon_commands (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            server_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            args_json TEXT,
+            requested_by TEXT,
+            requested_at TEXT NOT NULL,
+            delivered_at TEXT,
+            finished_at TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            exit_code INTEGER,
+            output TEXT,
+            error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS ix_mon_commands_server ON mon_commands(server_id, status);
+        CREATE INDEX IF NOT EXISTS ix_mon_commands_requested ON mon_commands(requested_at);
+
+        CREATE TABLE IF NOT EXISTS mon_config (
+            server_id INTEGER PRIMARY KEY,
+            role TEXT,
+            location TEXT,
+            services_json TEXT,
+            checks_json TEXT,
+            cert_paths_json TEXT,
+            ifaces_json TEXT,
+            overrides_json TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            marzban_node_ids_json TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS mon_silences (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            server_id INTEGER,
+            kind TEXT,
+            starts_at TEXT NOT NULL,
+            ends_at TEXT NOT NULL,
+            reason TEXT,
+            created_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS ix_mon_silences_ends ON mon_silences(ends_at);
+
+        CREATE TABLE IF NOT EXISTS mon_nodes (
+            node_id INTEGER NOT NULL,
+            panel_id INTEGER NOT NULL,
+            name TEXT,
+            status TEXT,
+            message TEXT,
+            server_id INTEGER,
+            changed_at TEXT,
+            PRIMARY KEY (panel_id, node_id)
+        );
+        """
+    )
+
+
 def init_db() -> None:
+    _enable_wal()
     with _connect() as conn:
         conn.execute(
             """
@@ -230,6 +426,8 @@ def init_db() -> None:
                 last_bucket TEXT NOT NULL,
                 notified_at TEXT NOT NULL
             )
+            """
+        )
             """
         )
         conn.execute(
@@ -717,6 +915,7 @@ def init_db() -> None:
             );
             """
         )
+        _init_monitoring_schema(conn)
 
     # Outside the transaction above: it opens its own connection.
     backfill_sales_from_requests()

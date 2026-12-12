@@ -1761,3 +1761,41 @@ METERED_OFF_ADMIN_NOTICE = (
 METERED_INVOICE_BUYBACK = (
     "\nحجم باقی‌مانده کاربران فعلی (برای برگشت به حالت عادی): {gb:.2f} گیگابایت"
 )
+
+
+# --- Infrastructure monitoring (alerts to the superadmins) -------------------
+# Titles double as the event titles the monitoring page shows.
+MON_TITLES = {
+    "agent_offline": "قطع ارتباط عامل سرور",
+    "cpu_high": "مصرف بالای CPU",
+    "cpu_pressure": "فشار روی CPU",
+    "mem_low": "حافظه آزاد کم است",
+    "mem_pressure": "فشار روی حافظه",
+    "swap_thrash": "فعالیت شدید Swap",
+    "no_swap": "سرور Swap ندارد",
+    "oom_kill": "کشته شدن پردازه توسط OOM",
+    "disk_full": "پر شدن دیسک",
+    "disk_growth": "رشد سریع مصرف دیسک",
+    "net_errors": "خطای شبکه",
+    "tcp_retrans": "ارسال مجدد بالای TCP",
+    "conntrack": "جدول Conntrack رو به پر شدن است",
+    "container_down": "کانتینر متوقف شد",
+    "container_restart": "راه‌اندازی مجدد مکرر کانتینر",
+    "container_oom": "کانتینر به‌دلیل کمبود حافظه کشته شد",
+    "service_failed": "سرویس از کار افتاد",
+    "check_failed": "بررسی سلامت ناموفق",
+    "node_down": "نود مرزبان قطع است",
+    "cert_expiry": "انقضای گواهی",
+    "reboot_detected": "راه‌اندازی مجدد سرور",
+    "agent_version": "نسخه عامل تغییر کرد",
+}
+MON_SEVERITY_FA = {"info": "اطلاع", "warning": "هشدار", "critical": "بحرانی"}
+MON_SEVERITY_ICON = {"info": "ℹ️", "warning": "⚠️", "critical": "🚨"}
+MON_ALERT = (
+    "{icon} <b>{title}</b>\n"
+    "سرور: <b>{server}</b>\n"
+    "شدت: {severity}\n"
+    "{detail}"
+)
+MON_RECOVERED = "✅ <b>{title}</b> برطرف شد\nسرور: <b>{server}</b>"
+

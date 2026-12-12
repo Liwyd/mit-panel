@@ -5,6 +5,7 @@ small JSON file next to the database, so no DB migration is required.
 """
 
 import os
+import copy
 import json
 import threading
 import time
@@ -22,6 +23,87 @@ _lock = threading.Lock()
 _settings_cache: dict | None = None
 _settings_cache_time: float = 0
 _SETTINGS_CACHE_TTL = 10  # seconds
+
+
+# Infrastructure monitoring (docs/monitoring.md): what the agents are told to
+# do, when an alert fires and where it is announced. Saved settings may hold
+# only part of this dict (an older save, a single changed rule), so it is
+# always read through get_monitoring_settings(), which fills in the rest.
+# Per-server overrides live in the database (mon_config.overrides_json) and
+# are merged over `rules` the same way.
+MONITORING_DEFAULTS = {
+    # Sent to every agent; any change bumps `rev`, which is part of the config
+    # version the agents see.
+    "interval_s": 10,
+    "top_interval_s": 60,
+    "docker_interval_s": 60,
+    "rev": 0,
+    "notify": {
+        "enabled": True,
+        # Only these severities reach Telegram (events are recorded either way).
+        "severities": ["warning", "critical"],
+        # At most one message per (server, kind) in this many minutes.
+        "cooldown_min": 30,
+        "recovery": True,
+    },
+    # Retention of each table; the rollups keep the history the raw samples
+    # no longer do.
+    "retention": {
+        "raw_hours": 48,
+        "m1_days": 7,
+        "m5_days": 30,
+        "h1_days": 90,
+        "procs_days": 7,
+        "events_days": 180,
+        "commands_days": 180,
+    },
+    # Alert rules (docs/monitoring.md section 3). *_min are minutes.
+    "rules": {
+        "agent_offline": {"enabled": True, "warn_beats": 3, "crit_min": 10},
+        "cpu_high": {
+            "enabled": True, "warn_pct": 80, "warn_min": 15,
+            "crit_pct": 90, "crit_min": 10, "recover_pct": 75, "recover_min": 10,
+        },
+        "cpu_pressure": {
+            "enabled": True, "warn_pct": 25, "warn_min": 10,
+            "crit_pct": 50, "crit_min": 10, "recover_pct": 15, "recover_min": 10,
+        },
+        "mem_low": {
+            "enabled": True, "warn_pct": 10, "warn_mb": 150, "warn_min": 5,
+            "crit_pct": 5, "crit_mb": 75, "crit_min": 5,
+            "recover_pct": 15, "recover_min": 10,
+        },
+        "mem_pressure": {
+            "enabled": True, "warn_some60": 10, "warn_min": 5,
+            "crit_full60": 5, "crit_min": 5, "recover_min": 10,
+        },
+        "swap_thrash": {"enabled": True, "warn_pps": 200, "warn_min": 5, "recover_min": 10},
+        "no_swap": {"enabled": True, "mem_gb": 4},
+        "oom_kill": {"enabled": True, "resolve_min": 30},
+        "disk_full": {
+            "enabled": True, "warn_pct": 80, "crit_pct": 90, "crit_avail_gb": 2,
+            "inode_pct": 90, "recover_pct": 75, "warn_min": 2, "recover_min": 5,
+        },
+        "disk_growth": {"enabled": True, "warn_days": 7, "recover_days": 14, "min_hours": 24},
+        "net_errors": {"enabled": True, "warn_per_s": 10, "warn_min": 10, "recover_min": 10},
+        "tcp_retrans": {
+            "enabled": True, "warn_pct": 5, "median_x": 3, "warn_min": 10, "recover_min": 10,
+        },
+        "conntrack": {
+            "enabled": True, "warn_pct": 80, "crit_pct": 95, "recover_pct": 70,
+            "warn_min": 2, "recover_min": 5,
+        },
+        "container_down": {"enabled": True},
+        "container_restart": {"enabled": True, "count": 3, "window_min": 15, "stable_min": 30},
+        "container_oom": {"enabled": True},
+        "service_failed": {"enabled": True},
+        "check_failed": {"enabled": True, "fails": 3, "recover_oks": 2},
+        "node_down": {"enabled": True, "down_min": 3},
+        "cert_expiry": {"enabled": True, "warn_days": 14, "crit_days": 5},
+        "reboot_detected": {"enabled": True},
+        "agent_version": {"enabled": True},
+    },
+}
 
 DEFAULTS = {
     "bot_maintenance_eur": "1.00",
@@ -95,6 +177,7 @@ DEFAULTS = {
     # «تحلیل مشتریان»: a customer's metric is "stable" while it moved by no more
     # than this many percent against the comparison month (1-50).
     "customer_change_threshold": 10,
+    "monitoring": MONITORING_DEFAULTS,
 }
 
 
@@ -117,6 +200,61 @@ def _read() -> dict:
     _settings_cache = dict(data)
     _settings_cache_time = now
     return data
+
+
+def merge_monitoring(saved, defaults: dict | None = None) -> dict:
+    """`saved` laid over the monitoring defaults, key by key.
+
+    Only keys the defaults know survive, and a saved value of the wrong type
+    (a string where a number belongs) falls back to the default, so a
+    hand-edited or older settings.json can never break the evaluators. Lists
+    are replaced as a whole; dicts are merged recursively."""
+    base = copy.deepcopy(MONITORING_DEFAULTS if defaults is None else defaults)
+    if not isinstance(saved, dict):
+        return base
+    for key, default in base.items():
+        if key not in saved:
+            continue
+        value = saved[key]
+        if isinstance(default, dict):
+            base[key] = merge_monitoring(value, default)
+        elif isinstance(default, bool):
+            if isinstance(value, bool):
+                base[key] = value
+        elif isinstance(default, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                base[key] = value
+        elif isinstance(default, list):
+            if isinstance(value, list):
+                base[key] = copy.deepcopy(value)
+        else:
+            base[key] = value
+    return base
+
+
+def get_monitoring_settings() -> dict:
+    return merge_monitoring(_read().get("monitoring"))
+
+
+def update_monitoring_settings(patch: dict) -> dict:
+    """Merge an already-validated partial change in and save it. Bumps `rev`
+    when something the agents are told changed."""
+    current = get_monitoring_settings()
+    merged = merge_monitoring(_deep_update(copy.deepcopy(current), patch))
+    agent_keys = ("interval_s", "top_interval_s", "docker_interval_s")
+    if any(merged[k] != current[k] for k in agent_keys):
+        merged["rev"] = int(current.get("rev", 0)) + 1
+    update_settings({"monitoring": merged})
+    return get_monitoring_settings()
+
+
+def _deep_update(target: dict, patch: dict) -> dict:
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _deep_update(target[key], value)
+        else:
+            target[key] = value
+    return target
 
 
 def get_settings() -> dict:

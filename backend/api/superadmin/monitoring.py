@@ -1,0 +1,254 @@
+"""Infrastructure monitoring API (docs/monitoring.md section 4).
+
+Superadmin only. The handlers are plain `def`s: FastAPI runs them in its
+threadpool, which is where the blocking SQLite work belongs. Responses are the
+contract's shapes as they are (no success/message wrapper).
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import Session
+
+from backend.auth.auth import get_current_superadmin
+from backend.db import crud
+from backend.db.engin import get_db
+from backend.services.monitoring import admin as mon_admin
+from backend.services.monitoring import commands, insights, store, views
+from backend.utils.logger import logger
+
+router = APIRouter(
+    prefix="/superadmin/monitoring",
+    tags=["monitoring"],
+    dependencies=[Depends(get_current_superadmin)],
+)
+
+
+class RenewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    domain: str = Field(min_length=1, max_length=253)
+    force: bool = False
+
+
+def _server_or_404(db: Session, server_id: int):
+    server = crud.get_server_by_id(db, server_id)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    return server
+
+
+def _server_dict(s) -> dict:
+    return {"id": s.id, "name": s.name, "created_at": s.created_at, "last_seen_at": s.last_seen_at,
+            "cpu_cores": s.cpu_cores}
+
+
+def _ids(raw: str | None, limit: int = views.MAX_SERIES) -> list[int]:
+    ids: list[int] = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not part.isdigit():
+            raise HTTPException(status_code=400, detail="server_ids must be a comma-separated list of numbers")
+        if int(part) not in ids:
+            ids.append(int(part))
+    if len(ids) > limit:
+        raise HTTPException(status_code=400, detail=f"at most {limit} servers")
+    return ids
+
+
+# --------------------------------------------------------------------- fleet
+
+
+@router.get("/fleet", description="Every server with its latest numbers, status and alerts")
+def get_fleet(db: Session = Depends(get_db)):
+    servers = [_server_dict(s) for s in crud.get_all_servers(db)]
+    with store.connect() as conn:
+        return views.fleet(conn, servers, store.now())
+
+
+@router.get("/servers/{server_id}", description="Everything known about one server")
+def get_server(server_id: int, db: Session = Depends(get_db)):
+    server = _server_dict(_server_or_404(db, server_id))
+    with store.connect() as conn:
+        return views.server_detail(conn, server, store.now())
+
+
+@router.get("/servers/{server_id}/insights", description="Evidence-based observations over 24 h or 7 d")
+def get_insights(server_id: int, window: str = Query("24h", pattern="^(24h|7d)$"),
+                 db: Session = Depends(get_db)):
+    _server_or_404(db, server_id)
+    with store.connect() as conn:
+        return insights.compute(conn, server_id, window, store.now())
+
+
+# ------------------------------------------------------------------- history
+
+
+@router.get("/history", description="Time series, resolution chosen from the range")
+def get_history(
+    server_ids: str = Query(..., min_length=1, max_length=200),
+    metrics: str = Query(..., min_length=1, max_length=400),
+    range_: str = Query("1h", alias="range"),
+):
+    ids = _ids(server_ids)
+    names = list(dict.fromkeys(m.strip() for m in metrics.split(",") if m.strip()))
+    if not ids or not names:
+        raise HTTPException(status_code=400, detail="server_ids and metrics are required")
+    if range_ not in views.RANGES:
+        raise HTTPException(status_code=400, detail=f"range must be one of {', '.join(views.RANGES)}")
+    unknown = [m for m in names if m not in store.METRIC_BY_NAME]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unknown metric: {', '.join(unknown)}")
+    if len(ids) * len(names) > views.MAX_SERIES:
+        raise HTTPException(status_code=400, detail=f"at most {views.MAX_SERIES} series per request")
+    with store.connect() as conn:
+        return views.history(conn, ids, names, range_, store.now())
+
+
+@router.get("/traffic", description="Daily rx/tx totals per server")
+def get_traffic(
+    range_: str = Query("7d", alias="range"),
+    server_ids: str | None = Query(None, max_length=200),
+    db: Session = Depends(get_db),
+):
+    if range_ not in views.TRAFFIC_RANGES:
+        raise HTTPException(status_code=400, detail=f"range must be one of {', '.join(views.TRAFFIC_RANGES)}")
+    ids = _ids(server_ids, limit=100) or [s.id for s in crud.get_all_servers(db)]
+    with store.connect() as conn:
+        return views.traffic(conn, ids, range_, store.now())
+
+
+@router.get("/processes/{server_id}", description="Top processes aggregated over a range")
+def get_processes(server_id: int, range_: str = Query("24h", alias="range"), db: Session = Depends(get_db)):
+    _server_or_404(db, server_id)
+    if range_ not in views.PROCESS_RANGES:
+        raise HTTPException(status_code=400, detail=f"range must be one of {', '.join(views.PROCESS_RANGES)}")
+    with store.connect() as conn:
+        return views.processes(conn, server_id, range_, store.now())
+
+
+# -------------------------------------------------------------------- events
+
+
+@router.get("/events", description="Incidents, newest first")
+def get_events(
+    server_id: int | None = Query(None, ge=0),
+    severity: str | None = Query(None, pattern="^(info|warning|critical)$"),
+    kind: str | None = Query(None, max_length=64),
+    status: str = Query("all", pattern="^(active|resolved|all)$"),
+    from_: str | None = Query(None, alias="from", max_length=40),
+    to: str | None = Query(None, max_length=40),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    start, end = store.parse_iso(from_), store.parse_iso(to)
+    if (from_ and start is None) or (to and end is None):
+        raise HTTPException(status_code=400, detail="from/to must be ISO timestamps")
+    with store.connect() as conn:
+        return {"events": views.events(
+            conn, server_id=server_id, severity=severity, kind=kind, status=status,
+            start=store.iso(start) if start else None, end=store.iso(end) if end else None, limit=limit,
+        )}
+
+
+@router.post("/events/{event_id}/ack", description="Acknowledge an incident")
+def ack_event(event_id: int, admin: dict = Depends(get_current_superadmin)):
+    with store.connect() as conn:
+        ev = views.ack_event(conn, event_id, admin.get("username") or "superadmin", store.now())
+    if ev is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return ev
+
+
+# ----------------------------------------------------------------- settings
+
+
+@router.get("/settings", description="Global thresholds, notifications and retention")
+def get_settings():
+    return store.settings()
+
+
+@router.put("/settings", description="Change global monitoring settings (partial)")
+def put_settings(body: mon_admin.SettingsIn):
+    return mon_admin.put_settings(body)
+
+
+@router.get("/servers/{server_id}/config", description="One server's monitoring config")
+def get_server_config(server_id: int, db: Session = Depends(get_db)):
+    _server_or_404(db, server_id)
+    with store.connect() as conn:
+        return store.get_config(conn, server_id)
+
+
+@router.put("/servers/{server_id}/config", description="Change one server's monitoring config (partial)")
+def put_server_config(server_id: int, body: mon_admin.ConfigIn, db: Session = Depends(get_db),
+                      admin: dict = Depends(get_current_superadmin)):
+    _server_or_404(db, server_id)
+    with store.connect() as conn:
+        config = mon_admin.put_config(conn, server_id, body)
+    logger.info("Monitoring config of server #%s changed by %s", server_id, admin.get("username"))
+    return config
+
+
+# ------------------------------------------------------------------ silences
+
+
+@router.get("/silences", description="Active and upcoming silences")
+def get_silences():
+    with store.connect() as conn:
+        return {"silences": mon_admin.list_silences(conn, store.now())}
+
+
+@router.post("/silences", description="Silence notifications for a server and/or alert kind")
+def post_silence(body: mon_admin.SilenceIn, db: Session = Depends(get_db),
+                 admin: dict = Depends(get_current_superadmin)):
+    if body.server_id is not None:
+        _server_or_404(db, body.server_id)
+    with store.connect() as conn:
+        return mon_admin.create_silence(conn, body, admin.get("username") or "superadmin", store.now())
+
+
+@router.delete("/silences/{silence_id}", description="Remove a silence")
+def delete_silence(silence_id: int):
+    with store.connect() as conn:
+        if not mon_admin.delete_silence(conn, silence_id):
+            raise HTTPException(status_code=404, detail="Silence not found")
+    return {"deleted": silence_id}
+
+
+# ----------------------------------------------------------- certs, commands
+
+
+@router.get("/certs", description="Every certificate on every server, with days left")
+def get_certs(db: Session = Depends(get_db)):
+    names = {s.id: s.name for s in crud.get_all_servers(db)}
+    with store.connect() as conn:
+        return {"certs": views.certs(conn, names, store.now())}
+
+
+@router.post("/servers/{server_id}/certs/renew", description="Ask the agent to renew a certificate")
+def renew_cert(server_id: int, body: RenewIn, db: Session = Depends(get_db),
+               admin: dict = Depends(get_current_superadmin)):
+    _server_or_404(db, server_id)
+    who = admin.get("username") or "superadmin"
+    with store.connect() as conn:
+        try:
+            command_id = commands.request_cert_renew(conn, server_id, body.domain, body.force, who, store.now())
+        except commands.CommandError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    logger.info("Certificate renewal of %s requested on server #%s by %s (command %s)",
+                body.domain, server_id, who, command_id)
+    return {"id": command_id, "status": "pending"}
+
+
+@router.get("/commands", description="Audit log of reboot and certificate commands")
+def get_commands(server_id: int | None = Query(None, ge=1), limit: int = Query(100, ge=1, le=500)):
+    with store.connect() as conn:
+        return {"commands": views.command_log(conn, server_id, limit)}
+
+
+@router.get("/storage", description="Row counts and sizes of the monitoring tables")
+def get_storage():
+    with store.connect() as conn:
+        return views.storage(conn)

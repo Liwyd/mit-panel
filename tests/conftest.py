@@ -114,3 +114,77 @@ def admin_row(db_session):
         return crud.get_admin_by_username(db_session, username)
 
     return _get
+
+
+# --- infrastructure monitoring ----------------------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+
+class MonClock:
+    """The clock monitoring reads (`monitoring.store.now`), held still."""
+
+    def __init__(self, start: datetime):
+        self.t = start
+
+    def __call__(self) -> datetime:
+        return self.t
+
+    def advance(self, **delta) -> datetime:
+        self.t = self.t + timedelta(**delta)
+        return self.t
+
+
+@pytest.fixture()
+def clock(monkeypatch):
+    from backend.services.monitoring import store
+
+    held = MonClock(datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(store, "now", held)
+    return held
+
+
+@pytest.fixture()
+def mon(ledger, clock, monkeypatch, tmp_path):
+    """Monitoring against a temp database file and temp settings, with the
+    clock held, the 2 s heartbeat rate limit off and nothing queued to send."""
+    from backend.services.monitoring import alerts, ingest, nodes, notify
+    from backend.utils import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(settings_store, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(settings_store, "_settings_cache", None)
+    monkeypatch.setattr(settings_store, "_settings_cache_time", 0)
+    monkeypatch.setattr(ingest, "MIN_BEAT_GAP_S", 0)
+    monkeypatch.setattr(alerts, "_started_at", -10_000.0)
+    monkeypatch.setattr(nodes, "_last_poll", None)
+    ingest._last_accept.clear()
+    alerts._last_growth.clear()
+    notify.outbox.clear()
+    yield ledger
+    notify.outbox.clear()
+    ingest._last_accept.clear()
+
+
+@pytest.fixture()
+def server(db_session):
+    return crud.add_server(db_session, "web-1")
+
+
+@pytest.fixture()
+def api(mon):
+    """A client that is the superadmin; `api.base` is the monitoring prefix."""
+    from fastapi.testclient import TestClient
+
+    from backend.app import app
+    from backend.auth.auth import get_current_admin
+    from backend.config import config
+
+    app.dependency_overrides[get_current_admin] = lambda: {"role": "superadmin", "username": "root"}
+    client = TestClient(app, raise_server_exceptions=False)
+    client.base = f"/{config.URLPATH}/superadmin/monitoring"
+    client.root = f"/{config.URLPATH}"
+    try:
+        yield client
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)

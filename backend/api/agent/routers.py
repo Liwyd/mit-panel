@@ -8,13 +8,14 @@ the agent only ever makes outbound requests, which is what keeps it usable
 behind NAT/firewalls without opening anything up.
 """
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from backend.db import crud
 from backend.db.engin import get_db
 from backend.db.model import Servers
-from backend.schema._input import ServerHeartbeatInput
+from backend.services.monitoring import ingest
 
 router = APIRouter(prefix="/agent", tags=["Agent"])
 
@@ -29,11 +30,27 @@ def _verify_agent_token(
     return server
 
 
-@router.post("/heartbeat", description="Agent metrics push")
-async def heartbeat(
-    metrics: ServerHeartbeatInput,
-    db: Session = Depends(get_db),
-    server: Servers = Depends(_verify_agent_token),
-):
-    reboot_pending = crud.record_server_heartbeat(db, server, metrics.model_dump())
-    return {"reboot": reboot_pending}
+async def _read_body(request: Request) -> bytes:
+    """The raw request body, refusing anything over the 256 KiB the contract
+    allows - checked on the declared length first and again while reading, so
+    a client that lies about it (or sends chunked) is stopped too."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > ingest.MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Heartbeat body too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > ingest.MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Heartbeat body too large")
+    return bytes(body)
+
+
+@router.post("/heartbeat", description="Agent metrics push (v1 legacy payload or v2)")
+async def heartbeat(request: Request, server: Servers = Depends(_verify_agent_token)):
+    server_id, server_name = server.id, server.name
+    body = await _read_body(request)
+    try:
+        # Blocking SQLite work: off the event loop.
+        return await run_in_threadpool(ingest.handle_heartbeat, server_id, server_name, body)
+    except ingest.IngestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)

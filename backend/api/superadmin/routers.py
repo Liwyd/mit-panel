@@ -44,6 +44,7 @@ from backend.bot.consumption_ledger import BillingDeferred
 from backend.utils.banners import save_banner, delete_banner, get_banner_path
 from backend.utils.telegram import send_backup_to_telegram
 from backend.utils.servers import server_status
+from backend.services.monitoring import commands as mon_commands, ingest as mon_ingest, store as mon_store
 
 router = APIRouter(prefix="/superadmin", tags=["superadmin"])
 SUPERADMIN_DB_PATH = "/app/data/mitpanel.db"
@@ -859,6 +860,13 @@ async def delete_server(
             status_code=status.HTTP_404_NOT_FOUND,
             content={"success": False, "message": "Server not found"},
         )
+    # Its monitoring history goes with it. The server is already gone, so a
+    # failure here must not turn into an error for the caller.
+    mon_ingest.forget(server_id)
+    try:
+        await run_in_threadpool(mon_store.purge_server, server_id)
+    except Exception:
+        logger.exception(f"Could not remove the monitoring data of server #{server_id}")
     return ResponseModel(success=True, message="Server removed successfully")
 
 
@@ -868,11 +876,22 @@ async def reboot_server(
     db: Session = Depends(get_db),
     admin: dict = Depends(get_current_superadmin),
 ):
-    if not crud.request_server_reboot(db, server_id):
+    if crud.get_server_by_id(db, server_id) is None:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content={"success": False, "message": "Server not found"},
         )
+    # The audit row first, then the legacy flag: a v2 agent takes the reboot
+    # as a command, a v1 agent as the flag, and whichever beat comes first
+    # must find both in place (docs/monitoring.md section 1.3).
+    try:
+        def _audit():
+            with mon_store.connect() as conn:
+                mon_commands.request_reboot(conn, server_id, admin.get("username"), mon_store.now())
+        await run_in_threadpool(_audit)
+    except Exception:
+        logger.exception(f"Could not record the reboot command of server #{server_id}")
+    crud.request_server_reboot(db, server_id)
     logger.info(f"Reboot requested for server #{server_id} by {admin.get('username')}")
     return ResponseModel(
         success=True,
