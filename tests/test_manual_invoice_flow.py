@@ -237,6 +237,91 @@ def test_nontraffic_invoice_is_created_with_zero_volume_and_explicit_kind(
     )
 
 
+def test_wizard_refuses_an_unknown_invoice_kind_and_creates_nothing(ledger, monkeypatch):
+    monkeypatch.setattr(
+        admin_settings, "settings", SimpleNamespace(superadmin_id_list=[999])
+    )
+    for bad in ("legacy_unknown", "usage_traffic", "grant_traffic", ""):
+        state = State({"invoice_target": 111})
+        call = Call(f"invoice_kind:{bad}")
+
+        asyncio.run(admin_settings.invoice_kind(call, state))
+
+        # No kind is stored and the wizard does not move on to the amount step,
+        # so no hand-written invoice can end up as untyped ("unknown GB") money.
+        assert "invoice_billing_kind" not in state.data
+        assert state.current is None
+        assert call.message.answers == []
+        assert call.answers == ["نوع فاکتور نامعتبر است."]
+    assert ledger.list_pending_invoices(111) == []
+
+
+def test_traffic_invoice_cannot_skip_or_zero_its_gb(ledger, monkeypatch):
+    monkeypatch.setattr(
+        admin_settings, "settings", SimpleNamespace(superadmin_id_list=[999])
+    )
+    state = State({"invoice_target": 111})
+    asyncio.run(admin_settings.invoice_kind(Call("invoice_kind:delivered_traffic"), state))
+    assert state.data["invoice_billing_kind"] == "delivered_traffic"
+    assert state.data["invoice_sold_gb"] is None
+    asyncio.run(admin_settings.invoice_amount(Message("4000000"), state))
+    assert state.current == admin_settings.NewInvoice.sold_gb
+
+    for bad in ("0", "-5", "abc", "", "nan", "inf"):
+        message = Message(bad)
+        asyncio.run(admin_settings.invoice_sold_gb(message, state))
+        assert state.current == admin_settings.NewInvoice.sold_gb
+        assert state.data["invoice_sold_gb"] is None
+        assert message.answers == [texts.ASK_INVOICE_SOLD_GB]
+
+    asyncio.run(admin_settings.invoice_sold_gb(Message("۱٬۵۰۰"), state))
+    assert state.data["invoice_sold_gb"] == 1500.0
+    assert state.current == admin_settings.NewInvoice.description
+    assert ledger.list_pending_invoices(111) == []
+
+
+def test_paid_nontraffic_wizard_invoice_is_booked_as_service_revenue(
+    ledger, monkeypatch, db_session
+):
+    monkeypatch.setattr(
+        admin_settings, "settings", SimpleNamespace(superadmin_id_list=[999])
+    )
+    monkeypatch.setattr(
+        admin_settings, "sessionLocal",
+        sessionmaker(bind=db_session.get_bind(), autoflush=False),
+    )
+    _seed_ledger_admin(ledger, "hosein", 111)
+    db_session.add(Admins(
+        username="hosein", hashed_password="x", telegram_id=111,
+        panel="touch", is_active=True, traffic=0, initial_traffic=0,
+    ))
+    db_session.commit()
+    state = State({"invoice_target": 111})
+    asyncio.run(admin_settings.invoice_kind(Call("invoice_kind:nontraffic_service"), state))
+    asyncio.run(admin_settings.invoice_amount(Message("329000"), state))
+    asyncio.run(admin_settings.invoice_description(Message("سرویس پشتیبانی"), state))
+    asyncio.run(admin_settings.invoice_due(Call("invoice_due:none"), state, Bot()))
+    [invoice] = ledger.list_pending_invoices(111)
+    assert (invoice.billing_kind, invoice.admin_username) == ("nontraffic_service", "hosein")
+
+    request_id = ledger.create_request(
+        admin_telegram_id=111, admin_username=None, requested_gb=0,
+        toman_amount=invoice.amount, receipt_path="", kind="invoice", invoice_id=invoice.id,
+    )
+    assert asyncio.run(approvals.approve_request(Bot(), request_id, 999)).ok
+
+    [sale] = [row for row in ledger.list_sales_since("") if row.method == "invoice"]
+    assert (sale.username, sale.gb, sale.amount, sale.revenue_class) == (
+        "hosein", 0.0, 329_000, "service",
+    )
+    monkeypatch.setattr(profit.settings_store, "get_settings", lambda: {
+        "cost_per_gb": 1000, "traffic_multiplier": 1,
+        "fixed_monthly_cost": 0, "monthly_revenue_target": 0,
+    })
+    [report] = profit.monthly_report(1)["months"]
+    assert (report["service_revenue"], report["unknown_gb_revenue"]) == (329_000, 0)
+
+
 def test_invoice_kind_picker_is_inline_and_distinguishes_the_existing_debt_path():
     callbacks = [
         button.callback_data
