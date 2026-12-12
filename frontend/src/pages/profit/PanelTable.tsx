@@ -10,22 +10,27 @@ import { Num } from './parts'
 
 const PAGE_SIZE = 10
 
-type SortKey = 'username' | 'gb_sold' | 'avg_price_per_gb' | 'revenue' | 'traffic_revenue_gross' | 'traffic_discount' | 'traffic_revenue_net' | 'service_revenue' | 'unknown_gb_revenue' | 'cost' | 'profit' | 'margin'
+type SortKey = 'username' | 'gb_sold' | 'gb_free' | 'avg_price_per_gb' | 'revenue' | 'cost' | 'profit' | 'margin'
 
 const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
     { key: 'username', label: 'پنل', numeric: false },
     { key: 'gb_sold', label: 'گیگ فروخته‌شده', numeric: true },
-    { key: 'avg_price_per_gb', label: 'میانگین وزنی قیمت هر گیگ', numeric: true },
-    { key: 'revenue', label: 'درآمد خالص فروش', numeric: true },
-    { key: 'traffic_revenue_gross', label: 'فروش ترافیک ثبت‌شده (پیش از تعدیلات)', numeric: true },
-    { key: 'traffic_discount', label: 'تخفیف ترافیکی', numeric: true },
-    { key: 'traffic_revenue_net', label: 'درآمد خالص ترافیک', numeric: true },
-    { key: 'service_revenue', label: 'درآمد خدمات بدون ترافیک', numeric: true },
-    { key: 'unknown_gb_revenue', label: 'درآمد بدون حجم ثبت‌شده', numeric: true },
+    { key: 'gb_free', label: 'گیگ هدیه', numeric: true },
+    { key: 'avg_price_per_gb', label: 'میانگین قیمت هر گیگ', numeric: true },
+    { key: 'revenue', label: 'درآمد', numeric: true },
     { key: 'cost', label: 'هزینه', numeric: true },
     { key: 'profit', label: 'سود', numeric: true },
-    { key: 'margin', label: 'حاشیه سود ناخالص', numeric: true },
+    { key: 'margin', label: 'حاشیه سود', numeric: true },
 ]
+
+/** Why revenue ≠ GB × price for this row, if it doesn't; null when it does. */
+function revenueNote(row: ProfitAdminRow): string | null {
+    const parts: string[] = []
+    if (row.service_revenue) parts.push(`خدمات بدون حجم: ${fa(row.service_revenue)}`)
+    if (row.unknown_gb_revenue) parts.push(`بدون حجم ثبت‌شده: ${fa(row.unknown_gb_revenue)}`)
+    if (row.traffic_discount) parts.push(`تخفیف: ${fa(row.traffic_discount)}`)
+    return parts.length ? parts.join(' · ') : null
+}
 
 const displayName = (row: ProfitAdminRow) => (row.username === '—' ? 'بدون پنل / تخصیص‌نیافته' : row.username)
 
@@ -116,26 +121,15 @@ export function PanelTable({ rows }: { rows: ProfitAdminRow[] }) {
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.gb_sold)}</Num>
                             </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end" title="درآمد خالص ترافیک همین دوره (درآمد فروش‌های حجم‌دار منهای تخفیف ترافیکی ثبت‌شده) تقسیم بر گیگ فروخته‌شده؛ تخفیف ممکن است به خریدهای دوره‌های قبل مربوط باشد">
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end text-muted-foreground">
+                                {row.gb_free ? <Num>{fa(row.gb_free)}</Num> : '—'}
+                            </TableCell>
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 {row.avg_price_per_gb === null ? '—' : <Num>{fa(row.avg_price_per_gb)}</Num>}
                             </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
+                            <TableCell className="pf-body whitespace-nowrap px-3 text-end" title={revenueNote(row) ?? undefined}>
                                 <Num>{fa(row.revenue)}</Num>
-                            </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
-                                <Num>{fa(row.traffic_revenue_gross)}</Num>
-                            </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
-                                <Num>{fa(row.traffic_discount)}</Num>
-                            </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
-                                <Num>{fa(row.traffic_revenue_net)}</Num>
-                            </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
-                                <Num>{fa(row.service_revenue)}</Num>
-                            </TableCell>
-                            <TableCell className="pf-body whitespace-nowrap px-3 text-end">
-                                <Num>{fa(row.unknown_gb_revenue)}</Num>
+                                {revenueNote(row) && <span className="ms-1 text-muted-foreground">*</span>}
                             </TableCell>
                             <TableCell className="pf-body whitespace-nowrap px-3 text-end">
                                 <Num>{fa(row.cost)}</Num>
@@ -167,6 +161,12 @@ export function PanelTable({ rows }: { rows: ProfitAdminRow[] }) {
                     )}
                 </TableBody>
             </Table>
+
+            {visible.some((row) => revenueNote(row)) && (
+                <p className="pf-body text-muted-foreground">
+                    * درآمد این پنل فقط از فروش حجم نیست؛ نشانگر را روی رقم نگه دارید تا جزئیات را ببینید.
+                </p>
+            )}
 
             <div className="flex items-center justify-between gap-3">
                 <span className="pf-body text-muted-foreground">

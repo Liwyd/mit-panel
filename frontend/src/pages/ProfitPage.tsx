@@ -23,7 +23,6 @@ import {
     PanelRankingsCard,
     TargetCard,
     UnitEconomicsCard,
-    UnknownGbNote,
 } from './profit/Sections'
 
 const RANGES = [
@@ -116,9 +115,7 @@ export function ProfitPage() {
                 <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
                     <div>
                         <h1 className="text-2xl font-black tracking-normal md:text-3xl">محاسبه سود</h1>
-                        <p className="pf-body text-muted-foreground">
-                            درآمد خالص فروش ثبت‌شده، هزینه و سود کسب‌وکار، بر پایه‌ی دفتر فروش
-                        </p>
+                        <p className="pf-body text-muted-foreground">درآمد، هزینه و سود هر ماه بر پایه‌ی دفتر فروش</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                         <Select value={activeKey} onValueChange={(v) => setMonthKey(v)} disabled={!months} dir="rtl">
@@ -167,11 +164,10 @@ export function ProfitPage() {
                         <Skeletons />
                     ) : (
                         <>
-                            {/* 2. KPI tiles */}
+                            {/* 1. The month at a glance: four numbers, then where the money came from */}
                             {selected ? (
                                 <>
                                     <KpiTiles s={selected} />
-                                    <UnknownGbNote s={selected} />
                                     <FinancialFlowCard s={selected} />
                                 </>
                             ) : (
@@ -180,15 +176,15 @@ export function ProfitPage() {
                                 </SectionCard>
                             )}
 
-                            {/* 3. Target and forecast */}
+                            {/* 2. Target and forecast */}
                             {selected && settings && (selected.target || selected.forecast) && (
                                 <TargetCard s={selected} settings={settings} />
                             )}
 
-                            {/* 4. Main chart */}
+                            {/* 3. Monthly trend */}
                             <SectionCard
                                 title="روند ماهانه"
-                                subtitle={`درآمد خالص فروش، هزینه و سود خالص در ${fa(rangeMonths)} ماه اخیر`}
+                                subtitle={`درآمد، هزینه و سود خالص در ${fa(rangeMonths)} ماه اخیر`}
                                 action={
                                     months && (
                                         <Button
@@ -212,11 +208,11 @@ export function ProfitPage() {
                                 )}
                             </SectionCard>
 
-                            {/* 5. Daily revenue and payment methods */}
+                            {/* 4. Daily revenue and how sales were recorded */}
                             <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
                                 <SectionCard
-                                    title="درآمد خالص فروش روزانه"
-                                    subtitle={selected ? `${selected.label_fa}` : undefined}
+                                    title="درآمد فروش روزانه"
+                                    subtitle={selected ? `${selected.label_fa} · نقدی و اعتباری` : undefined}
                                 >
                                     {selected?.daily ? (
                                         <DailyChart days={selected.daily} monthKey={selected.key} />
@@ -227,11 +223,27 @@ export function ProfitPage() {
                                 {selected ? (
                                     <MethodsCard s={selected} />
                                 ) : (
-                                    <SectionCard title="روش‌های پرداخت">
+                                    <SectionCard title="روش ثبت فروش">
                                         <Quiet />
                                     </SectionCard>
                                 )}
                             </div>
+
+                            {/* 5. Rankings and the per-panel table */}
+                            <SectionCard
+                                title="رتبه‌بندی پنل‌ها"
+                                subtitle={selected ? `${selected.label_fa} · بر پایه‌ی حجم، درآمد یا سود` : undefined}
+                            >
+                                {selected ? (
+                                    <div className="space-y-6">
+                                        <PanelRankingsCard s={selected} />
+                                        <div className="border-t border-border pt-5">
+                                            <h3 className="pf-body mb-3 font-bold tracking-normal">جزئیات هر پنل</h3>
+                                            <PanelTable key={selected.key} rows={selected.per_admin} />
+                                        </div>
+                                    </div>
+                                ) : <Quiet />}
+                            </SectionCard>
 
                             {/* 6. Price bands and customers */}
                             <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
@@ -245,7 +257,7 @@ export function ProfitPage() {
                                         <SectionCard title="قیمت فروش هر گیگ">
                                             <Quiet />
                                         </SectionCard>
-                                        <SectionCard title="مشتریان">
+                                        <SectionCard title="مشتریان و سهم درآمد">
                                             <Quiet />
                                         </SectionCard>
                                     </>
@@ -264,23 +276,7 @@ export function ProfitPage() {
                                 )}
                             </div>
 
-                            {/* 8. Per panel */}
-                            <SectionCard
-                                title="رتبه‌بندی پنل‌ها"
-                                subtitle={selected ? `${selected.label_fa} · حجم خرید، درآمد فروش و سود` : undefined}
-                            >
-                                {selected ? (
-                                    <div className="space-y-6">
-                                        <PanelRankingsCard s={selected} />
-                                        <div className="border-t border-border pt-5">
-                                            <h3 className="pf-body mb-3 font-bold tracking-normal">جزئیات فروش و سود هر پنل</h3>
-                                            <PanelTable key={selected.key} rows={selected.per_admin} />
-                                        </div>
-                                    </div>
-                                ) : <Quiet />}
-                            </SectionCard>
-
-                            {/* 9. Black Friday */}
+                            {/* 8. Black Friday */}
                             {data.black_friday &&
                                 (data.black_friday.active ||
                                     data.black_friday.purchases > 0 ||
@@ -342,26 +338,27 @@ function MonthsTable({ months }: { months: NonNullable<ProfitOverview['months']>
 function Skeletons() {
     return (
         <div className="space-y-5 md:space-y-6" aria-busy="true" aria-label="در حال بارگذاری">
-            <div className="grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 xl:grid-cols-6">
-                {Array.from({ length: 6 }, (_, i) => (
-                    <SkeletonCard key={i} height="116px" compact />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
+                {Array.from({ length: 4 }, (_, i) => (
+                    <SkeletonCard key={i} height="132px" compact />
                 ))}
             </div>
+            <SkeletonCard height="150px" />
             <SkeletonCard height="180px" />
             <SkeletonCard height="420px" />
             <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
                 <SkeletonCard height="380px" />
                 <SkeletonCard height="380px" />
             </div>
-            <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
-                <SkeletonCard height="400px" />
-                <SkeletonCard height="400px" />
-            </div>
-            <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
-                <SkeletonCard height="460px" />
-                <SkeletonCard height="460px" />
-            </div>
             <SkeletonCard height="720px" />
+            <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
+                <SkeletonCard height="400px" />
+                <SkeletonCard height="400px" />
+            </div>
+            <div className="grid gap-5 md:gap-6 xl:grid-cols-2">
+                <SkeletonCard height="460px" />
+                <SkeletonCard height="460px" />
+            </div>
         </div>
     )
 }

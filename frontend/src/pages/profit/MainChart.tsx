@@ -16,7 +16,7 @@ import { Money, Num } from './parts'
  * revenue - cost = net profit.
  */
 const SERIES = [
-    { key: 'revenue', label: 'درآمد خالص فروش', color: 'var(--pf-s1)' },
+    { key: 'revenue', label: 'درآمد فروش', color: 'var(--pf-s1)' },
     { key: 'cost', label: 'هزینه', color: 'var(--pf-s2)' },
     { key: 'net', label: 'سود خالص', color: 'var(--pf-s3)' },
 ] as const
@@ -94,7 +94,7 @@ export function MainChart({
                     width={width}
                     height={HEIGHT}
                     role="img"
-                    aria-label="نمودار درآمد خالص فروش، هزینه و سود خالص ماهانه"
+                    aria-label="نمودار درآمد فروش، هزینه و سود خالص ماهانه"
                     className="block max-w-none"
                 >
                     {scale.ticks.map((t) => (
@@ -136,7 +136,7 @@ export function MainChart({
                         const tipNode = (
                             <div>
                                 <TipTitle>{row.m.label_fa}</TipTitle>
-                                <TipRow color="var(--pf-s1)" label="درآمد خالص فروش" value={<Money value={row.revenue} />} />
+                                <TipRow color="var(--pf-s1)" label="درآمد فروش" value={<Money value={row.revenue} />} />
                                 <TipRow color="var(--pf-s2)" label="هزینه" value={<Money value={row.cost} />} />
                                 {row.m.fixed_cost > 0 && (
                                     <div className="pf-caption text-muted-foreground">
@@ -200,7 +200,7 @@ export function MainChart({
                                     fill="transparent"
                                     tabIndex={0}
                                     role="button"
-                                    aria-label={`${row.m.label_fa}: درآمد خالص فروش ${fa(row.revenue)}، هزینه ${fa(row.cost)}، سود خالص ${fa(row.net)} تومان`}
+                                    aria-label={`${row.m.label_fa}: درآمد فروش ${fa(row.revenue)}، هزینه ${fa(row.cost)}، سود خالص ${fa(row.net)} تومان`}
                                     className="cursor-pointer outline-none focus-visible:stroke-[hsl(var(--ring))] focus-visible:[stroke-width:2px]"
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter' || e.key === ' ') {
