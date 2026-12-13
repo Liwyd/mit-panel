@@ -26,7 +26,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from backend.bot import db, keyboards, texts
+from backend.bot import bot_requests, db, keyboards, reseller, texts
 from backend.bot.config import bot_config as settings
 from backend.bot.filters import SuperadminFilter
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for, remember_section, superadmin_kb
@@ -690,15 +690,43 @@ async def request_bot(message: Message) -> None:
     if db.get_pending_bot_request(user_id):
         await message.answer(texts.BOT_REQUEST_PENDING, reply_markup=await menu_kb_for(user_id))
         return
+    # A reseller's member asks their reseller first; only an approved request
+    # reaches the superadmin (stage 'superadmin'). Anyone else goes straight on
+    # as ever. If the lookup itself fails, the request takes today's route.
+    owner = _reseller_of_requester(user_id)
+    if owner is not None and await _ask_reseller_first(message, owner):
+        return
     db.create_bot_request(user_id, message.from_user.username)
     await message.answer(texts.BOT_REQUEST_RECEIVED, reply_markup=await menu_kb_for(user_id))
     name = message.from_user.full_name or message.from_user.username or str(user_id)
-    text = texts.BOT_REQUEST_REVIEW.format(name=name, telegram_id=user_id)
-    for superadmin_id in settings.superadmin_id_list:
-        try:
-            await message.bot.send_message(superadmin_id, text)
-        except Exception:
-            continue
+    await bot_requests.notify_superadmins(user_id, name, bot=message.bot)
+
+
+def _reseller_of_requester(telegram_id: int) -> dict | None:
+    try:
+        return reseller.reseller_of_telegram(telegram_id)
+    except Exception:
+        logger.exception("could not tell whether %s is a reseller's member", telegram_id)
+        return None
+
+
+async def _ask_reseller_first(message: Message, owner: dict) -> bool:
+    """File a member's request for their reseller. False means it could not be
+    filed that way, and the caller sends it to the superadmin as before."""
+    user = message.from_user
+    try:
+        request_id = await bot_requests.submit_member_request(
+            owner, user.id, user.username, user.full_name, main=message.bot
+        )
+    except Exception:
+        logger.exception("could not file the request of %s for reseller %s", user.id, owner.get("admin_id"))
+        return False
+    if request_id is None:  # one is already open (cannot happen: checked above)
+        await message.answer(texts.BOT_REQUEST_PENDING, reply_markup=await menu_kb_for(user.id))
+        return True
+    brand = html.escape(str(owner.get("brand_name") or owner.get("username") or ""))
+    await message.answer(texts.RB_BOTREQ_SENT.format(brand=brand), reply_markup=await menu_kb_for(user.id))
+    return True
 
 
 @router.message(F.text == texts.BTN_BOT_REQUESTS, SuperadminFilter())
@@ -720,7 +748,8 @@ async def open_bot_request(call: CallbackQuery, state: FSMContext) -> None:
         return
     request_id = int(call.data.split(":", 1)[1])
     req = db.get_bot_request(request_id)
-    if req is None or req.get("status") != "pending":
+    # A request still waiting for its reseller is not the superadmin's yet.
+    if req is None or req.get("status") != "pending" or (req.get("stage") or "superadmin") != "superadmin":
         await call.answer(texts.NO_BOT_REQUEST, show_alert=True)
         return
     await call.answer()

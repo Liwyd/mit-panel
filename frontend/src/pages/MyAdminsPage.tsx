@@ -11,6 +11,7 @@ import { fa } from './profit/format'
 import { Num, Quiet, SectionCard, SkeletonCard } from './profit/parts'
 import { gbOf } from './reseller/format'
 import { ConfirmDialog, failure } from './reseller/parts'
+import { BotRequestsSection } from './reseller/BotRequestsSection'
 import { CreateMemberDialog, GrantDialog, MemberUsersDialog, PasswordDialog } from './reseller/MemberDialogs'
 import { MemberCards, MemberTable, type MemberActions } from './reseller/MemberList'
 
@@ -142,6 +143,8 @@ export function MyAdminsPage() {
                                 ))}
                             </div>
                         )}
+
+                        <BotRequestsSection />
 
                         <SectionCard
                             title="ادمین‌ها"

@@ -15,6 +15,7 @@ import {
     AdminAnalytics,
     AnalyticsNodePeriod,
     NodeNamesPanel,
+    ResellerBotRequest,
     ResellerCode,
     ResellerInvoice,
     ResellerMe,
@@ -1389,6 +1390,23 @@ export const resellerAPI = {
             throw new Error(response.data.message || 'Failed to load the invoices')
         }
         return response.data.data || []
+    },
+
+    /** The members' mit-seller bot requests that wait for this reseller. */
+    botRequests: async (): Promise<ResellerBotRequest[]> => {
+        const response = await api.get<ResponseModel<ResellerBotRequest[]>>(`/reseller/bot-requests`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to load the bot requests')
+        }
+        return response.data.data || []
+    },
+
+    /** Approving passes the request on to the superadmin; rejecting closes it. */
+    decideBotRequest: async (requestId: number, decision: 'approve' | 'reject'): Promise<void> => {
+        const response = await api.post<ResponseModel<void>>(`/reseller/bot-requests/${requestId}/${decision}`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to answer the request')
+        }
     },
 }
 

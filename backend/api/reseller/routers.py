@@ -14,14 +14,14 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Path, UploadFile, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from backend.auth.auth import get_current_admin
-from backend.bot import reseller
+from backend.bot import bot_requests, reseller
 from backend.bot.reseller import MAX_GB, ResellerError
 from backend.db.engin import get_db
 from backend.schema.output import ResponseModel
@@ -299,3 +299,36 @@ def delete_code(code: str, me: dict = Depends(get_current_reseller)):
 @router.get("/invoices", description="The weekly invoices the superadmin sent you")
 def list_invoices(me: dict = Depends(get_current_reseller)):
     return _ok("ok", reseller.invoices_for(me["telegram_id"]))
+
+
+# ------------------------------------------------------------------ mit-seller bot requests
+
+
+@router.get("/bot-requests", description="Your members' bot requests that wait for your approval")
+def list_bot_requests(me: dict = Depends(get_current_reseller)):
+    return _ok("ok", [bot_requests.describe(me, req) for req in bot_requests.pending_for(me["admin_id"])])
+
+
+@router.post(
+    "/bot-requests/{request_id}/approve",
+    description="Pass a member's bot request on to the superadmin (who is told as for any request)",
+)
+async def approve_bot_request(
+    request_id: int = Path(ge=1, le=2**62), me: dict = Depends(get_current_reseller)
+):
+    # Resolved against THIS reseller only: another reseller's request, an
+    # ordinary buyer's and one already handled all answer the same 404.
+    if not await bot_requests.approve(me["admin_id"], request_id):
+        return _not_found("Request")
+    logger.info("reseller %s approved bot request %s", me["username"], request_id)
+    return _ok("Request sent on")
+
+
+@router.post("/bot-requests/{request_id}/reject", description="Reject a member's bot request")
+async def reject_bot_request(
+    request_id: int = Path(ge=1, le=2**62), me: dict = Depends(get_current_reseller)
+):
+    if not await bot_requests.reject(me["admin_id"], request_id):
+        return _not_found("Request")
+    logger.info("reseller %s rejected bot request %s", me["username"], request_id)
+    return _ok("Request rejected")

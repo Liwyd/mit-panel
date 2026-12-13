@@ -1044,6 +1044,18 @@ export interface ResellerInvoice {
     traffic_gb: number
 }
 
+/** A member's mit-seller bot request waiting for the reseller (GET /reseller/bot-requests). */
+export interface ResellerBotRequest {
+    id: number
+    telegram_id: number
+    telegram_username: string | null
+    /** Full name when the bot knows it, else the @username or the id. */
+    name: string
+    /** The reseller's panels this Telegram account owns. */
+    members: string[]
+    created_at: string | null
+}
+
 export interface ResellerMemberInput {
     username: string
     password: string
