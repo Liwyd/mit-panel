@@ -16,6 +16,7 @@ from backend.bot.config import bot_config
 logger = logging.getLogger(__name__)
 
 _bot_task: asyncio.Task | None = None
+_resellers_task: asyncio.Task | None = None
 
 # A background loop that ever exits on its own would otherwise stay dead for
 # good — one unexpected exception outside a loop's own try/except has already
@@ -107,6 +108,11 @@ async def _run_bot() -> None:
     dp.callback_query.outer_middleware(force_join)
     _attach_routers(dp, all_routers)
 
+    # The resellers' own bots come up beside this one, once the main bot's
+    # setup is done. They are isolated tasks: starting them is never awaited
+    # here and can neither delay nor crash this bot.
+    _start_reseller_bots()
+
     logger.info("Bot polling starting")
     # Keep updates Telegram queued while a brief process restart is in flight.
     # Receipt callbacks/messages are idempotent downstream, so replaying them
@@ -135,6 +141,18 @@ async def _run_bot() -> None:
         logger.info("Bot polling stopped")
 
 
+def _start_reseller_bots() -> None:
+    """Start every reseller's bot in the background. Never raises."""
+    global _resellers_task
+    try:
+        from backend.bot import reseller_runtime
+
+        if _resellers_task is None or _resellers_task.done():
+            _resellers_task = asyncio.create_task(reseller_runtime.start_all())
+    except Exception:
+        logger.exception("could not start the reseller bots; the main bot goes on without them")
+
+
 def start_bot() -> None:
     """Create the asyncio task (called from FastAPI startup)."""
     global _bot_task
@@ -150,7 +168,8 @@ def start_bot() -> None:
 
 
 async def stop_bot() -> None:
-    """Gracefully stop the bot (called from FastAPI shutdown)."""
+    """Gracefully stop the bot (called from FastAPI shutdown), and with it the
+    resellers' bots."""
     global _bot_task
     if _bot_task and not _bot_task.done():
         _bot_task.cancel()
@@ -160,3 +179,9 @@ async def stop_bot() -> None:
             pass
         _bot_task = None
         logger.info("Top-up bot stopped")
+    try:
+        from backend.bot import reseller_runtime
+
+        await reseller_runtime.stop_all()
+    except Exception:
+        logger.exception("could not stop the reseller bots cleanly")

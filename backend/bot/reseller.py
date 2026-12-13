@@ -231,6 +231,27 @@ def is_member_telegram(telegram_id: int | None) -> bool:
     ) is not None
 
 
+def reseller_of_telegram(telegram_id: int | None) -> dict | None:
+    """The active reseller whose member owns this Telegram account, or None.
+
+    A Telegram account may own several panels; if any of them is attached to a
+    reseller the account is that reseller's member (the earliest attachment
+    wins when, against the rules, two resellers hold one account)."""
+    if telegram_id is None:
+        return None
+    return _reseller(_read(
+        "SELECT r.*, ra.username AS username, ra.panel AS own_panel, "
+        "COALESCE(ra.is_active, 1) AS admin_active, "
+        "COALESCE(ra.telegram_id, r.telegram_id) AS telegram_id_effective "
+        "FROM reseller_members m "
+        "JOIN admins a ON a.id = m.admin_id "
+        "JOIN resellers r ON r.admin_id = m.reseller_id AND r.status = 'active' "
+        "JOIN admins ra ON ra.id = r.admin_id "
+        "WHERE a.telegram_id = ? ORDER BY m.attached_at, a.id LIMIT 1",
+        (int(telegram_id),), one=True,
+    ))
+
+
 def topup_redirect_bot(panel_username: str) -> str | None:
     """The reseller bot a member must use to top up, or None (today's flow).
 
@@ -285,6 +306,22 @@ def members(reseller_id: int) -> list[dict]:
         # What MIT Panel has accounted to them; Marzban itself is not asked.
         row["users_count"] = counts.get(row["username"], 0)
         row["used_traffic"] = max(row["initial_traffic"] - row["traffic"], 0)
+    return rows
+
+
+def members_of_telegram(reseller_id: int, telegram_id: int | None) -> list[dict]:
+    """The panels of THIS reseller that a Telegram account owns (what that
+    person sees in the reseller's bot). Another reseller's panels, and panels
+    that belong to nobody's reseller, are not in it."""
+    if telegram_id is None:
+        return []
+    rows = [dict(r) for r in _read(
+        _MEMBER_SELECT + "WHERE m.reseller_id = ? AND a.telegram_id = ? ORDER BY a.username",
+        (reseller_id, int(telegram_id)),
+    )]
+    for row in rows:
+        row["is_active"] = bool(row["is_active"])
+        row["locked"] = db.get_admin_lock(row["username"]) is not None
     return rows
 
 
@@ -640,6 +677,20 @@ def bot_token_in_use(token: str, *, except_reseller: int | None = None) -> bool:
     return row is not None
 
 
+def disable_bot(reseller_id: int, token: str) -> bool:
+    """Switch the bot off after Telegram refused `token`; the token stays on
+    the row so the superadmin can see what failed. Matching the token means a
+    replacement saved in the meantime is never switched off by the old one's
+    late failure."""
+    with transaction() as conn:
+        done = conn.execute(
+            "UPDATE resellers SET bot_enabled = 0, updated_at = ? "
+            "WHERE admin_id = ? AND bot_token = ? AND bot_enabled = 1",
+            (_now(), reseller_id, token),
+        )
+        return done.rowcount == 1
+
+
 # ------------------------------------------------------------------ members
 
 
@@ -747,9 +798,16 @@ def record_grant(conn, reseller_id: int, admin_id: int, byte_count: int, source:
     )
 
 
-def grant_volume(reseller_id: int, member_id: int, gb: float, *, source: str = "grant") -> dict:
+def grant_volume(
+    reseller_id: int, member_id: int, gb: float, *, source: str = "grant", claim=None
+) -> dict:
     """Raise a member's traffic and write the ledger row in one transaction, so
     a crash can neither hand out unbilled volume nor bill volume not handed out.
+
+    `claim(conn)`, when given, runs inside that same transaction before the
+    volume moves; whatever it raises undoes everything. An approved top-up
+    uses it to turn its queue row "approved" in the same breath as the grant,
+    which is what makes a double tap grant exactly once.
 
     Deliberately not db.grant_admin_traffic: that books a free-volume sale that
     the profit report costs, and these GB are costed once, by the invoice that
@@ -770,6 +828,8 @@ def grant_volume(reseller_id: int, member_id: int, gb: float, *, source: str = "
             raise ResellerError("not_found", "No such member")
         if int(member["traffic"] or 0) + amount > 2**63 - 1:
             raise ResellerError("invalid", "gb is too large")
+        if claim is not None:
+            claim(conn)
         conn.execute(
             "UPDATE admins SET traffic = COALESCE(traffic, 0) + ?, "
             "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",

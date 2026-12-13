@@ -1957,3 +1957,226 @@ RESELLER_BILL_SKIPPED = "🤝 فاکتور نماینده <b>{username}</b> صا
 RESELLER_BILL_FAILED = "🤝 صدور فاکتور نماینده <b>{username}</b> با خطا روبه‌رو شد؛ هفته بعد دوباره تلاش می‌شود."
 RESELLER_BILL_NO_TELEGRAM = "آیدی تلگرام او ثبت نشده است."
 RESELLER_BILL_NO_PRICE = "قیمت هر گیگ او تعیین نشده است."
+
+
+# ---- A reseller's own top-up bot (backend/bot/reseller_bots) -----------------
+# Neutral copy: it carries {brand} (the reseller's brand name, already escaped),
+# never MIT's. Labels are BTN_* so the dashboard's copy editor leaves them alone.
+
+# Reply-keyboard labels, member menu
+BTN_RB_TOPUP = "💳 شارژ حجم"
+BTN_RB_MY_PANELS = "📊 پنل‌های من"
+BTN_RB_PASSWORD = "🔑 تغییر رمز"
+BTN_RB_REQUEST_BOT = "🤖 درخواست ربات فروش"
+BTN_RB_SUPPORT = "☎️ پشتیبانی"
+# Reply-keyboard labels, owner menu
+BTN_RB_RECEIPTS = "🧾 رسیدهای در انتظار"
+BTN_RB_MEMBERS = "👥 ادمین‌ها"
+BTN_RB_CODES = "🏷 کدهای تخفیف"
+BTN_RB_SETTINGS = "⚙️ تنظیمات"
+BTN_RB_OCCASION = "🎉 مناسبت"
+BTN_RB_BOT_REQUESTS = "🤖 درخواست‌های ربات"
+# The discount-code step
+BTN_RB_NO_CODE = "⏭ بدون کد تخفیف"
+# Inline buttons
+BTN_RB_APPROVE = "✅ تأیید"
+BTN_RB_REJECT = "❌ رد"
+BTN_RB_GRANT = "➕ افزایش حجم"
+BTN_RB_LOCK = "🔒 قفل"
+BTN_RB_UNLOCK = "🔓 باز کردن قفل"
+BTN_RB_ENABLE = "▶️ فعال‌سازی"
+BTN_RB_DISABLE = "⏸ غیرفعال‌سازی"
+BTN_RB_DELETE = "🗑 حذف"
+BTN_RB_ADD_CODE = "➕ کد جدید"
+BTN_RB_SET_CARD = "💳 شماره کارت"
+BTN_RB_SET_HOLDER = "👤 نام صاحب کارت"
+BTN_RB_SET_MIN = "⬇️ حداقل گیگ"
+BTN_RB_SET_MAX = "⬆️ حداکثر گیگ"
+BTN_RB_SET_PRICE = "💰 قیمت هر گیگ"
+BTN_RB_OCCASION_ON = "🎉 روشن کردن مناسبت"
+BTN_RB_OCCASION_OFF = "⏹ خاموش کردن مناسبت"
+BTN_RB_OCCASION_DAYS = "📅 تعیین مدت (روز)"
+
+# Everyone
+RB_OUTSIDER = "این ربات مخصوص اعضای {brand} است."
+RB_WELCOME_MEMBER = (
+    "سلام {name} 👋\n"
+    "به ربات <b>{brand}</b> خوش آمدید.\n"
+    "از منوی زیر یکی را انتخاب کنید."
+)
+RB_WELCOME_OWNER = (
+    "سلام {name} 👋\n"
+    "این ربات مدیریت شارژ <b>{brand}</b> است؛ رسیدها، ادمین‌ها، کدهای تخفیف و تنظیمات اینجا هستند.\n"
+    "از منوی زیر یکی را انتخاب کنید."
+)
+RB_FALLBACK = "از منوی زیر یکی از گزینه‌های ربات <b>{brand}</b> را انتخاب کنید."
+RB_CANCELLED = "لغو شد."
+RB_WORKING = "⏳ در حال انجام…"
+RB_DONE = "✅ انجام شد"
+RB_PANEL_GONE = "⚠️ این پنل دیگر به حساب شما وصل نیست."
+RB_NOT_A_PHOTO = "⚠️ فایل ارسالی تصویر نیست. لطفاً تصویر رسید را ارسال کنید."
+RB_STRAY_PHOTO = (
+    "🖼 تصویر دریافت شد، اما درخواست شارژ بازی ندارید.\n"
+    "اگر این رسید پرداخت است، اول «💳 شارژ حجم» را بزنید و پس از نمایش شماره کارت، رسید را بفرستید."
+)
+
+# Member: panels
+RB_NO_PANELS = "ℹ️ هیچ پنلی به حساب شما وصل نیست."
+RB_PANELS_HEADER = "▪️ پنل‌های شما:\n\n"
+RB_PANEL_LINE = (
+    "▫️ <b>{username}</b>\n"
+    "   🗄 سرور: {panel}\n"
+    "   📊 باقی‌مانده: {remaining_gb:.2f} از {initial_gb:.2f} گیگابایت\n"
+    "   {expiry}\n"
+    "   وضعیت: {status}\n\n"
+)
+RB_STATUS_ACTIVE = "✅ فعال"
+RB_STATUS_DISABLED = "⏸ غیرفعال"
+RB_STATUS_LOCKED = "🔒 قفل"
+RB_CHOOSE_PANEL = "کدام پنل؟"
+
+# Member: support
+RB_SUPPORT_TEXT = (
+    "☎️ <b>پشتیبانی {brand}</b>\n\n"
+    "برای ارتباط با پشتیبانی پیام بدهید:\n"
+    "👉 {contact}\n\n"
+    "🆔 آیدی عددی شما: <code>{user_id}</code>"
+)
+RB_SUPPORT_NONE = "☎️ برای پشتیبانی با مدیر {brand} در ارتباط باشید."
+
+# Member: top-up
+RB_TOPUP_NOT_READY = "⚠️ شارژ از این ربات هنوز راه‌اندازی نشده است. با مدیر {brand} در ارتباط باشید."
+RB_ASK_AMOUNT = (
+    "💳 <b>شارژ حجم پنل {username}</b>\n\n"
+    "چند گیگابایت می‌خواهید؟ (از {min_gb:g} تا {max_gb:g} گیگ)\n"
+    "قیمت هر گیگابایت: {price} تومان"
+)
+RB_AMOUNT_INVALID = "⚠️ یک عدد معتبر بفرستید؛ مثلاً 200."
+RB_AMOUNT_BELOW = "⚠️ حداقل مقدار خرید {min_gb:g} گیگابایت است."
+RB_AMOUNT_ABOVE = "⚠️ حداکثر مقدار خرید {max_gb:g} گیگابایت است."
+RB_ASK_CODE = "🏷 اگر کد تخفیف دارید بفرستید، وگرنه «بدون کد تخفیف» را بزنید."
+RB_CODE_INVALID = "⚠️ این کد تخفیف معتبر نیست. کد دیگری بفرستید یا «بدون کد تخفیف» را بزنید."
+RB_CARD_INSTRUCTIONS = (
+    "💳 لطفاً مبلغ <b>{price:,}</b> تومان را برای <b>{gb:g}</b> گیگابایت به شماره کارت زیر واریز کنید:\n\n"
+    "<code>{card_number}</code>\n"
+    "{holder_line}"
+    "{discount_line}"
+)
+RB_HOLDER_LINE = "به نام: {holder}\n"
+RB_DISCOUNT_LINE = "🏷 کد {code}: {percent}٪ تخفیف (قیمت بدون کد: {list_amount:,} تومان)\n"
+RB_RECEIPT_SUBMITTED = "⏳ رسید شما ثبت شد و برای بررسی فرستاده شد. نتیجه همین‌جا به شما اطلاع داده می‌شود."
+RB_TOO_MANY_PENDING = "⚠️ شما {limit} رسید در انتظار بررسی دارید. تا بررسی آن‌ها رسید تازه نفرستید."
+
+# Member: password
+RB_ASK_CURRENT_PASSWORD = "🔑 رمز فعلی پنل <b>{username}</b> را بفرستید:"
+RB_ASK_NEW_PASSWORD = "🔑 رمز جدید را بفرستید (۸ تا ۱۰۰ نویسه انگلیسی، شامل حرف و عدد، بدون فاصله):"
+RB_PASSWORD_EMPTY = "⚠️ رمز عبور نمی‌تواند خالی باشد."
+RB_PASSWORD_WEAK = "⚠️ رمز باید ۸ تا ۱۰۰ نویسه انگلیسی و شامل حداقل یک حرف و یک عدد باشد؛ فاصله مجاز نیست. دوباره بفرستید."
+RB_PASSWORD_WRONG = "🚫 رمز فعلی نادرست است. تغییری انجام نشد."
+RB_PASSWORD_FAILED = "⚠️ تغییر رمز انجام نشد: {error}"
+RB_PASSWORD_DONE = "✅ رمز پنل <b>{username}</b> تغییر کرد."
+
+# Member: mit-seller bot request (two stages: the reseller, then the superadmin)
+RB_BOTREQ_SENT = "📨 درخواست شما برای مدیر {brand} فرستاده شد. پس از تأیید ایشان به پشتیبانی می‌رسد."
+RB_BOTREQ_PENDING = "⚠️ شما هم‌اکنون یک درخواست ربات باز دارید."
+RB_BOTREQ_REVIEW = (
+    "📨 <b>درخواست ربات فروش</b>\n\n"
+    "از: {name}\n"
+    "آیدی: <code>{telegram_id}</code>"
+)
+RB_BOTREQ_VIA_PANEL = "\n\nبرای تأیید یا رد، به بخش «مدیریت ادمین‌هایم» در پنل بروید."
+RB_BOTREQ_FORWARDED = "✅ درخواست ربات شما تأیید شد و برای ساخت به پشتیبانی رسید."
+RB_BOTREQ_REJECTED = "❌ درخواست ربات شما رد شد."
+
+# Owner: receipts
+RB_NO_RECEIPTS = "✅ رسیدی در انتظار بررسی نیست."
+RB_RECEIPTS_HEADER = "🧾 رسیدهای در انتظار: {shown} از {total}"
+RB_RECEIPT_CAPTION = (
+    "🧾 <b>رسید شارژ #{id}</b>\n"
+    "▪️ پنل: <code>{username}</code>\n"
+    "🆔 آیدی عددی: <code>{telegram_id}</code>\n"
+    "📊 حجم: {gb:g} گیگابایت\n"
+    "💰 مبلغ: {amount:,} تومان{code_line}"
+)
+RB_RECEIPT_CODE_LINE = "\n🏷 کد تخفیف: {code}"
+RB_RECEIPT_NO_PHOTO = "\n\n(تصویر رسید در دسترس نیست.)"
+RB_RECEIPT_GONE = "⚠️ این رسید پیدا نشد."
+RB_RECEIPT_ALREADY = "ℹ️ این رسید قبلاً بررسی شده است."
+RB_APPROVED_TOAST = "✅ تأیید شد"
+RB_REJECTED_TOAST = "❌ رد شد"
+RB_APPROVED_OWNER = (
+    "✅ رسید #{id} تأیید شد: {gb:g} گیگابایت به <b>{username}</b> اضافه شد (موجودی: {new_gb:.2f} گیگ)."
+)
+RB_APPROVED_MEMBER = (
+    "✅ شارژ شما تأیید شد.\n"
+    "{gb:g} گیگابایت به پنل <b>{username}</b> اضافه شد (موجودی: {new_gb:.2f} گیگابایت)."
+)
+RB_REJECTED_MEMBER = "❌ رسید #{id} شما توسط {brand} رد شد. اگر پرداخت کرده‌اید، با پشتیبانی تماس بگیرید."
+
+# Owner: members
+RB_NO_MEMBERS = "ℹ️ هنوز ادمینی ندارید."
+RB_MEMBERS_TITLE = "👥 ادمین‌های شما ({count}) — یکی را انتخاب کنید:"
+RB_MEMBER_DETAIL = (
+    "👤 <b>{username}</b>\n"
+    "🗄 سرور: {panel}\n"
+    "📊 باقی‌مانده: {remaining_gb:.2f} از {initial_gb:.2f} گیگابایت\n"
+    "وضعیت: {status}"
+)
+RB_MEMBER_GONE = "⚠️ این ادمین پیدا نشد."
+RB_ASK_GRANT_GB = "➕ چند گیگابایت به <b>{username}</b> اضافه شود؟"
+RB_GRANT_INVALID = "⚠️ یک عدد معتبر بفرستید؛ مثلاً 50."
+RB_GRANTED_OWNER = "✅ {gb:g} گیگابایت به <b>{username}</b> اضافه شد (موجودی: {new_gb:.2f} گیگ)."
+RB_GRANTED_MEMBER = "➕ {gb:g} گیگابایت به پنل <b>{username}</b> اضافه شد (موجودی: {new_gb:.2f} گیگابایت)."
+
+# Owner: discount codes
+RB_NO_CODES = "🏷 هنوز کد تخفیفی ندارید."
+RB_CODES_TITLE = "🏷 کدهای تخفیف شما ({count}):"
+RB_CODE_DETAIL = "🏷 <b>{code}</b>\nتخفیف: {percent}٪\nتعداد استفاده: {uses}\nوضعیت: {state}"
+RB_CODE_ON = "✅ فعال"
+RB_CODE_OFF = "⏸ غیرفعال"
+RB_CODE_GONE = "⚠️ این کد پیدا نشد."
+RB_ASK_CODE_NAME = "🏷 کد جدید را بفرستید (۳ تا ۲۴ نویسه: حروف انگلیسی، عدد، _ و -):"
+RB_CODE_NAME_INVALID = "⚠️ کد باید ۳ تا ۲۴ نویسه از حروف انگلیسی، عدد، _ و - باشد."
+RB_ASK_CODE_PERCENT = "🏷 چند درصد تخفیف برای <b>{code}</b>؟ (عدد صحیح ۱ تا ۹۰)"
+RB_CODE_PERCENT_INVALID = "⚠️ یک عدد صحیح از ۱ تا ۹۰ بفرستید."
+RB_CODE_ADDED = "✅ کد <b>{code}</b> با {percent}٪ تخفیف ساخته شد."
+
+# Owner: settings
+RB_SETTINGS_TEXT = (
+    "⚙️ <b>تنظیمات شارژ</b>\n\n"
+    "💳 شماره کارت: <code>{card}</code>\n"
+    "👤 صاحب کارت: {holder}\n"
+    "⬇️ حداقل خرید: {min_gb} گیگ\n"
+    "⬆️ حداکثر خرید: {max_gb} گیگ\n"
+    "💰 قیمت هر گیگ: {price} تومان\n\n"
+    "برای تغییر، یکی را بزنید. تا کارت و قیمت تنظیم نشود، ادمین‌ها نمی‌توانند شارژ کنند."
+)
+RB_SETTING_DEFAULT = "{value} (پیش‌فرض)"
+RB_SETTING_PROMPTS = {
+    "card_number": "💳 شماره کارت (۱۲ تا ۱۹ رقم) را بفرستید. برای پاک‌کردن «-» بفرستید:",
+    "card_holder": "👤 نام صاحب کارت را بفرستید. برای پاک‌کردن «-» بفرستید:",
+    "min_gb": "⬇️ حداقل گیگ هر خرید را بفرستید. «-» یعنی پیش‌فرض:",
+    "max_gb": "⬆️ حداکثر گیگ هر خرید را بفرستید. «-» یعنی پیش‌فرض:",
+    "price_per_gb": "💰 قیمت هر گیگ را به تومان بفرستید:",
+}
+RB_SETTING_NUMBER_INVALID = "⚠️ یک عدد معتبر بفرستید."
+RB_SETTING_SAVED = "✅ ذخیره شد."
+
+# Owner: the occasion
+RB_OCCASION_ON = "🎉 <b>مناسبت روشن است</b>\nتا: {ends}"
+RB_OCCASION_OFF = "🎉 <b>مناسبت خاموش است.</b>\nبا روشن‌کردن آن، تم و بنر مناسبت برای ادمین‌های شما در پنل نمایش داده می‌شود."
+RB_ASK_OCCASION_DAYS = "📅 مناسبت چند روز ادامه داشته باشد؟ (عدد صحیح ۱ تا {max})"
+RB_OCCASION_DAYS_INVALID = "⚠️ یک عدد صحیح از ۱ تا {max} بفرستید."
+
+# Owner: members' bot requests
+RB_NO_BOT_REQUESTS = "✅ درخواست رباتی در انتظار نیست."
+RB_BOT_REQUESTS_HEADER = "🤖 درخواست‌های ربات در انتظار: {count}"
+RB_BOTREQ_APPROVED = "✅ تأیید شد و برای پشتیبانی فرستاده شد"
+RB_BOTREQ_REJECTED_TOAST = "❌ رد شد"
+RB_BOTREQ_GONE = "⚠️ این درخواست دیگر باز نیست."
+
+# Sent through the MAIN bot to a reseller whose bot token Telegram refused.
+RB_TOKEN_REFUSED = (
+    "⚠️ تلگرام توکن ربات شما (@{bot}) را نپذیرفت؛ ربات خاموش شد.\n"
+    "اگر توکن را در BotFather عوض کرده‌اید، توکن تازه را به پشتیبانی بدهید تا دوباره روشن شود."
+)

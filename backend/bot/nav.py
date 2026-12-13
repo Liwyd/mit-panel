@@ -106,6 +106,21 @@ ALL_MENU_TEXTS = {
     texts.BTN_BF_STATS,
     texts.BTN_GRANT_RESELLER,
     texts.BTN_RESELLERS,
+    # A reseller's own bot (backend/bot/reseller_bots) has menus of its own. Its
+    # handlers use their own list (reseller_bots.keyboards.MENU_TEXTS); the
+    # labels are here too so that nothing is left out of this one.
+    texts.BTN_RB_TOPUP,
+    texts.BTN_RB_MY_PANELS,
+    texts.BTN_RB_PASSWORD,
+    texts.BTN_RB_REQUEST_BOT,
+    texts.BTN_RB_SUPPORT,
+    texts.BTN_RB_RECEIPTS,
+    texts.BTN_RB_MEMBERS,
+    texts.BTN_RB_CODES,
+    texts.BTN_RB_SETTINGS,
+    texts.BTN_RB_OCCASION,
+    texts.BTN_RB_BOT_REQUESTS,
+    texts.BTN_RB_NO_CODE,
 }
 
 

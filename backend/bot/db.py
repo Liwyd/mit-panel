@@ -333,6 +333,24 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT,
             UNIQUE (reseller_id, code)
         );
+        CREATE TABLE IF NOT EXISTS reseller_topups (
+            -- A member's card-to-card top-up in their reseller's own bot. The
+            -- row is the whole queue: pending until the reseller approves
+            -- (volume granted in the same transaction) or rejects it.
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reseller_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,                   -- the member's panel
+            telegram_id INTEGER NOT NULL,                -- who paid
+            gb REAL NOT NULL,
+            amount INTEGER NOT NULL,                     -- toman, after any code
+            code TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',      -- pending | approved | rejected
+            file_id TEXT,                                -- the receipt photo, for that bot
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS ix_reseller_topups_queue
+            ON reseller_topups(reseller_id, status);
         CREATE TABLE IF NOT EXISTS reseller_meter_parts (
             -- A metered reseller is billed for their own usage plus their
             -- members'. Each member's Marzban counter is followed here so a
@@ -837,6 +855,11 @@ def init_db() -> None:
             )
             """
         )
+        # Two-stage requests: a reseller's member asks the reseller first
+        # (stage 'reseller'); only an approved one reaches the superadmin
+        # (stage 'superadmin', which every row that existed before is).
+        _ensure_column(conn, "bot_requests", "stage", "TEXT NOT NULL DEFAULT 'superadmin'")
+        _ensure_column(conn, "bot_requests", "reseller_id", "INTEGER")
 
         # Optional bot hosting subscriptions live alongside invoices, not in the
         # ORM's bot/traffic schema. Upgrades are additive and safe to repeat.
@@ -3201,16 +3224,23 @@ def mark_referral_request_reviewed(
 # the create-bot flow with a token and a domain of their own.
 
 
-def create_bot_request(telegram_id: int, username: str | None = None) -> int:
+def create_bot_request(
+    telegram_id: int,
+    username: str | None = None,
+    *,
+    stage: str = "superadmin",
+    reseller_id: int | None = None,
+) -> int:
     with _connect() as conn:
         cur = conn.execute(
-            "INSERT INTO bot_requests (telegram_id, username) VALUES (?, ?)",
-            (telegram_id, username),
+            "INSERT INTO bot_requests (telegram_id, username, stage, reseller_id) VALUES (?, ?, ?, ?)",
+            (telegram_id, username, stage, reseller_id),
         )
         return cur.lastrowid
 
 
 def get_pending_bot_request(telegram_id: int) -> dict | None:
+    """Their open request in whichever stage: one at a time, never two."""
     with _connect() as conn:
         row = conn.execute(
             "SELECT * FROM bot_requests WHERE telegram_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
@@ -3225,24 +3255,57 @@ def get_bot_request(request_id: int) -> dict | None:
         return dict(row) if row else None
 
 
-def list_pending_bot_requests() -> list[dict]:
+def list_pending_bot_requests(stage: str = "superadmin", reseller_id: int | None = None) -> list[dict]:
+    """The open requests of one stage. The superadmin's list is the default and
+    shows only the 'superadmin' stage, so a request still waiting for its
+    reseller is invisible to them."""
+    sql, params = "SELECT * FROM bot_requests WHERE status = 'pending' AND stage = ?", [stage]
+    if reseller_id is not None:
+        sql += " AND reseller_id = ?"
+        params.append(reseller_id)
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM bot_requests WHERE status = 'pending' ORDER BY created_at"
-        ).fetchall()
+        rows = conn.execute(sql + " ORDER BY created_at, id", params).fetchall()
         return [dict(r) for r in rows]
 
 
-def mark_bot_request_reviewed(
-    request_id: int, status: str, reviewed_by: int, reason: str | None = None, admin_id: int | None = None
-) -> bool:
+def promote_bot_request(request_id: int, reseller_id: int) -> bool:
+    """A reseller passes their member's request on to the superadmin. True only
+    for the one call that did it, so a double tap notifies the superadmins once."""
     with _connect() as conn:
         cur = conn.execute(
-            "UPDATE bot_requests SET status = ?, reject_reason = ?, admin_id = ?, "
-            "reviewed_at = datetime('now'), reviewed_by = ? WHERE id = ? AND status = 'pending'",
-            (status, reason, admin_id, reviewed_by, request_id),
+            "UPDATE bot_requests SET stage = 'superadmin' "
+            "WHERE id = ? AND reseller_id = ? AND stage = 'reseller' AND status = 'pending'",
+            (request_id, reseller_id),
         )
         return cur.rowcount == 1
+
+
+def mark_bot_request_reviewed(
+    request_id: int,
+    status: str,
+    reviewed_by: int,
+    reason: str | None = None,
+    admin_id: int | None = None,
+    *,
+    stage: str | None = None,
+    reseller_id: int | None = None,
+) -> bool:
+    """Close an open request. `stage` / `reseller_id`, when given, are part of
+    the match: a reseller can only close a request of their own that is still
+    waiting for them."""
+    sql = (
+        "UPDATE bot_requests SET status = ?, reject_reason = ?, admin_id = ?, "
+        "reviewed_at = datetime('now'), reviewed_by = ? WHERE id = ? AND status = 'pending'"
+    )
+    params: list = [status, reason, admin_id, reviewed_by, request_id]
+    if stage is not None:
+        sql += " AND stage = ?"
+        params.append(stage)
+    if reseller_id is not None:
+        sql += " AND reseller_id = ?"
+        params.append(reseller_id)
+    with _connect() as conn:
+        return conn.execute(sql, params).rowcount == 1
 
 
 # A payment towards a panel's weekly credit. It shares the sales ledger so the
