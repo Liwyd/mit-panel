@@ -975,6 +975,30 @@ async def create_admin_expiry(message: Message, state: FSMContext) -> None:
     await message.answer(texts.ASK_NEW_ADMIN_TELEGRAM, reply_markup=keyboards.cancel_kb())
 
 
+def _record_initial_grant(username: str, traffic_gb: float) -> None:
+    """Book a new panel's starting volume as a free grant.
+
+    Without this row the volume is invisible to the profit ledger and the
+    «صدور فاکتور» flow can't find a grant to turn into a sale. Keyed by the
+    admin id, so it is written once per panel.
+    """
+    try:
+        gb = float(traffic_gb or 0)
+        if not math.isfinite(gb) or gb <= 0:
+            return
+        with sessionLocal() as session:
+            admin = crud.get_admin_by_username(session, username)
+        if admin is None:
+            return
+        db.record_sale(
+            telegram_id=admin.telegram_id, username=admin.username, gb=gb, amount=0,
+            method=db.GRANT_METHOD, source_type="admin_create", source_id=admin.id,
+            revenue_class="adjustment",
+        )
+    except Exception:
+        logger.exception("could not record the initial grant for new panel %s", username)
+
+
 @router.message(CreateAdmin.telegram_id, ~F.text.in_(ALL_MENU_TEXTS))
 async def create_admin_finish(message: Message, state: FSMContext, bot: Bot) -> None:
     raw = (message.text or "").strip()
@@ -1005,6 +1029,8 @@ async def create_admin_finish(message: Message, state: FSMContext, bot: Bot) -> 
             reply_markup=superadmin_kb(message.from_user.id),
         )
         return
+
+    _record_initial_grant(data["new_username"], data["new_traffic"])
 
     expiry = result.get("expiry_date")
     panel_url = settings.panel_link_url

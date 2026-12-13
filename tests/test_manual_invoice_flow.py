@@ -470,3 +470,24 @@ def test_shop_approval_cash_source_only_counts_confirmed_card_payment(monkeypatc
     }
     ordinary_payload, _, _ = shop_router._panel_sale_payload(ordinary, "hosein")
     assert ordinary_payload["cash_received_amount"] == 10_000
+
+
+def test_new_panel_initial_volume_is_an_invoiceable_grant(ledger, monkeypatch, db_session):
+    monkeypatch.setattr(
+        admin_settings, "sessionLocal",
+        sessionmaker(bind=db_session.get_bind(), autoflush=False),
+    )
+    _seed_ledger_admin(ledger, "mosi", 222)
+    db_session.add(Admins(
+        username="mosi", hashed_password="x", telegram_id=222,
+        panel="touch", is_active=True, traffic=200 * 1024**3,
+        initial_traffic=200 * 1024**3,
+    ))
+    db_session.commit()
+
+    admin_settings._record_initial_grant("mosi", 200)
+    admin_settings._record_initial_grant("mosi", 200)  # replay writes nothing
+    admin_settings._record_initial_grant("mosi", 0)
+
+    [grant] = ledger.list_unreclassified_grants("mosi", sold_gb=200)
+    assert grant["source_type"] == "admin_create"
