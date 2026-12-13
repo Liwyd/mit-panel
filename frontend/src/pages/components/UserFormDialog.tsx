@@ -336,7 +336,7 @@ export function UserFormDialog({ isOpen, onClose, onSuccess, user, existingUsern
                                 />
                                 {startsOnConnect && !isEditingHold && (
                                     <p dir="rtl" className="text-xs text-muted-foreground">
-                                        {days} روز اعتبار از لحظهٔ اولین اتصال کاربر شروع می‌شود.
+                                        {days} روز اعتبار از لحظهٔ اولین اتصال کاربر شروع می‌شود. اگر تا ۶۰ روز وصل نشود، کاربر حذف و حجمش برگردانده می‌شود.
                                     </p>
                                 )}
                             </div>

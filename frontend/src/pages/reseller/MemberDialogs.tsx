@@ -495,7 +495,7 @@ function toneOf(user: ClientsOutput): UserTone {
 function UserStatus({ user }: { user: ClientsOutput }) {
     const tone = toneOf(user)
     if (tone === 'onhold') {
-        return <Chip tone="info">در انتظار اولین اتصال{user.on_hold_days ? ` · ${fa(user.on_hold_days)} روز` : ''}</Chip>
+        return <Chip tone="info">در انتظار اولین اتصال{user.on_hold_days ? ` · اعتبار ${fa(user.on_hold_days)} روز` : ''}</Chip>
     }
     if (tone === 'inactive') return <Chip tone="bad">غیرفعال</Chip>
     if (tone === 'online') return <Chip tone="ok">آنلاین</Chip>

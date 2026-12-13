@@ -344,7 +344,7 @@ function StatusText({
                 dir="rtl"
                 className="mt-0.5 inline-flex items-center rounded-full bg-sky-500/10 px-2 py-px text-[11px] font-medium text-sky-600 dark:text-sky-400"
             >
-                در انتظار اولین اتصال{days ? ` · ${days} روز` : ''}
+                در انتظار اولین اتصال{days ? ` · اعتبار ${days} روز` : ''}
             </span>
         )
     }
