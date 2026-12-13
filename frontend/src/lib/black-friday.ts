@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { settingsAPI, type BrandingInfo } from '@/lib/api'
+import { scopedOccasion, subscribeBrand, type Occasion } from '@/lib/brand'
 
 /**
  * The temporary Black Friday theme. The superadmin switches it on in Settings
@@ -8,6 +9,10 @@ import { settingsAPI, type BrandingInfo } from '@/lib/api'
  *
  * The end is remembered in localStorage so index.html can paint the dark theme
  * before React mounts. Without it every load would flash light first.
+ *
+ * A reseller's world has an occasion of its own (lib/brand.ts): a member of a
+ * reseller, or a visitor of a reseller's login link, sees THAT switch and never
+ * MIT's. While such a scope is on, what the global endpoint says is ignored.
  */
 
 export interface BlackFriday {
@@ -20,6 +25,7 @@ const OFF: BlackFriday = { active: false, endsAt: null }
 
 let current: BlackFriday = readCached()
 let request: Promise<BrandingInfo> | null = null
+let scoped = false
 let expiry = 0
 const listeners = new Set<(state: BlackFriday) => void>()
 
@@ -63,6 +69,27 @@ function fromBranding(branding: BrandingInfo | null): BlackFriday {
     return { active: true, endsAt }
 }
 
+function fromOccasion(occasion: Occasion): BlackFriday {
+    if (!occasion.enabled || !occasion.ends_at) return OFF
+    const endsAt = new Date(occasion.ends_at)
+    if (Number.isNaN(endsAt.getTime()) || endsAt.getTime() <= Date.now()) return OFF
+    return { active: true, endsAt }
+}
+
+/** Follow the reseller's occasion while one's world is on screen, MIT's otherwise. */
+function reconcileScope() {
+    const occasion = scopedOccasion()
+    if (occasion) {
+        scoped = true
+        publish(fromOccasion(occasion))
+    } else if (scoped) {
+        scoped = false
+        // Back to MIT's own: drop the reseller's state at once, then ask.
+        publish(OFF)
+        refreshBlackFriday()
+    }
+}
+
 /** The `bf` class swaps the palette; the panel is dark-only while it is on. */
 export function applyClass() {
     const root = document.documentElement
@@ -73,7 +100,9 @@ export function applyClass() {
 export function refreshBlackFriday(): Promise<BrandingInfo> {
     const pending = settingsAPI.getBranding()
     request = pending
-    pending.then((b) => publish(fromBranding(b))).catch(() => { })
+    pending.then((b) => {
+        if (!scoped) publish(fromBranding(b))
+    }).catch(() => { })
     return pending
 }
 
@@ -85,7 +114,7 @@ export function brandingOnce(): Promise<BrandingInfo> {
 function subscribe(listener: () => void) {
     const fn = () => listener()
     listeners.add(fn)
-    if (!request) refreshBlackFriday()
+    if (!request && !scoped) refreshBlackFriday()
     return () => {
         listeners.delete(fn)
     }
@@ -94,3 +123,6 @@ function subscribe(listener: () => void) {
 export function useBlackFriday(): BlackFriday {
     return useSyncExternalStore(subscribe, () => current)
 }
+
+subscribeBrand(reconcileScope)
+reconcileScope()

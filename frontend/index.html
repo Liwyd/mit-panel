@@ -8,6 +8,20 @@
         // then flipped to dark for users on the dark theme.
         (function () {
             try {
+                // A reseller's colour theme (see src/lib/brand.ts): the login
+                // page takes the one remembered for their login link, every
+                // other page the one saved with the signed-in session. Nobody
+                // else has either, so this adds nothing for them.
+                try {
+                    var brandKey = /\/login\/?$/.test(window.location.pathname) ? 'brand-login' : 'mit:brand'
+                    var saved = JSON.parse(localStorage.getItem(brandKey) || 'null')
+                    var brandTheme = saved && saved.branding && saved.branding.theme
+                    if (brandTheme === 'purple' || brandTheme === 'green' || brandTheme === 'blue' || brandTheme === 'gray') {
+                        document.documentElement.classList.add('theme-' + brandTheme)
+                    }
+                } catch (e) {
+                    // Unreadable or missing: the default theme stands.
+                }
                 // Black Friday theme (see src/lib/black-friday.ts): paint it
                 // before React mounts. It is dark-only, the login page included.
                 var bfUntil = Number(localStorage.getItem('bf-until'))

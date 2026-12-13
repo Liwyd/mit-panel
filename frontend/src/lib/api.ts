@@ -15,7 +15,15 @@ import {
     AdminAnalytics,
     AnalyticsNodePeriod,
     NodeNamesPanel,
+    ResellerCode,
+    ResellerInvoice,
+    ResellerMe,
+    ResellerMember,
+    ResellerMemberInput,
+    ResellerSettings,
+    ResellerSummary,
 } from '@/types'
+import type { Branding } from '@/lib/brand'
 import type {
     MonApiRange,
     MonCert,
@@ -511,6 +519,10 @@ export interface BrandingInfo {
     login_title: string
     has_logo: boolean
     black_friday?: BlackFridayState
+    /** Only in the answer for a reseller's login link (`?b=<slug>`). */
+    brand_name?: string
+    logo_url?: string | null
+    theme?: string
 }
 
 export function getLogoUrl(bust = false): string {
@@ -520,8 +532,12 @@ export function getLogoUrl(bust = false): string {
 }
 
 export const settingsAPI = {
-    getBranding: async (): Promise<BrandingInfo> => {
-        const response = await api.get<ResponseModel<BrandingInfo>>(`/dashboard/branding`)
+    // `slug` is a reseller's login link; an unknown one answers with the
+    // ordinary payload, so the caller tells the two apart by `brand_name`.
+    getBranding: async (slug?: string): Promise<BrandingInfo> => {
+        const response = await api.get<ResponseModel<BrandingInfo>>(`/dashboard/branding`, {
+            params: slug ? { b: slug } : undefined,
+        })
         return response.data.data || { login_title: 'MIT Panel', has_logo: false }
     },
 
@@ -1235,6 +1251,173 @@ export const customersAPI = {
         })
         if (!response.data.success) {
             throw new Error(response.data.message || 'Failed to save the threshold')
+        }
+    },
+}
+
+
+// Reseller («نماینده») panel API: /reseller/*, open only to an active reseller
+// (the server reads that from the database on every call). A refusal throws
+// with the interceptor's Persian "خطای <code> — <reason>" message.
+export const resellerAPI = {
+    me: async (): Promise<ResellerMe> => {
+        const response = await api.get<ResponseModel<ResellerMe>>(`/reseller/me`)
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to load the reseller profile')
+        }
+        return response.data.data
+    },
+
+    /** Only the keys given are changed. */
+    saveSettings: async (
+        patch: Partial<ResellerSettings>
+    ): Promise<{ settings: ResellerSettings; branding: Branding }> => {
+        const response = await api.put<ResponseModel<{ settings: ResellerSettings; branding: Branding }>>(
+            `/reseller/settings`,
+            patch
+        )
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to save the settings')
+        }
+        return response.data.data
+    },
+
+    uploadLogo: async (file: File): Promise<Branding> => {
+        const formData = new FormData()
+        formData.append('file', file)
+        const response = await api.post<ResponseModel<{ branding: Branding }>>(`/reseller/logo`, formData, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+        })
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to upload the logo')
+        }
+        return response.data.data.branding
+    },
+
+    deleteLogo: async (): Promise<Branding> => {
+        const response = await api.delete<ResponseModel<{ branding: Branding }>>(`/reseller/logo`)
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to remove the logo')
+        }
+        return response.data.data.branding
+    },
+
+    members: async (): Promise<ResellerMember[]> => {
+        const response = await api.get<ResponseModel<ResellerMember[]>>(`/reseller/members`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to load the members')
+        }
+        return response.data.data || []
+    },
+
+    createMember: async (body: ResellerMemberInput): Promise<ResellerMember> => {
+        const response = await api.post<ResponseModel<ResellerMember>>(`/reseller/members`, body)
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to create the member')
+        }
+        return response.data.data
+    },
+
+    grant: async (memberId: number, gb: number): Promise<{ username: string; new_traffic_bytes: number; added_bytes: number }> => {
+        const response = await api.post<ResponseModel<{ username: string; new_traffic_bytes: number; added_bytes: number }>>(
+            `/reseller/members/${memberId}/grant`,
+            { gb }
+        )
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to add the volume')
+        }
+        return response.data.data
+    },
+
+    /** lock / unlock / enable / disable: one POST, no body. */
+    memberAction: async (memberId: number, action: 'lock' | 'unlock' | 'enable' | 'disable'): Promise<void> => {
+        const response = await api.post<ResponseModel<void>>(`/reseller/members/${memberId}/${action}`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'The action failed')
+        }
+    },
+
+    resetPassword: async (memberId: number, password: string): Promise<void> => {
+        const response = await api.post<ResponseModel<void>>(`/reseller/members/${memberId}/password`, { password })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to change the password')
+        }
+    },
+
+    memberUsers: async (memberId: number): Promise<ClientsOutput[]> => {
+        const response = await api.get<ResponseModel<ClientsOutput[]>>(`/reseller/members/${memberId}/users`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to load the users')
+        }
+        return response.data.data || []
+    },
+
+    codes: async (): Promise<ResellerCode[]> => {
+        const response = await api.get<ResponseModel<ResellerCode[]>>(`/reseller/codes`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to load the discount codes')
+        }
+        return response.data.data || []
+    },
+
+    createCode: async (code: string, percent: number): Promise<ResellerCode> => {
+        const response = await api.post<ResponseModel<ResellerCode>>(`/reseller/codes`, { code, percent })
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to create the code')
+        }
+        return response.data.data
+    },
+
+    updateCode: async (code: string, patch: { percent?: number; enabled?: boolean }): Promise<ResellerCode> => {
+        const response = await api.put<ResponseModel<ResellerCode>>(`/reseller/codes/${encodeURIComponent(code)}`, patch)
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to update the code')
+        }
+        return response.data.data
+    },
+
+    deleteCode: async (code: string): Promise<void> => {
+        const response = await api.delete<ResponseModel<void>>(`/reseller/codes/${encodeURIComponent(code)}`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to delete the code')
+        }
+    },
+
+    invoices: async (): Promise<ResellerInvoice[]> => {
+        const response = await api.get<ResponseModel<ResellerInvoice[]>>(`/reseller/invoices`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to load the invoices')
+        }
+        return response.data.data || []
+    },
+}
+
+// Superadmin side of the reseller tier. Granting the tier stays in the bot (it
+// needs the BotFather token conversation); the panel lists, attaches, detaches.
+export const superadminResellerAPI = {
+    list: async (): Promise<ResellerSummary[]> => {
+        const response = await api.get<ResponseModel<ResellerSummary[]>>(`/superadmin/resellers`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to load the resellers')
+        }
+        return response.data.data || []
+    },
+
+    attach: async (resellerId: number, adminId: number): Promise<void> => {
+        const response = await api.post<ResponseModel<unknown>>(`/superadmin/resellers/${resellerId}/attach`, {
+            admin_id: adminId,
+        })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to attach the admin')
+        }
+    },
+
+    detach: async (resellerId: number, adminId: number): Promise<void> => {
+        const response = await api.post<ResponseModel<unknown>>(`/superadmin/resellers/${resellerId}/detach`, {
+            admin_id: adminId,
+        })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to detach the admin')
         }
     },
 }

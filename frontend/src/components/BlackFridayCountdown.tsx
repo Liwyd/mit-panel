@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useBlackFriday } from '@/lib/black-friday'
+import { useBrand } from '@/lib/brand'
 
 /*
  * Countdown to the end of the Black Friday theme, as a quiet flip clock:
@@ -146,10 +147,14 @@ function formatEnd(date: Date): string {
 const pad = (n: number) => String(n).padStart(2, '0')
 
 // Enough copies to fill the widest card; the overflow is clipped.
-const PRINT = Array.from({ length: 160 }, () => 'MIT VPN BLACK FRIDAY').join(' · ')
+const printFor = (name: string) => Array.from({ length: 160 }, () => `${name} BLACK FRIDAY`).join(' · ')
+const PRINT = printFor('MIT VPN')
 
 export function BlackFridayCountdown() {
     const { active, endsAt } = useBlackFriday()
+    // A reseller's members see their reseller's occasion, under their reseller's name.
+    const { member, branding } = useBrand()
+    const print = member && branding ? printFor(branding.brand_name.toUpperCase()) : PRINT
     const now = useNow(active)
     const [intro] = useState(() => !introSeen())
 
@@ -171,7 +176,7 @@ export function BlackFridayCountdown() {
     return (
         <section className="bf-cd" aria-label="Black Friday countdown">
             <style>{styles}</style>
-            <div className="bf-cd-print" aria-hidden="true">{PRINT}</div>
+            <div className="bf-cd-print" aria-hidden="true">{print}</div>
             <div className="bf-cd-text">
                 <div className="bf-cd-k"><i />Black Friday</div>
                 <div className="bf-cd-t">Ends in</div>

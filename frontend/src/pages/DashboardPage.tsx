@@ -20,6 +20,7 @@ import { bytesToGB, formatTraffic } from '@/lib/traffic-converter'
 import { formatDate, cn } from '@/lib/utils'
 import { getUserRole, getUsername } from '@/lib/auth'
 import { readPersistedDashboard, writePersistedDashboard } from '@/lib/dashboard-cache'
+import { applyDashboardBrand } from '@/lib/brand'
 import { DashboardData, ClientsOutput, MeteredUsage, MarzbanOverview, MarzbanPeriod, MARZBAN_PERIODS, MarzbanNodeStatus, NewsFeedItem } from '@/types'
 import { useBannerImage } from '@/hooks/useBannerImage'
 import { UserList } from './components/UserList'
@@ -369,6 +370,10 @@ export function DashboardPage() {
             }
             setDashboardData(data)
             writeDashboardCache(data)
+            // A reseller's members and the reseller get their brand from here;
+            // an ordinary sub-admin's payload carries none and nothing changes.
+            const owner = getUsername()
+            if (userRole === 'admin' && owner) applyDashboardBrand(owner, data)
             setError(null)
         } catch (err: any) {
             if (fetchId !== latestFetch.current) return

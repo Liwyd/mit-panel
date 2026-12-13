@@ -52,6 +52,41 @@ const EXACT: Record<string, string> = {
     'Failed to reset user usage': 'ریست مصرف کاربر ناموفق بود',
     'Database restored successfully. Please restart the container to apply changes.':
         'دیتابیس با موفقیت بازیابی شد. برای اعمال تغییرات، کانتینر را ری‌استارت کنید.',
+    // Reseller («نماینده») tier
+    'Reseller access required': 'این بخش فقط برای نماینده‌هاست',
+    'No such reseller': 'نماینده پیدا نشد',
+    'No such member': 'چنین ادمینی در میان ادمین‌های شما نیست',
+    'No such admin': 'ادمین پیدا نشد',
+    'No such code': 'چنین کدی وجود ندارد',
+    'That username is already taken': 'این نام کاربری قبلاً گرفته شده است',
+    'An admin with that username already exists': 'ادمینی با این نام کاربری از قبل وجود دارد',
+    'Username may only use English letters, digits, _ . - (3-50 characters)':
+        'نام کاربری فقط می‌تواند حروف انگلیسی، عدد و _ . - باشد (۳ تا ۵۰ نویسه)',
+    'Password must be 8-100 characters with a letter and a digit':
+        'رمز باید ۸ تا ۱۰۰ نویسه و شامل حداقل یک حرف انگلیسی و یک عدد باشد',
+    'That panel is not assigned to you': 'این پنل به شما اختصاص داده نشده است',
+    'Member limit reached': 'به سقف تعداد ادمین‌ها رسیده‌اید',
+    'This member is already locked': 'این ادمین از قبل قفل است',
+    'The member could not be locked': 'قفل کردن ادمین انجام نشد',
+    'This member is not locked': 'این ادمین قفل نیست',
+    'This lock was not set by you': 'این قفل مالی است و شما آن را نگذاشته‌اید',
+    'The member could not be unlocked; try again': 'باز کردن قفل انجام نشد؛ دوباره تلاش کنید',
+    'Unlock this member before changing their password': 'پیش از تغییر رمز، قفل این ادمین را باز کنید',
+    "This member's panel is not a Marzban panel": 'پنل این ادمین از نوع مرزبان نیست',
+    "This is the panel's own service account": 'این حساب سرویس خود پنل است',
+    'That code already exists': 'این کد از قبل وجود دارد',
+    'Code limit reached': 'به سقف تعداد کدها رسیده‌اید',
+    'card_number must be 12-19 digits': 'شماره کارت باید ۱۲ تا ۱۹ رقم باشد',
+    'min_gb cannot be above max_gb': 'حداقل حجم نمی‌تواند از حداکثر بیشتر باشد',
+    'bf_ends_at is required while the occasion is on': 'برای روشن بودن مناسبت، تاریخ پایان لازم است',
+    'The file is empty': 'فایل خالی است',
+    'The file is larger than 512 KB': 'حجم فایل بیش از ۵۱۲ کیلوبایت است',
+    'Animated images are not supported': 'تصویر متحرک پشتیبانی نمی‌شود',
+    'This admin already belongs to a reseller': 'این ادمین از قبل زیرمجموعه‌ی یک نماینده است',
+    'This admin is a member of a reseller; detach them first': 'این ادمین زیرمجموعه‌ی یک نماینده است؛ ابتدا او را جدا کنید',
+    'This admin is already a reseller': 'این ادمین خودش نماینده است',
+    'A reseller cannot be attached to another reseller': 'نماینده را نمی‌شود زیرمجموعه‌ی نماینده‌ی دیگر کرد',
+    'A reseller cannot be their own member': 'نماینده نمی‌تواند زیرمجموعه‌ی خودش باشد',
 }
 
 // Dynamic messages (regex). Use $1 for the captured part.
@@ -65,6 +100,12 @@ const PATTERNS: Array<[RegExp, string]> = [
     [/^Failed to retrieve news: (.+)$/, 'دریافت اخبار ناموفق بود: $1'],
     [/^Failed to add news: (.+)$/, 'افزودن خبر ناموفق بود: $1'],
     [/^Failed to delete news: (.+)$/, 'حذف خبر ناموفق بود: $1'],
+    [/^The (?:PNG|JPEG|WebP) file is .+$/, 'فایل تصویر معتبر نیست'],
+    [/^The image must be at most (\d+)x\d+ pixels$/, 'ابعاد تصویر باید حداکثر $1 در $1 پیکسل باشد'],
+    [/^Marzban rejected the password change \(status (\d+)\)$/, 'مرزبان تغییر رمز را نپذیرفت (کد $1)'],
+    [/^Could not reach Marzban: (.+)$/, 'اتصال به مرزبان برقرار نشد: $1'],
+    [/^This admin is on (.+) billing; turn it off first$/, 'این ادمین روی صورتحساب «$1» است؛ ابتدا آن را خاموش کنید'],
+    [/^Not an active Marzban panel: (.+)$/, 'پنل مرزبانِ فعال نیست: $1'],
 ]
 
 function translate(msg: string): string {

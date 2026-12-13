@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { Branding } from '@/lib/brand'
 
 const USERNAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.\-]*$/
 const USERNAME_RULE = 'Only letters, numbers, underscores, dots and hyphens. Must start with a letter or number.'
@@ -381,6 +382,10 @@ export interface DashboardData {
     /** The caller's pinned users, most recently pinned first. */
     pinned?: PinnedUser[]
     metered?: MeteredUsage
+    /** Reseller («نماینده») tier: present for a reseller's members and the reseller. */
+    branding?: Branding
+    /** The signed-in sub-admin is an active reseller. */
+    reseller?: boolean
     remaining_traffic?: number
     initial_traffic?: number
     expiry_time?: string
@@ -945,4 +950,122 @@ export interface MonStorage {
     db_bytes?: number | null
     wal_bytes?: number | null
     retention?: Record<string, number>
+}
+
+
+// ---------------------------------------------------------------------------
+// Reseller («نماینده») tier (backend/api/reseller, backend/api/superadmin/resellers)
+// ---------------------------------------------------------------------------
+
+/** One of a reseller's sub-admins, as GET /reseller/members lists them. */
+export interface ResellerMember {
+    admin_id: number
+    username: string
+    panel: string
+    is_active: boolean
+    /** Volume left, in bytes. */
+    traffic: number
+    /** Volume ever granted, in bytes. */
+    initial_traffic: number
+    /** What was spent of it (initial minus left), in bytes. */
+    used_traffic: number
+    telegram_id: number | null
+    expiry_date: string | null
+    suspended_reason: string | null
+    attached_at: string
+    reseller_id: number
+    locked: boolean
+    /** 'reseller' for a lock the reseller set; anything else is a billing lock. */
+    lock_reason: string | null
+    last_activity: string | null
+    /** Users MIT Panel has accounted to the member. */
+    users_count: number
+}
+
+export interface ResellerSettings {
+    brand_name: string
+    theme: string
+    bf_enabled: boolean
+    bf_ends_at: string | null
+    card_number: string | null
+    card_holder: string | null
+    min_gb: number | null
+    max_gb: number | null
+    price_per_gb: number | null
+}
+
+export interface ResellerStats {
+    members: number
+    active_members: number
+    locked_members: number
+    disabled_members: number
+    members_remaining_bytes: number
+    /** Granted volume the next weekly invoice will bill. */
+    uninvoiced_grant_bytes: number
+}
+
+export interface ResellerMe {
+    reseller: {
+        admin_id: number
+        username: string
+        telegram_id: number | null
+        slug: string
+        status: string
+        granted_at: string
+    }
+    settings: ResellerSettings
+    branding: Branding
+    bot: { enabled: boolean; username: string | null }
+    /** Panels the reseller may create sub-admins on. */
+    panels: string[]
+    stats: ResellerStats
+    login_links: string[]
+}
+
+export interface ResellerCode {
+    code: string
+    percent: number
+    enabled: boolean
+    uses: number
+    created_at: string
+}
+
+export interface ResellerInvoice {
+    id: number
+    amount: number
+    description: string | null
+    due_at: string | null
+    status: 'pending' | 'paid' | 'cancelled' | string
+    created_at: string
+    paid_at: string | null
+    week_stamp: string | null
+    admin_username: string | null
+    usage_gb: number
+    traffic_gb: number
+}
+
+export interface ResellerMemberInput {
+    username: string
+    password: string
+    panel: string
+    gb: number
+    telegram_id?: number | null
+}
+
+/** What GET /superadmin/resellers lists per reseller (the bot token is never in it). */
+export interface ResellerSummary {
+    admin_id: number
+    username: string
+    status: string
+    slug: string | null
+    brand_name: string | null
+    theme: string | null
+    member_count?: number
+    own_panel: string | null
+    bot_username: string | null
+    has_token: boolean
+    panels: string[]
+    members: ResellerMember[]
+    stats: ResellerStats
+    login_links: string[]
 }

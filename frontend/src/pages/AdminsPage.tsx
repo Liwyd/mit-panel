@@ -8,11 +8,13 @@ import {
     ToggleLeft,
     ToggleRight,
     Search,
+    Unlink,
+    UserPlus,
 } from 'lucide-react'
-import { adminAPI, dashboardAPI } from '@/lib/api'
+import { adminAPI, dashboardAPI, superadminResellerAPI } from '@/lib/api'
 import { bytesToGB } from '@/lib/traffic-converter'
 import { formatDate, cn, calculateRemainingDays } from '@/lib/utils'
-import { AdminOutput } from '@/types'
+import { AdminOutput, ResellerSummary } from '@/types'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -35,6 +37,7 @@ import {
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { AdminFormDialog } from './components/AdminFormDialog'
+import { AttachDialog, DetachDialog, TierBadge, type AdminTier } from './components/ResellerTierDialogs'
 import { PageLayout } from '@/components/PageLayout'
 
 interface ExpandedRow {
@@ -57,10 +60,34 @@ export function AdminsPage() {
     const [showAdminDialog, setShowAdminDialog] = useState(false)
     const [adminToDelete, setAdminToDelete] = useState<number | null>(null)
     const [searchQuery, setSearchQuery] = useState('')
+    // The reseller («نماینده») tier: who is one and whose member each admin is.
+    // A failure here only hides the badges; the page works as it always did.
+    const [resellers, setResellers] = useState<ResellerSummary[]>([])
+    const [attachTarget, setAttachTarget] = useState<AdminOutput | null>(null)
+    const [detachTarget, setDetachTarget] = useState<{ admin: AdminOutput; reseller: ResellerSummary } | null>(null)
 
     useEffect(() => {
         fetchAdmins()
     }, [])
+
+    const tierOf = (admin: AdminOutput): AdminTier => {
+        if (resellers.some((r) => r.admin_id === admin.id)) return { kind: 'reseller' }
+        const parent = resellers.find((r) => r.members.some((m) => m.admin_id === admin.id))
+        return parent ? { kind: 'member', reseller: parent } : { kind: 'plain' }
+    }
+
+    const tierActions = (admin: AdminOutput) => {
+        const tier = tierOf(admin)
+        return {
+            tier,
+            onTier:
+                tier.kind === 'member'
+                    ? () => setDetachTarget({ admin, reseller: tier.reseller })
+                    : tier.kind === 'plain' && resellers.length > 0
+                      ? () => setAttachTarget(admin)
+                      : undefined,
+        }
+    }
 
     const fetchAdmins = async () => {
         try {
@@ -68,6 +95,7 @@ export function AdminsPage() {
             const data = await dashboardAPI.getAdmins()
             setAdmins(data)
             setError(null)
+            superadminResellerAPI.list().then(setResellers).catch(() => setResellers([]))
         } catch (err: any) {
             console.error('Failed to fetch admins:', err)
             setError(err?.message || 'Failed to fetch admins')
@@ -205,6 +233,7 @@ export function AdminsPage() {
                                         }}
                                         onDelete={() => setAdminToDelete(admin.id)}
                                         onToggleStatus={() => handleToggleStatus(admin.id)}
+                                        {...tierActions(admin)}
                                     />
                                 ))}
                             </div>
@@ -241,6 +270,7 @@ export function AdminsPage() {
                                                 }}
                                                 onDelete={() => setAdminToDelete(admin.id)}
                                                 onToggleStatus={() => handleToggleStatus(admin.id)}
+                                                {...tierActions(admin)}
                                             />
                                         ))}
                                     </TableBody>
@@ -264,6 +294,22 @@ export function AdminsPage() {
                     setSelectedAdmin(null)
                 }}
                 admin={selectedAdmin}
+            />
+
+            <AttachDialog
+                admin={attachTarget}
+                resellers={resellers}
+                onClose={() => setAttachTarget(null)}
+                onDone={() => {
+                    fetchAdmins()
+                }}
+            />
+            <DetachDialog
+                target={detachTarget}
+                onClose={() => setDetachTarget(null)}
+                onDone={() => {
+                    fetchAdmins()
+                }}
             />
 
             {/* Delete Confirmation Dialog */}
@@ -295,6 +341,10 @@ interface AdminDetailsRowProps {
     onEdit: () => void
     onDelete: () => void
     onToggleStatus: () => void
+    /** Where the admin stands in the reseller tier; absent until it has loaded. */
+    tier?: AdminTier
+    /** Detach (for a member) or attach (for a plain admin); absent when neither applies. */
+    onTier?: () => void
 }
 
 function AdminDetailsRow({
@@ -304,6 +354,8 @@ function AdminDetailsRow({
     onEdit,
     onDelete,
     onToggleStatus,
+    tier,
+    onTier,
 }: AdminDetailsRowProps) {
     const remainingDays = calculateRemainingDays(admin.expiry_date)
 
@@ -323,7 +375,10 @@ function AdminDetailsRow({
                         />
                     </button>
                 </TableCell>
-                <TableCell className="font-mono text-sm font-semibold">{admin.username}</TableCell>
+                <TableCell className="font-mono text-sm font-semibold">
+                    {admin.username}
+                    {tier && <TierBadge tier={tier} className="ml-2 align-middle font-sans" />}
+                </TableCell>
                 <TableCell className="text-sm">{admin.panel}</TableCell>
                 <TableCell>
                     <div className="text-sm font-medium">
@@ -362,6 +417,17 @@ function AdminDetailsRow({
                     )}
                 </TableCell>
                 <TableCell className="text-right space-x-2">
+                    {tier && onTier && (
+                        <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={onTier}
+                            title={tier.kind === 'member' ? 'جداکردن از نماینده' : 'افزودن به نماینده…'}
+                            aria-label={tier.kind === 'member' ? 'جداکردن از نماینده' : 'افزودن به نماینده'}
+                        >
+                            {tier.kind === 'member' ? <Unlink className="h-4 w-4" /> : <UserPlus className="h-4 w-4" />}
+                        </Button>
+                    )}
                     <Button size="sm" variant="ghost" onClick={onToggleStatus}>
                         {admin.is_active ? (
                             <ToggleRight className="h-4 w-4 text-green-600" />
@@ -412,6 +478,8 @@ function MobileAdminCard({
     onEdit,
     onDelete,
     onToggleStatus,
+    tier,
+    onTier,
 }: AdminDetailsRowProps) {
     const remainingDays = calculateRemainingDays(admin.expiry_date)
 
@@ -424,6 +492,7 @@ function MobileAdminCard({
             >
                 <div className="flex-1 min-w-0">
                     <span className="font-medium text-sm truncate block">{admin.username}</span>
+                    {tier && tier.kind !== 'plain' && <TierBadge tier={tier} className="mt-1" />}
                     <div className="flex items-center gap-2 mt-1">
                         <span className="text-xs text-muted-foreground">{admin.panel}</span>
                         <span className="text-xs text-muted-foreground">•</span>
@@ -502,6 +571,20 @@ function MobileAdminCard({
                     </div>
 
                     <div className="flex flex-wrap gap-2 pt-1">
+                        {tier && onTier && (
+                            <Button
+                                size="sm"
+                                variant="outline"
+                                className="w-full"
+                                onClick={(e) => {
+                                    e.stopPropagation()
+                                    onTier()
+                                }}
+                            >
+                                {tier.kind === 'member' ? <Unlink className="h-3 w-3 mr-1" /> : <UserPlus className="h-3 w-3 mr-1" />}
+                                {tier.kind === 'member' ? 'جداکردن از نماینده' : 'افزودن به نماینده…'}
+                            </Button>
+                        )}
                         <Button
                             size="sm"
                             variant="outline"

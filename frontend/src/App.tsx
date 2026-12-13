@@ -4,6 +4,8 @@ import { ProtectedRoute } from '@/components/ProtectedRoute'
 import { Sidebar } from '@/components/Sidebar'
 import { BlackFridayDust } from '@/components/BlackFridayDust'
 import { DecorBoundary } from '@/components/DecorBoundary'
+import { BrandHeader, BrandName } from '@/components/BrandMark'
+import { ResellerRoute } from '@/components/ResellerRoute'
 import { lazyPage } from '@/lib/lazyPage'
 
 // Each page is its own chunk, fetched when first visited, so opening the
@@ -20,6 +22,8 @@ const TopupBotPage = lazyPage(() => import('@/pages/TopupBotPage'), 'TopupBotPag
 const ProfitPage = lazyPage(() => import('@/pages/ProfitPage'), 'ProfitPage')
 const CustomersPage = lazyPage(() => import('@/pages/CustomersPage'), 'CustomersPage')
 const MonitoringPage = lazyPage(() => import('@/pages/MonitoringPage'), 'MonitoringPage')
+const MyAdminsPage = lazyPage(() => import('@/pages/MyAdminsPage'), 'MyAdminsPage')
+const MyPanelPage = lazyPage(() => import('@/pages/MyPanelPage'), 'MyPanelPage')
 import { Menu, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AppToaster } from '@/components/AppToaster'
@@ -112,6 +116,33 @@ function App() {
                     }
                 />
 
+                {/* The reseller («نماینده») tier: the guard asks the server, not the token. */}
+                <Route
+                    path="/my-admins"
+                    element={
+                        <ProtectedRoute allowedRoles={['admin']}>
+                            <ResellerRoute>
+                                <Layout>
+                                    <MyAdminsPage />
+                                </Layout>
+                            </ResellerRoute>
+                        </ProtectedRoute>
+                    }
+                />
+
+                <Route
+                    path="/my-panel"
+                    element={
+                        <ProtectedRoute allowedRoles={['admin']}>
+                            <ResellerRoute>
+                                <Layout>
+                                    <MyPanelPage />
+                                </Layout>
+                            </ResellerRoute>
+                        </ProtectedRoute>
+                    }
+                />
+
                 <Route
                     path="/panels"
                     element={
@@ -196,7 +227,7 @@ function Layout({ children }: { children: React.ReactNode }) {
                     }`}
             >
                 <div className="flex items-center justify-between border-b px-4 pb-4 pt-[calc(env(safe-area-inset-top)_+_1rem)]">
-                    <span className="font-black text-lg tracking-tight">MIT Panel</span>
+                    <BrandName className="font-black text-lg tracking-tight" />
                     <Button
                         variant="ghost"
                         size="icon"
@@ -213,6 +244,7 @@ function Layout({ children }: { children: React.ReactNode }) {
 
             {/* Desktop Sidebar - Hidden on mobile */}
             <aside className="nx-header hidden md:flex w-64 border-r flex-col flex-shrink-0 h-dvh overflow-hidden">
+                <BrandHeader />
                 <div className="flex-1 overflow-y-auto">
                     <Sidebar />
                 </div>
@@ -232,7 +264,7 @@ function Layout({ children }: { children: React.ReactNode }) {
                     >
                         <Menu className="h-5 w-5" />
                     </Button>
-                    <span className="font-black tracking-tight">MIT Panel</span>
+                    <BrandName className="font-black tracking-tight" />
                 </header>
 
                 <main className="flex-1 min-h-0 flex flex-col overflow-hidden">

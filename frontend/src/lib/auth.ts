@@ -2,6 +2,7 @@ import Cookies from 'js-cookie'
 import { jwtDecode } from 'jwt-decode'
 import { DecodedToken } from '@/types'
 import { clearPersistedDashboards } from './dashboard-cache'
+import { clearSessionBrand, forgetBrandUnlessOwner } from './brand'
 
 const TOKEN_KEY = 'access_token'
 
@@ -12,9 +13,13 @@ export function getToken(): string | undefined {
 export function setToken(token: string): void {
     // Whoever signs in, nobody else's saved dashboard stays in this browser.
     try {
-        clearPersistedDashboards(jwtDecode<DecodedToken>(token).sub)
+        const owner = jwtDecode<DecodedToken>(token).sub
+        clearPersistedDashboards(owner)
+        // Nor does the previous account's reseller brand.
+        forgetBrandUnlessOwner(owner)
     } catch {
         clearPersistedDashboards()
+        clearSessionBrand()
     }
     Cookies.set(TOKEN_KEY, token, {
         httpOnly: false, // Note: httpOnly is not supported in browser cookies via JS
@@ -29,6 +34,8 @@ export function setToken(token: string): void {
 export function removeToken(): void {
     Cookies.remove(TOKEN_KEY)
     clearPersistedDashboards()
+    // A reseller's theme, logo and name belong to the session too.
+    clearSessionBrand()
 }
 
 export function getDecodedToken(): DecodedToken | null {

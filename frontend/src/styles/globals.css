@@ -60,6 +60,13 @@
         --brand-gold: 0 76% 62%;
         --brand-green: 350 65% 60%;
 
+        /* The login page's two drifting crimson lights and the dark page's top
+           glow (an r g b triple). Plain variables so a reseller theme can
+           recolour them; the values here are the red theme's own. */
+        --aurora-2: 346 66% 40%;
+        --aurora-3: 353 70% 52%;
+        --glow: 200 70 70;
+
         /* Surface treatment for cards and the sticky header */
         --surface-gradient: linear-gradient(145deg, #ffffff 0%, #fafafa 100%);
         --surface-highlight: rgba(255, 255, 255, 0.92);
@@ -143,6 +150,110 @@
         --surface-shadow-hover: 0 1px 0 rgba(0, 0, 0, 0.4);
         --header-bg: rgba(16, 15, 15, 0.88);
     }
+
+    /* Reseller colour themes (see src/lib/brand.ts, which puts one of these
+       classes on <html>). Each swaps the brand colour only: primary, accent and
+       focus ring, plus the brand accents, the login lights and the dark glow
+       that are derived from the red. Surfaces, text and the destructive red
+       stay as they are. Red itself is the default and is never offered, so
+       there is no .theme-red.
+
+       The dark block is `.dark.theme-x` (two classes) so it beats both `.dark`
+       and `.bf` whatever the order; the light block comes after them in the
+       file. White text on the primary is at least 4.3:1 everywhere except the
+       two dark themes that use ink instead (green, gray), where white would
+       be under 3:1. */
+    .theme-purple {
+        --primary: 262 60% 54%;
+        --accent: 262 60% 54%;
+        --ring: 262 60% 54%;
+        --brand-blue: 272 58% 58%;
+        --brand-gold: 262 60% 54%;
+        --brand-green: 250 50% 48%;
+        --aurora-2: 272 58% 36%;
+        --aurora-3: 256 62% 50%;
+        --glow: 140 100 220;
+    }
+
+    .dark.theme-purple {
+        --primary: 263 52% 60%;
+        --accent: 263 52% 60%;
+        --ring: 263 52% 60%;
+        --primary-foreground: 0 0% 100%;
+        --accent-foreground: 0 0% 100%;
+        --brand-blue: 272 48% 62%;
+        --brand-gold: 263 52% 60%;
+        --brand-green: 250 60% 72%;
+    }
+
+    .theme-blue {
+        --primary: 217 80% 50%;
+        --accent: 217 80% 50%;
+        --ring: 217 80% 50%;
+        --brand-blue: 205 78% 52%;
+        --brand-gold: 217 80% 50%;
+        --brand-green: 205 75% 42%;
+        --aurora-2: 224 70% 38%;
+        --aurora-3: 205 75% 48%;
+        --glow: 70 120 210;
+    }
+
+    .dark.theme-blue {
+        --primary: 218 66% 54%;
+        --accent: 218 66% 54%;
+        --ring: 218 66% 54%;
+        --primary-foreground: 0 0% 100%;
+        --accent-foreground: 0 0% 100%;
+        --brand-blue: 205 66% 58%;
+        --brand-gold: 218 66% 54%;
+        --brand-green: 205 70% 66%;
+    }
+
+    .theme-green {
+        --primary: 152 62% 31%;
+        --accent: 152 62% 31%;
+        --ring: 152 62% 31%;
+        --brand-blue: 160 58% 38%;
+        --brand-gold: 152 62% 31%;
+        --brand-green: 140 60% 30%;
+        --aurora-2: 164 60% 24%;
+        --aurora-3: 142 56% 38%;
+        --glow: 60 170 120;
+    }
+
+    .dark.theme-green {
+        --primary: 152 44% 44%;
+        --accent: 152 44% 44%;
+        --ring: 152 44% 44%;
+        --primary-foreground: 152 40% 8%;
+        --accent-foreground: 152 40% 8%;
+        --brand-blue: 160 42% 48%;
+        --brand-gold: 152 44% 44%;
+        --brand-green: 140 50% 60%;
+    }
+
+    .theme-gray {
+        --primary: 220 10% 38%;
+        --accent: 220 10% 38%;
+        --ring: 220 10% 38%;
+        --brand-blue: 215 14% 48%;
+        --brand-gold: 220 10% 38%;
+        --brand-green: 215 10% 42%;
+        --aurora-2: 220 12% 28%;
+        --aurora-3: 215 14% 44%;
+        --glow: 140 150 165;
+    }
+
+    .dark.theme-gray {
+        --primary: 220 12% 68%;
+        --accent: 220 12% 68%;
+        --ring: 220 12% 68%;
+        --primary-foreground: 220 14% 9%;
+        --accent-foreground: 220 14% 9%;
+        --brand-blue: 215 14% 62%;
+        --brand-gold: 220 12% 68%;
+        --brand-green: 215 12% 70%;
+    }
 }
 
 @layer base {
@@ -199,7 +310,7 @@
 
     .dark body {
         background-image:
-            radial-gradient(ellipse 80% 55% at 50% -10%, rgba(200, 70, 70, 0.1), transparent 60%);
+            radial-gradient(ellipse 80% 55% at 50% -10%, rgb(var(--glow) / 0.1), transparent 60%);
         background-attachment: fixed;
     }
 }

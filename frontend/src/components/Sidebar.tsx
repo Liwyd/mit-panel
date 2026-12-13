@@ -18,12 +18,15 @@ import {
     Calculator,
     HeartPulse,
     Activity,
+    UsersRound,
+    Palette,
 } from 'lucide-react'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { logout, getUserRole } from '@/lib/auth'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/hooks/useTheme'
 import { settingsAPI } from '@/lib/api'
+import { useBrand } from '@/lib/brand'
 
 interface SidebarProps {
     onItemClick?: () => void
@@ -32,7 +35,16 @@ interface SidebarProps {
 const TOPUP_BOT_URL = 'https://t.me/mitvpnpanelbot'
 const SUPPORT_URL = 'https://t.me/MITsupports'
 
-const navigationItems = [
+interface NavItem {
+    label: string
+    href: string
+    icon: typeof BarChart3
+    roles: string[]
+    /** Only for an active reseller («نماینده»). */
+    reseller?: boolean
+}
+
+const navigationItems: NavItem[] = [
     {
         label: 'Dashboard',
         href: '/',
@@ -62,6 +74,20 @@ const navigationItems = [
         href: '/analytics',
         icon: LineChart,
         roles: ['admin'],
+    },
+    {
+        label: 'مدیریت ادمین‌هایم',
+        href: '/my-admins',
+        icon: UsersRound,
+        roles: ['admin'],
+        reseller: true,
+    },
+    {
+        label: 'مدیریت پنلم',
+        href: '/my-panel',
+        icon: Palette,
+        roles: ['admin'],
+        reseller: true,
     },
     {
         label: 'Admins',
@@ -145,6 +171,7 @@ export function Sidebar({ onItemClick }: SidebarProps) {
     const navigate = useNavigate()
     const userRole = getUserRole()
     const botLocked = useBotLocked(userRole)
+    const { reseller } = useBrand()
     const [version, setVersion] = useState('')
 
     useEffect(() => {
@@ -152,7 +179,7 @@ export function Sidebar({ onItemClick }: SidebarProps) {
     }, [])
 
     const filteredItems = navigationItems.filter(item =>
-        userRole && item.roles.includes(userRole)
+        userRole && item.roles.includes(userRole) && (!item.reseller || reseller)
     )
 
     const handleLogout = () => {

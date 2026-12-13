@@ -1,0 +1,182 @@
+import { useState } from 'react'
+import { Loader2 } from 'lucide-react'
+import { toast } from 'sonner'
+import { superadminResellerAPI } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import {
+    AlertDialog,
+    AlertDialogAction,
+    AlertDialogCancel,
+    AlertDialogContent,
+    AlertDialogDescription,
+    AlertDialogHeader,
+    AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import type { AdminOutput, ResellerSummary } from '@/types'
+
+/** Where an admin stands in the reseller («نماینده») tier. */
+export type AdminTier =
+    | { kind: 'reseller' }
+    | { kind: 'member'; reseller: ResellerSummary }
+    | { kind: 'plain' }
+
+/** The same label the reseller's own bot shows: their brand, else their username. */
+export function resellerLabel(reseller: ResellerSummary): string {
+    return reseller.brand_name || reseller.username
+}
+
+/** Small pills next to an admin's name; nothing for an admin outside the tier. */
+export function TierBadge({ tier, className }: { tier: AdminTier; className?: string }) {
+    if (tier.kind === 'plain') return null
+    return (
+        <span
+            dir="rtl"
+            className={`inline-flex items-center rounded-full border border-transparent bg-primary/10 px-2 py-0.5 text-xs font-bold text-primary ${className ?? ''}`}
+        >
+            {tier.kind === 'reseller' ? 'نماینده' : `زیرمجموعه‌ی ${resellerLabel(tier.reseller)}`}
+        </span>
+    )
+}
+
+export function AttachDialog({
+    admin,
+    resellers,
+    onClose,
+    onDone,
+}: {
+    admin: AdminOutput | null
+    resellers: ResellerSummary[]
+    onClose: () => void
+    onDone: () => void
+}) {
+    return (
+        <Dialog open={admin !== null} onOpenChange={(open) => !open && onClose()}>
+            <DialogContent dir="rtl" lang="fa" className="max-w-sm">
+                {admin && <AttachForm key={admin.id} admin={admin} resellers={resellers} onClose={onClose} onDone={onDone} />}
+            </DialogContent>
+        </Dialog>
+    )
+}
+
+function AttachForm({
+    admin,
+    resellers,
+    onClose,
+    onDone,
+}: {
+    admin: AdminOutput
+    resellers: ResellerSummary[]
+    onClose: () => void
+    onDone: () => void
+}) {
+    const [target, setTarget] = useState('')
+    const [saving, setSaving] = useState(false)
+
+    const submit = async () => {
+        if (!target) return
+        try {
+            setSaving(true)
+            await superadminResellerAPI.attach(Number(target), admin.id)
+            toast.success(`${admin.username} به نماینده افزوده شد`)
+            onDone()
+            onClose()
+        } catch (err) {
+            toast.error(err instanceof Error && err.message ? err.message : 'افزودن به نماینده انجام نشد')
+        } finally {
+            setSaving(false)
+        }
+    }
+
+    return (
+        <>
+            <DialogHeader className="pe-8 text-start sm:text-start">
+                <DialogTitle>افزودن به نماینده</DialogTitle>
+                <DialogDescription>
+                    <bdi dir="ltr" className="font-mono">{admin.username}</bdi> زیرمجموعه‌ی نماینده‌ی انتخابی می‌شود و پنلش با برند او دیده می‌شود. حجم و کاربرانش تغییری نمی‌کنند.
+                </DialogDescription>
+            </DialogHeader>
+            <Select value={target} onValueChange={setTarget} dir="rtl">
+                <SelectTrigger aria-label="نماینده">
+                    <SelectValue placeholder="انتخاب نماینده…" />
+                </SelectTrigger>
+                <SelectContent dir="rtl">
+                    {resellers.map((r) => (
+                        <SelectItem key={r.admin_id} value={String(r.admin_id)}>
+                            {resellerLabel(r)}
+                            {r.brand_name && r.brand_name !== r.username ? ` (${r.username})` : ''}
+                        </SelectItem>
+                    ))}
+                </SelectContent>
+            </Select>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-start">
+                <Button onClick={submit} disabled={!target || saving}>
+                    {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
+                    افزودن
+                </Button>
+                <Button variant="outline" onClick={onClose} disabled={saving}>
+                    انصراف
+                </Button>
+            </div>
+        </>
+    )
+}
+
+export function DetachDialog({
+    target,
+    onClose,
+    onDone,
+}: {
+    target: { admin: AdminOutput; reseller: ResellerSummary } | null
+    onClose: () => void
+    onDone: () => void
+}) {
+    const [saving, setSaving] = useState(false)
+
+    const submit = async () => {
+        if (!target) return
+        try {
+            setSaving(true)
+            await superadminResellerAPI.detach(target.reseller.admin_id, target.admin.id)
+            toast.success(`${target.admin.username} از نماینده جدا شد`)
+            onDone()
+            onClose()
+        } catch (err) {
+            toast.error(err instanceof Error && err.message ? err.message : 'جداکردن از نماینده انجام نشد')
+        } finally {
+            setSaving(false)
+        }
+    }
+
+    return (
+        <AlertDialog open={target !== null} onOpenChange={(open) => !open && !saving && onClose()}>
+            <AlertDialogContent dir="rtl" lang="fa">
+                <AlertDialogHeader className="text-start sm:text-start">
+                    <AlertDialogTitle>جداکردن از نماینده</AlertDialogTitle>
+                    <AlertDialogDescription>
+                        {target && (
+                            <>
+                                <bdi dir="ltr" className="font-mono">{target.admin.username}</bdi> از «{resellerLabel(target.reseller)}» جدا می‌شود و دوباره مستقیم زیر نظر خودتان قرار می‌گیرد.
+                            </>
+                        )}
+                    </AlertDialogDescription>
+                </AlertDialogHeader>
+                <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-start">
+                    <AlertDialogAction
+                        disabled={saving}
+                        onClick={(e) => {
+                            e.preventDefault()
+                            submit()
+                        }}
+                    >
+                        جدا کن
+                    </AlertDialogAction>
+                    <AlertDialogCancel disabled={saving} className="mt-0">
+                        انصراف
+                    </AlertDialogCancel>
+                </div>
+            </AlertDialogContent>
+        </AlertDialog>
+    )
+}

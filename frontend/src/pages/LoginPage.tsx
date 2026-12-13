@@ -3,10 +3,20 @@ import { useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { loginSchema, LoginFormData } from '@/types'
-import { authAPI } from '@/lib/api'
+import { authAPI, settingsAPI } from '@/lib/api'
 import { setToken, getDecodedToken, isTokenValid } from '@/lib/auth'
 import { LoginLogo } from '@/components/LoginLogo'
 import { brandingOnce, useBlackFriday } from '@/lib/black-friday'
+import {
+    brandLogoSrc,
+    parseLoginBranding,
+    resolveLoginSlug,
+    setLoginActive,
+    setLoginBranding,
+    setLoginPending,
+    useBrand,
+    type Branding,
+} from '@/lib/brand'
 import { BlackFridayLogin } from '@/pages/BlackFridayLogin'
 
 const styles = `
@@ -26,10 +36,10 @@ const styles = `
   background:radial-gradient(circle, hsl(var(--brand-blue) / .62), transparent 70%);
   animation:nx-drift-1 24s ease-in-out infinite alternate}
 .nx-aurora-2{width:40vw;height:40vw;min-width:320px;min-height:320px;bottom:-16%;right:-6%;
-  background:radial-gradient(circle, hsl(346 66% 40% / .50), transparent 70%);
+  background:radial-gradient(circle, hsl(var(--aurora-2) / .50), transparent 70%);
   animation:nx-drift-2 30s ease-in-out infinite alternate}
 .nx-aurora-3{width:34vw;height:34vw;min-width:280px;min-height:280px;top:34%;right:22%;
-  background:radial-gradient(circle, hsl(353 70% 52% / .42), transparent 70%);
+  background:radial-gradient(circle, hsl(var(--aurora-3) / .42), transparent 70%);
   animation:nx-drift-3 20s ease-in-out infinite alternate}
 @keyframes nx-drift-1{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(8vw,6vh,0) scale(1.14)}}
 @keyframes nx-drift-2{from{transform:translate3d(0,0,0) scale(1.08)}to{transform:translate3d(-7vw,-5vh,0) scale(1)}}
@@ -48,6 +58,12 @@ const styles = `
 /* The clip and poster sit on pure white; multiply makes that white take the
    card's own colour, so no box shows around the logo. The page is light only. */
 .nx-logo img,.nx-logo video{width:152px;height:152px;display:block;object-fit:contain;background:#fff;mix-blend-mode:multiply;pointer-events:none;user-select:none}
+/* A reseller's own logo: shown as it is, in the same 152px box, never stretched. */
+.nx-logo .nx-brandlogo{background:none;mix-blend-mode:normal}
+.nx-brandmark{width:152px;height:152px;display:flex;align-items:center;justify-content:center;font-size:64px;font-weight:900;line-height:1;color:hsl(var(--primary-foreground));pointer-events:none;user-select:none}
+.nx-brandmark span{width:112px;height:112px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:hsl(var(--primary))}
+.nx-logo-ph{width:152px;height:152px}
+.nx-foot .nx-brandfoot{max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:.04em}
 .nx-title{font-weight:900;font-size:28px;letter-spacing:-.02em;line-height:1.3;margin-bottom:8px;color:hsl(var(--foreground))}
 .nx-sub{font-size:14px;color:hsl(var(--muted-foreground));line-height:1.8;margin-bottom:24px}
 .nx-err{border:1px solid hsl(var(--destructive) / .35);color:hsl(var(--destructive));background:hsl(var(--destructive) / .08);border-radius:12px;padding:11px 13px;font-size:13px;margin-bottom:16px;line-height:1.6}
@@ -66,18 +82,68 @@ const styles = `
 @media (prefers-reduced-motion:reduce){.nx-dot{animation:none}.nx-aurora{animation:none}}
 `
 
+/** A reseller's logo for the login card; their first letter when none is set. */
+function BrandLoginLogo({ brand }: { brand: Branding }) {
+    const src = brandLogoSrc(brand)
+    const [failed, setFailed] = useState(false)
+    return (
+        <div className="nx-logo" role="img" aria-label={brand.brand_name}>
+            {src && !failed ? (
+                <img className="nx-brandlogo" src={src} width={152} height={152} alt="" aria-hidden="true" onError={() => setFailed(true)} />
+            ) : (
+                <div className="nx-brandmark" aria-hidden="true">
+                    <span>{Array.from(brand.brand_name)[0]}</span>
+                </div>
+            )}
+        </div>
+    )
+}
+
 export function LoginPage() {
     const navigate = useNavigate()
     const blackFriday = useBlackFriday()
+    // A reseller's login link (`?b=<slug>`, or the one this browser remembers):
+    // their logo, name and colour replace MIT's until the server says the link
+    // is not one (then MIT's own comes back and the link is forgotten).
+    const { login: brand, loginPending } = useBrand()
+    const [slug] = useState(resolveLoginSlug)
+    const brandPending = !!slug && !brand && loginPending
     const [serverError, setServerError] = useState<string | null>(null)
     const [branding, setBranding] = useState<{ login_title: string; has_logo: boolean }>({
         login_title: 'MIT Panel',
         has_logo: false,
     })
 
+    // While this page is up, its look (theme, occasion, title) is the login
+    // brand's, not the signed-in session's.
     useEffect(() => {
-        brandingOnce().then(setBranding).catch(() => { })
+        setLoginActive(true)
+        return () => setLoginActive(false)
     }, [])
+
+    useEffect(() => {
+        if (!slug) {
+            brandingOnce().then(setBranding).catch(() => { })
+            return
+        }
+        let live = true
+        setLoginPending(true)
+        settingsAPI
+            .getBranding(slug)
+            .then((info) => {
+                if (!live) return
+                const branded = parseLoginBranding(info)
+                setLoginBranding(branded ? slug : null, branded)
+                // Not a reseller's link after all: the payload is MIT's own.
+                if (!branded) setBranding(info)
+            })
+            .catch(() => {
+                if (live) setLoginPending(false)
+            })
+        return () => {
+            live = false
+        }
+    }, [slug])
 
     // Light only, whatever the saved theme is. index.html skips the class on a
     // direct hit; this covers arriving here from inside the app (logging out),
@@ -122,10 +188,13 @@ export function LoginPage() {
         }
     }
 
+    const title = brand ? brand.brand_name : branding.login_title
+
     if (blackFriday.active && blackFriday.endsAt) {
         return (
             <BlackFridayLogin
-                title={branding.login_title}
+                title={title}
+                brand={brand}
                 endsAt={blackFriday.endsAt}
                 serverError={serverError}
                 register={register}
@@ -145,10 +214,22 @@ export function LoginPage() {
             <main className="nx-card">
                 <div className="nx-brand"><span className="nx-dot" /> Panel Access</div>
 
-                <LoginLogo label={branding.login_title} />
+                {brand ? (
+                    <BrandLoginLogo key={brand.logo_url ?? brand.brand_name} brand={brand} />
+                ) : brandPending ? (
+                    <div className="nx-logo" aria-hidden="true"><div className="nx-logo-ph" /></div>
+                ) : (
+                    <LoginLogo label={branding.login_title} />
+                )}
 
                 <h1 className="nx-title">Sign in</h1>
-                <p className="nx-sub">Enter your credentials to access {branding.login_title}.</p>
+                <p className="nx-sub">
+                    {brandPending ? (
+                        'Enter your credentials to continue.'
+                    ) : (
+                        <>Enter your credentials to access <bdi>{title}</bdi>.</>
+                    )}
+                </p>
 
                 {serverError && (
                     <div className="nx-err" dir="auto">{serverError}</div>
@@ -190,7 +271,7 @@ export function LoginPage() {
 
                 <div className="nx-foot">
                     <span>Status · Ready</span>
-                    <span>MIT</span>
+                    {brand ? <span className="nx-brandfoot" dir="auto">{brand.brand_name}</span> : <span>MIT</span>}
                 </div>
             </main>
         </div>

@@ -4,6 +4,7 @@ import type { LoginFormData } from '@/types'
 import { LoginLogo } from '@/components/LoginLogo'
 import { BlackFridayDust } from '@/components/BlackFridayDust'
 import { DecorBoundary } from '@/components/DecorBoundary'
+import { brandLogoSrc, type Branding } from '@/lib/brand'
 
 /*
  * The login page while the Black Friday theme is on: a shop window at night.
@@ -37,6 +38,7 @@ const styles = `
   background:var(--bf-deep);box-shadow:0 0 0 4px #d8d0c2,inset 0 2px 3px rgba(0,0,0,.6)}
 .bf-logo{display:flex;justify-content:center}
 .bf-logo img,.bf-logo video{width:168px;height:168px;display:block;object-fit:contain;background:#fff;mix-blend-mode:multiply;pointer-events:none;user-select:none}
+.bf-mark{display:flex;justify-content:center;align-items:center;width:168px;height:168px;margin:0 auto;font-size:84px;font-weight:900;line-height:1;color:var(--bf-ink-red)}
 .bf-perf{position:relative;height:0;margin:20px -28px 0;border-top:2px dashed rgba(29,26,23,.22)}
 .bf-perf::before,.bf-perf::after{content:"";position:absolute;top:-10px;width:18px;height:18px;border-radius:50%;background:var(--bf-deep)}
 .bf-perf::before{left:-9px}.bf-perf::after{right:-9px}
@@ -98,8 +100,24 @@ const styles = `
 const tagDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'Asia/Tehran' })
 const tagYear = new Intl.DateTimeFormat('en-GB', { year: 'numeric', timeZone: 'Asia/Tehran' })
 
+/** The reseller's logo on the paper tag, or their first letter when none is set. */
+function BrandTag({ brand }: { brand: Branding }) {
+    const src = brandLogoSrc(brand)
+    return (
+        <div className="bf-logo" role="img" aria-label={brand.brand_name}>
+            {src ? (
+                <img src={src} width={168} height={168} alt="" aria-hidden="true" />
+            ) : (
+                <div className="bf-mark" aria-hidden="true">{Array.from(brand.brand_name)[0]}</div>
+            )}
+        </div>
+    )
+}
+
 interface Props {
     title: string
+    /** A reseller's brand: its logo hangs on the tag instead of MIT's. */
+    brand?: Branding | null
     endsAt: Date
     serverError: string | null
     register: UseFormRegister<LoginFormData>
@@ -112,7 +130,7 @@ interface Props {
    pointer leaves, so it reads as paper on a thread. Mouse only, and off for
    reduced motion. Driven by transform on the tag itself, from its live angle,
    so a new target never jumps. */
-export function BlackFridayLogin({ title, endsAt, serverError, register, errors, isSubmitting, onSubmit }: Props) {
+export function BlackFridayLogin({ title, brand, endsAt, serverError, register, errors, isSubmitting, onSubmit }: Props) {
     const stageRef = useRef<HTMLElement>(null)
     const tagRef = useRef<HTMLDivElement>(null)
 
@@ -178,7 +196,7 @@ export function BlackFridayLogin({ title, endsAt, serverError, register, errors,
                     <span className="bf-thread" />
                     <div className="bf-tag" ref={tagRef}>
                         <span className="bf-hole" />
-                        <LoginLogo label={title} className="bf-logo" size={168} />
+                        {brand ? <BrandTag brand={brand} /> : <LoginLogo label={title} className="bf-logo" size={168} />}
                         <div className="bf-perf" />
                         <div className="bf-stub">
                             <div className="bf-event"><span>Black</span><span>Friday</span></div>
