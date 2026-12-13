@@ -50,6 +50,16 @@ _REASON_FA = {
     "unpaid_debt": "بدهی هفتگی پرداخت‌نشده",
 }
 
+# A reseller («نماینده») locking one of their own sub-admins. It is the
+# reseller's decision, not a billing one: nothing in this module's money-driven
+# reconcile may ever release it, and only the reseller (or an explicit
+# superadmin unlock) takes it off.
+RESELLER_REASON = "reseller"
+
+
+def is_reseller_lock(row: dict | None) -> bool:
+    return bool(row) and row.get("reason") == RESELLER_REASON
+
 
 def _age_reached(stamp: str | None) -> bool:
     """Whether an ISO timestamp is at least LOCK_GRACE old.
@@ -133,10 +143,14 @@ async def _notify_admin(bot: Bot, admin_username: str, text: str) -> None:
 
 
 async def lock_admin(
-    bot: Bot, admin_username: str, reason: str = "unpaid_invoice"
+    bot: Bot | None, admin_username: str, reason: str = "unpaid_invoice"
 ) -> bool:
-    """Lock one admin's MIT Panel login; False if anything prevented it."""
-    if db.is_observer_admin(admin_username):
+    """Lock one admin's MIT Panel login; False if anything prevented it.
+
+    `bot` may be None only for the reseller reason, which tells nobody over
+    Telegram: the member sees why on the login page instead."""
+    # Observers are exempt from billing locks; a reseller's own lock is not one.
+    if reason != RESELLER_REASON and db.is_observer_admin(admin_username):
         return False
     if db.get_admin_lock(admin_username):
         return False  # already locked — idempotent
@@ -200,6 +214,8 @@ async def lock_admin(
             "could not record the suspension reason of %s", admin_username,
             exc_info=True,
         )
+    if reason == RESELLER_REASON:
+        return True
     await _notify_superadmins(
         bot,
         texts.ACCESS_LOCKED_SUPERADMIN.format(
@@ -210,7 +226,26 @@ async def lock_admin(
     return True
 
 
-async def release_admin(bot: Bot, admin_username: str) -> bool:
+async def lock_by_reseller(admin_username: str) -> bool:
+    """A reseller locks one of their members (never notifies over Telegram)."""
+    return await lock_admin(None, admin_username, RESELLER_REASON)
+
+
+async def unlock_by_reseller(admin_username: str) -> str:
+    """Release a lock only if the reseller put it there.
+
+    Returns ``"unlocked"``, ``"not_locked"``, ``"not_reseller_lock"`` (a billing
+    lock: the reseller has no say over it) or ``"failed"``.
+    """
+    row = db.get_admin_lock(admin_username)
+    if row is None:
+        return "not_locked"
+    if not is_reseller_lock(row):
+        return "not_reseller_lock"
+    return "unlocked" if await release_admin(None, admin_username) else "failed"
+
+
+async def release_admin(bot: Bot | None, admin_username: str) -> bool:
     """Restore the exact original login hash and clear the lock.
 
     Hash first, row second: if the write fails the row stays and the next
@@ -250,6 +285,8 @@ async def release_admin(bot: Bot, admin_username: str) -> bool:
         )
 
     logger.info("released admin %s", admin_username)
+    if is_reseller_lock(row):
+        return True
     await _notify_superadmins(
         bot, texts.ACCESS_UNLOCKED_SUPERADMIN.format(username=admin_username)
     )
@@ -259,8 +296,11 @@ async def release_admin(bot: Bot, admin_username: str) -> bool:
 
 async def release_if_clear(bot: Bot, admin_username: str) -> bool:
     """Called straight after money lands: unlock now if nothing is still owed."""
-    if db.get_admin_lock(admin_username) is None:
+    row = db.get_admin_lock(admin_username)
+    if row is None:
         return False
+    if is_reseller_lock(row):
+        return False  # paying an invoice does not lift a reseller's lock
     if has_obligation(admin_username):
         return False
     return await release_admin(bot, admin_username)
@@ -268,8 +308,11 @@ async def release_if_clear(bot: Bot, admin_username: str) -> bool:
 
 async def force_release_if_locked(bot: Bot, admin_username: str) -> bool:
     """Unlock regardless of what is still owed (observer marking, manual fix)."""
-    if db.get_admin_lock(admin_username) is None:
+    row = db.get_admin_lock(admin_username)
+    if row is None:
         return False
+    if is_reseller_lock(row):
+        return False  # only the reseller or manual_unlock takes that one off
     return await release_admin(bot, admin_username)
 
 
@@ -309,6 +352,8 @@ async def tick(bot: Bot) -> None:
 
     for row in db.list_admin_locks():
         username = row["admin_username"]
+        if is_reseller_lock(row):
+            continue  # not ours to release: no money decides it
         try:
             if db.is_observer_admin(username):
                 await force_release_if_locked(bot, username)

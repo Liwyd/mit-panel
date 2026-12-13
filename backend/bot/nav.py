@@ -104,6 +104,8 @@ ALL_MENU_TEXTS = {
     texts.BTN_PENDING_REFERRAL_REQUESTS,
     texts.BTN_BLACK_FRIDAY,
     texts.BTN_BF_STATS,
+    texts.BTN_GRANT_RESELLER,
+    texts.BTN_RESELLERS,
 }
 
 
@@ -140,11 +142,11 @@ async def menu_kb_for(user_id: int):
     if user_id in settings.superadmin_id_list:
         return superadmin_kb(user_id)
     if db.is_user_linked(user_id):
-        return keyboards.main_menu_kb()
+        return keyboards.main_menu_kb(user_id)
     # No panel: the wallet and invoices only open once we have billed them.
     if db.has_billing_account(user_id):
-        return keyboards.unlinked_menu_kb()
-    return keyboards.prospect_menu_kb()
+        return keyboards.unlinked_menu_kb(user_id)
+    return keyboards.prospect_menu_kb(user_id)
 
 
 async def cancel_and_show_menu(message: Message, state: FSMContext) -> None:

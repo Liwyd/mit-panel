@@ -22,7 +22,7 @@ from backend.bot.card_payment import send_card_instructions
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for
 from backend.bot.panels import choose_panel, owned_panel
 from backend.bot.states import TopUp
-from backend.bot import consumption, db, metering
+from backend.bot import consumption, db, metering, reseller
 from backend.bot.consumption_ledger import BillingDeferred
 from backend.services.marzban.api import MarzbanAPIError
 from backend.bot.config import bot_config as settings
@@ -33,6 +33,16 @@ router = Router(name="topup")
 
 
 async def _ask_amount(message: Message, state: FSMContext, username: str) -> None:
+    # A reseller's member whose reseller runs a top-up bot of their own buys
+    # volume there, not here. Everyone else goes on exactly as before.
+    reseller_bot = reseller.topup_redirect_bot(username)
+    if reseller_bot:
+        await state.clear()
+        await message.answer(
+            texts.RS_USE_RESELLER_BOT.format(bot=html.escape(reseller_bot)),
+            reply_markup=await menu_kb_for(message.chat.id),
+        )
+        return
     if metering.is_metered_username(username):
         # Billed for real usage: buying GB would only be paid for twice.
         await state.clear()
@@ -113,7 +123,7 @@ async def _price_and_invoice(message: Message, state: FSMContext, amount: float)
     price_per_gb = db.get_effective_price(panel_username)
     if not price_per_gb:
         await state.clear()
-        await message.answer(texts.PRICE_NOT_SET, reply_markup=keyboards.main_menu_kb())
+        await message.answer(texts.PRICE_NOT_SET, reply_markup=keyboards.main_menu_kb(message.chat.id))
         return
 
     total_price = round(amount * price_per_gb)
@@ -177,7 +187,7 @@ async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> N
         except ValueError as exc:
             await call.answer()
             await call.message.answer(
-                texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb()
+                texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb(call.from_user.id)
             )
             return
 
@@ -191,7 +201,7 @@ async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> N
             texts.WALLET_PAID_SUCCESS.format(
                 added_gb=gb, username=username, new_gb=new_gb, balance=balance
             ),
-            reply_markup=keyboards.main_menu_kb(),
+            reply_markup=keyboards.main_menu_kb(call.from_user.id),
         )
         channel_reminder.schedule(bot, telegram_id)
         for superadmin_id in settings.superadmin_id_list:
@@ -247,7 +257,7 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
         except ValueError as exc:
             await call.answer()
             await call.message.answer(
-                texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb()
+                texts.WEEKLY_TOPUP_FAILED.format(error=exc), reply_markup=keyboards.main_menu_kb(call.from_user.id)
             )
             return
 
@@ -261,7 +271,7 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
             texts.WEEKLY_TOPUP_SUCCESS.format(
                 added_gb=gb, username=username, new_gb=new_gb, price=price, debt=debt
             ),
-            reply_markup=keyboards.main_menu_kb(),
+            reply_markup=keyboards.main_menu_kb(call.from_user.id),
         )
         channel_reminder.schedule(bot, telegram_id)
         for superadmin_id in settings.superadmin_id_list:
@@ -303,7 +313,7 @@ async def pay_consumption_credit(call: CallbackQuery, state: FSMContext, bot: Bo
         except (BillingDeferred, MarzbanAPIError, RequestException, ValueError):
             await call.answer()
             await call.message.answer(
-                texts.CONSUMPTION_GRANT_DEFERRED, reply_markup=keyboards.main_menu_kb()
+                texts.CONSUMPTION_GRANT_DEFERRED, reply_markup=keyboards.main_menu_kb(call.from_user.id)
             )
             return
 
@@ -316,7 +326,7 @@ async def pay_consumption_credit(call: CallbackQuery, state: FSMContext, bot: Bo
             texts.CONSUMPTION_TOPUP_SUCCESS.format(
                 added_gb=gb, username=username, new_gb=new_gb
             ),
-            reply_markup=keyboards.main_menu_kb(),
+            reply_markup=keyboards.main_menu_kb(call.from_user.id),
         )
         channel_reminder.schedule(bot, telegram_id)
         for superadmin_id in settings.superadmin_id_list:
@@ -382,7 +392,7 @@ async def get_receipt(message: Message, state: FSMContext, bot: Bot) -> None:
         receipt_path=receipt_path,
     )
 
-    await message.answer(texts.REQUEST_SUBMITTED + texts.RECEIPT_WARNING, reply_markup=keyboards.main_menu_kb())
+    await message.answer(texts.REQUEST_SUBMITTED + texts.RECEIPT_WARNING, reply_markup=keyboards.main_menu_kb(message.from_user.id))
 
     caption = (
         f"🧾 درخواست شارژ حجم جدید #{request_id}\n"

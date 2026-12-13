@@ -1,14 +1,15 @@
-from aiogram.types import CopyTextButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 from backend.bot import black_friday, texts
 
 
-def main_menu_kb() -> ReplyKeyboardMarkup:
+def main_menu_kb(user_id: int | None = None) -> ReplyKeyboardMarkup:
     kb = ReplyKeyboardBuilder()
     # While the event runs the red button sits alone on a first row; the rest of
-    # the layout below is exactly what it is the rest of the year.
-    bf_active = black_friday.is_active()
+    # the layout below is exactly what it is the rest of the year. A reseller's
+    # member (known when `user_id` is passed) is never shown the superadmin's event.
+    bf_active = black_friday.is_active_for(user_id)
     if bf_active:
         kb.row(KeyboardButton(text=texts.BTN_BLACK_FRIDAY, style="danger"))
     kb.button(text=texts.BTN_TOPUP)
@@ -30,12 +31,12 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
     return kb.as_markup(resize_keyboard=True)
 
 
-def unlinked_menu_kb() -> ReplyKeyboardMarkup:
+def unlinked_menu_kb(user_id: int | None = None) -> ReplyKeyboardMarkup:
     """Someone with no panel yet still has an account with us: they can hold a
     balance and be invoiced, so the money side of the bot is open to them. The
     panel button is where activation and the requests live."""
     kb = ReplyKeyboardBuilder()
-    bf_active = black_friday.is_active()
+    bf_active = black_friday.is_active_for(user_id)
     if bf_active:
         kb.row(KeyboardButton(text=texts.BTN_BLACK_FRIDAY, style="danger"))
     kb.button(text=texts.BTN_WALLET)
@@ -51,10 +52,10 @@ def unlinked_menu_kb() -> ReplyKeyboardMarkup:
     return kb.as_markup(resize_keyboard=True)
 
 
-def prospect_menu_kb() -> ReplyKeyboardMarkup:
+def prospect_menu_kb(user_id: int | None = None) -> ReplyKeyboardMarkup:
     """Shown to users who have no panel yet — shop-style."""
     kb = ReplyKeyboardBuilder()
-    bf_active = black_friday.is_active()
+    bf_active = black_friday.is_active_for(user_id)
     if bf_active:
         kb.row(KeyboardButton(text=texts.BTN_BLACK_FRIDAY, style="danger"))
     kb.button(text=texts.BTN_REQUEST_PANEL)
@@ -146,8 +147,10 @@ def users_section_kb() -> ReplyKeyboardMarkup:
     return _reply_kb(
         texts.BTN_SEARCH_USER,
         texts.BTN_BROADCAST,
+        texts.BTN_GRANT_RESELLER,
+        texts.BTN_RESELLERS,
         texts.BTN_BACK,
-        layout=(2, 1),
+        layout=(2, 2, 1),
     )
 
 
@@ -308,13 +311,13 @@ def bf_open_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def forecast_kb(username: str, show_buy: bool) -> InlineKeyboardMarkup:
+def forecast_kb(username: str, show_buy: bool, telegram_id: int | None = None) -> InlineKeyboardMarkup:
     """The daily forecast's buttons: «شارژ پنل» when it warrants one, the Black
     Friday entry during the event, and always a way to stop the daily message."""
     kb = InlineKeyboardBuilder()
     if show_buy:
         kb.button(text=texts.BTN_TOPUP_THIS_PANEL, callback_data=f"pick:topup:{username}")
-    if black_friday.is_active():
+    if black_friday.is_active_for(telegram_id):
         kb.button(text=texts.BTN_BF_OPEN, callback_data="bf_open")
     kb.button(text=texts.BTN_FORECAST_UNSUBSCRIBE, callback_data="fc_sub:off")
     kb.adjust(1)
@@ -796,5 +799,80 @@ def confirm_metered_kb(admin_id: int, turning_on: bool) -> InlineKeyboardMarkup:
     else:
         kb.button(text=texts.BTN_METERED_OFF, callback_data=f"metoff:{admin_id}")
     kb.button(text=texts.BTN_METERED_CANCEL, callback_data="met_no")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+# ---- «نماینده» (reseller) management -------------------------------------------
+
+RESELLER_PAGE_SIZE = 8
+
+
+def reseller_picker_kb(
+    items: list[tuple[int, str]], pick: str, nav: str, page: int = 0
+) -> InlineKeyboardMarkup:
+    """One button per (id, label), a page at a time. A tap sends `<pick>:<id>`;
+    the arrows send `<nav>:<page>`."""
+    last = max(0, (len(items) - 1) // RESELLER_PAGE_SIZE)
+    page = max(0, min(page, last))
+    kb = InlineKeyboardBuilder()
+    for item_id, label in items[page * RESELLER_PAGE_SIZE : (page + 1) * RESELLER_PAGE_SIZE]:
+        kb.button(text=label, callback_data=f"{pick}:{item_id}")
+    kb.adjust(1)
+    arrows = InlineKeyboardBuilder()
+    if page:
+        arrows.button(text=texts.BTN_RS_PREV, callback_data=f"{nav}:{page - 1}")
+    if page < last:
+        arrows.button(text=texts.BTN_RS_NEXT, callback_data=f"{nav}:{page + 1}")
+    if page or page < last:
+        kb.attach(arrows)
+    return kb.as_markup()
+
+
+def reseller_panels_kb(names: list[str], selected: list[str], toggle: str, done: str) -> InlineKeyboardMarkup:
+    """Panel toggles (a tick marks the chosen ones) and the «ادامه» button."""
+    kb = InlineKeyboardBuilder()
+    for index, name in enumerate(names):
+        mark = "✅ " if name in selected else ""
+        kb.button(text=f"{mark}{name}", callback_data=f"{toggle}:{index}")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text=texts.BTN_RS_CONTINUE, callback_data=done))
+    return kb.as_markup()
+
+
+def reseller_bot_choice_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RS_BOT_YES, callback_data="rsg_bot:1")
+    kb.button(text=texts.BTN_RS_BOT_NO, callback_data="rsg_bot:0")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def reseller_actions_kb(reseller_id: int, has_bot: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RS_MEMBERS, callback_data=f"rsl_mem:{reseller_id}")
+    kb.button(text=texts.BTN_RS_PANELS, callback_data=f"rsl_pan:{reseller_id}")
+    kb.button(text=texts.BTN_RS_TOKEN, callback_data=f"rsl_tok:{reseller_id}")
+    if has_bot:
+        kb.button(text=texts.BTN_RS_REMOVE_BOT, callback_data=f"rsl_rmbot:{reseller_id}")
+    kb.button(text=texts.BTN_RS_REVOKE, callback_data=f"rsl_rev:{reseller_id}")
+    kb.adjust(2, 2 if has_bot else 1, 1)
+    return kb.as_markup()
+
+
+def reseller_members_kb(reseller_id: int, members: list[dict]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for member in members[:40]:
+        kb.button(text=f"➖ {member['username']}", callback_data=f"rsl_det:{reseller_id}:{member['admin_id']}")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text=texts.BTN_RS_ATTACH, callback_data=f"rsl_attach:{reseller_id}"))
+    kb.row(InlineKeyboardButton(text=texts.BTN_RS_BACK, callback_data=f"rsl_open:{reseller_id}"))
+    return kb.as_markup()
+
+
+def reseller_revoke_kb(reseller_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RS_REVOKE_YES, callback_data=f"rsl_revok:{reseller_id}")
+    kb.button(text=texts.BTN_RS_BACK, callback_data=f"rsl_open:{reseller_id}")
     kb.adjust(1)
     return kb.as_markup()

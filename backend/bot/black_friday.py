@@ -60,6 +60,25 @@ def is_active() -> bool:
         return False
 
 
+def hidden_for(telegram_id: int | None) -> bool:
+    """True when the superadmin's event must not be shown to this person: they
+    are a reseller's member (the reseller runs their own). False for everyone
+    else, and on any failure: the event is never hidden by accident."""
+    if telegram_id is None:
+        return False
+    try:
+        from backend.bot import reseller
+
+        return reseller.is_member_telegram(telegram_id)
+    except Exception:
+        return False
+
+
+def is_active_for(telegram_id: int | None) -> bool:
+    """`is_active()` for one person (see `hidden_for`)."""
+    return is_active() and not hidden_for(telegram_id)
+
+
 def time_left_text(now: datetime | None = None) -> str | None:
     """«N روز و M ساعت» until the event ends, or None when it is not running.
     Never raises, for the same reason as `is_active`."""

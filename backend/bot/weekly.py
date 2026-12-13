@@ -207,6 +207,18 @@ async def tick(bot: Bot) -> None:
         db.set_setting("weekly_settlement_week", stamp)
         logger.info("weekly settlement completed")
 
+    # «نماینده»: one invoice per reseller for the GB they handed out this week.
+    # With no resellers it finds nothing to do and leaves no trace.
+    if now.weekday() == SETTLEMENT_WEEKDAY and not _already_ran("reseller_billing_week", stamp):
+        try:
+            from backend.bot import reseller_billing
+
+            if await reseller_billing.run_weekly(bot, stamp):
+                db.set_setting("reseller_billing_week", stamp)
+                logger.info("reseller billing completed")
+        except Exception as exc:  # never let it disturb the cadence around it
+            logger.error(f"reseller billing failed: {exc}")
+
     # Every other day, chase whatever is still unpaid. Wednesday and Friday are
     # skipped because those days already send their own message.
     if now.weekday() not in (REMINDER_WEEKDAY, SETTLEMENT_WEEKDAY):

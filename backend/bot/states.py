@@ -205,3 +205,19 @@ class PanelHistory(StatesGroup):
 
 class MaintenancePrice(StatesGroup):
     value = State()
+
+
+class GrantReseller(StatesGroup):
+    """«🤝 دادن نمایندگی»: pick the admin, the panels, then (optionally) the bot token."""
+
+    pick_admin = State()
+    pick_panels = State()
+    ask_bot = State()
+    token = State()
+
+
+class ResellerManage(StatesGroup):
+    """«👥 نماینده‌ها»: the inline screens that edit one reseller."""
+
+    panels = State()
+    token = State()

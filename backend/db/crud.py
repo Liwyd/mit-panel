@@ -212,6 +212,33 @@ def remove_admin(db: Session, admin_id: int) -> bool:
             db.query(AdminUsageHourly).filter(AdminUsageHourly.admin_id == admin_id).delete(
                 synchronize_session=False
             )
+        # A deleted admin leaves any reseller tier they were in: as a member
+        # they are detached, as a reseller they are revoked (their members go
+        # back to the superadmin; grants and invoices stay). Nothing happens
+        # unless those tables hold a row for this id.
+        if _table_exists(db, "reseller_members"):
+            if _table_exists(db, "admin_locks"):
+                # Members the departing reseller had locked would otherwise stay
+                # locked with no one left to lift it: give them their own hash back.
+                held = (
+                    "SELECT l.admin_username FROM admin_locks l WHERE l.reason = 'reseller' "
+                    "AND l.admin_username IN (SELECT a.username FROM admins a "
+                    "JOIN reseller_members m ON m.admin_id = a.id WHERE m.reseller_id = :id)"
+                )
+                db.execute(text(
+                    "UPDATE admins SET suspended_reason = NULL, hashed_password = "
+                    "(SELECT l.original_hashed_password FROM admin_locks l "
+                    "WHERE l.admin_username = admins.username) "
+                    f"WHERE username IN ({held})"
+                ), {"id": admin_id})
+                db.execute(text(f"DELETE FROM admin_locks WHERE admin_username IN ({held})"), {"id": admin_id})
+            db.execute(text("DELETE FROM reseller_members WHERE admin_id = :id OR reseller_id = :id"), {"id": admin_id})
+            db.execute(text("DELETE FROM reseller_meter_parts WHERE admin_id = :id OR reseller_id = :id"), {"id": admin_id})
+        if _table_exists(db, "resellers"):
+            db.execute(
+                text("UPDATE resellers SET status = 'revoked', bot_enabled = 0 WHERE admin_id = :id"),
+                {"id": admin_id},
+            )
         # SQLite doesn't enforce the FK's ON DELETE here; unassign by hand so
         # the bot stays (superadmin-only) instead of pointing at a dead id.
         db.query(TelegramBots).filter(TelegramBots.admin_id == admin_id).update({TelegramBots.admin_id: None})

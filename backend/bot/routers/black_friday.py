@@ -46,7 +46,7 @@ async def _enter(message: Message, state: FSMContext, user_id: int) -> None:
     """Open the section for `user_id`. `message` is only where replies go: for a
     button on a bot message it was sent by the bot, hence the explicit id."""
     await state.clear()
-    if not black_friday.is_active():
+    if not black_friday.is_active_for(user_id):
         await message.answer(texts.BF_ENDED, reply_markup=await menu_kb_for(user_id))
         return
 
@@ -88,7 +88,7 @@ async def picked_panel(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer(texts.NOT_LINKED_RETRY, show_alert=True)
         return
     await call.answer()
-    if not black_friday.is_active():
+    if not black_friday.is_active_for(call.from_user.id):
         await call.message.answer(texts.BF_ENDED, reply_markup=await menu_kb_for(call.from_user.id))
         return
     if black_friday.has_open_bills(call.from_user.id):
@@ -182,7 +182,7 @@ async def pick_item(call: CallbackQuery, state: FSMContext) -> None:
     except ValueError:
         await call.answer(texts.BF_ITEM_GONE, show_alert=True)
         return
-    if not black_friday.is_active():
+    if not black_friday.is_active_for(call.from_user.id):
         await call.answer()
         await call.message.answer(texts.BF_ENDED, reply_markup=await menu_kb_for(call.from_user.id))
         return
@@ -217,7 +217,7 @@ async def _show_packages(message: Message, state: FSMContext) -> None:
 
 async def _gate(message: Message, state: FSMContext, user_id: int) -> bool:
     """Whether the event is still on and nothing is owed; otherwise says why."""
-    if not black_friday.is_active():
+    if not black_friday.is_active_for(user_id):
         await state.clear()
         await message.answer(texts.BF_ENDED, reply_markup=await menu_kb_for(user_id))
         return False
@@ -270,7 +270,7 @@ async def pick_package(call: CallbackQuery, state: FSMContext) -> None:
     choice = call.data.split(":", 1)[1]
     user_id = call.from_user.id
 
-    if not black_friday.is_active() or black_friday.has_open_bills(user_id):
+    if not black_friday.is_active_for(user_id) or black_friday.has_open_bills(user_id):
         await call.answer()
         await _gate(call.message, state, user_id)
         return
@@ -352,7 +352,7 @@ async def pick_target(call: CallbackQuery, state: FSMContext) -> None:
     if not selection or len(parts) < 2 or parts[1] not in ("new", "p"):
         await call.answer(texts.BF_NOT_AVAILABLE, show_alert=True)
         return
-    if not black_friday.is_active() or black_friday.has_open_bills(user_id):
+    if not black_friday.is_active_for(user_id) or black_friday.has_open_bills(user_id):
         await call.answer()
         await _gate(call.message, state, user_id)
         return
@@ -599,7 +599,7 @@ async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> N
         if not bf or not offer_id or bf.get("offer_id") != offer_id:
             await call.answer(texts.BF_NOT_AVAILABLE, show_alert=True)
             return
-        if not black_friday.is_active():
+        if not black_friday.is_active_for(user_id):
             await call.answer()
             await state.clear()
             await call.message.answer(
@@ -892,7 +892,7 @@ async def show_card_payment(call: CallbackQuery, state: FSMContext) -> None:
     if not bf:
         await call.answer(texts.BF_NOT_AVAILABLE, show_alert=True)
         return
-    if not black_friday.is_active():
+    if not black_friday.is_active_for(user_id):
         await call.answer()
         await state.clear()
         await call.message.answer(texts.BF_ENDED_PAYMENT, reply_markup=await menu_kb_for(user_id))

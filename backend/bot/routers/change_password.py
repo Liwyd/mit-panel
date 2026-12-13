@@ -84,12 +84,12 @@ async def get_new_password(message: Message, state: FSMContext, bot: Bot) -> Non
             if "Current password is incorrect" in str(exc)
             else texts.PASSWORD_CHANGE_FAILED.format(error=exc)
         )
-        await message.answer(text, reply_markup=keyboards.main_menu_kb())
+        await message.answer(text, reply_markup=keyboards.main_menu_kb(message.from_user.id))
         return
 
     await message.answer(
         texts.PASSWORD_APPLIED_ADMIN.format(username=username),
-        reply_markup=keyboards.main_menu_kb(),
+        reply_markup=keyboards.main_menu_kb(message.from_user.id),
     )
 
     notice = texts.PASSWORD_CHANGE_NOTIFY_SUPERADMIN.format(

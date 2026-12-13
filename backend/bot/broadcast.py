@@ -67,7 +67,21 @@ def audience(kind: str) -> list[int]:
 
     users = db.list_linked_users() if kind == "linked" else db.list_known_users()
     admins = set(bot_config.superadmin_id_list)
-    return [u for u in users if u not in admins]
+    # A reseller's members hear from their reseller, not from the superadmin.
+    members = _reseller_members()
+    return [u for u in users if u not in admins and u not in members]
+
+
+def _reseller_members() -> set[int]:
+    """Telegram ids that belong to a reseller's members; empty with no resellers
+    (and on any failure: a broadcast must never be blocked by this)."""
+    try:
+        from backend.bot import reseller
+
+        return reseller.member_telegram_ids()
+    except Exception:
+        logger.exception("could not read the reseller members; broadcasting without the exclusion")
+        return set()
 
 
 def is_running() -> bool:

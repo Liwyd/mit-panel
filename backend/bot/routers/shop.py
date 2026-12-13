@@ -559,7 +559,7 @@ async def panel_request_approve(call: CallbackQuery, bot: Bot) -> None:
             creds_text,
             reply_markup=keyboards.panel_login_kb(),
         )
-        await bot.send_message(req["telegram_id"], texts.PANEL_MENU_PROMPT, reply_markup=keyboards.main_menu_kb())
+        await bot.send_message(req["telegram_id"], texts.PANEL_MENU_PROMPT, reply_markup=keyboards.main_menu_kb(req["telegram_id"]))
     except Exception:
         logger.error(f"Failed to send credentials to buyer {req['telegram_id']}")
 

@@ -19,7 +19,7 @@ def apply_wallet_to_debts(
     """
     results: list[dict] = []
     # Read once per run, so one drain cannot straddle the event's end.
-    event_running = black_friday.is_active()
+    event_running = black_friday.is_active_for(telegram_id)
     for debt in db.list_outstanding_debts():
         if debt["telegram_id"] != telegram_id:
             continue

@@ -11,6 +11,7 @@ from .approval import router as approval_router
 from .bot_provision import router as bot_provision_router
 from .suspend import router as suspend_router
 from .metered import router as metered_router
+from .reseller_admin import router as reseller_admin_router
 
 from .maintenance import router as maintenance_router
 from .broadcast import router as broadcast_router
@@ -30,6 +31,7 @@ all_routers = [
     admin_settings_router,
     suspend_router,
     metered_router,
+    reseller_admin_router,
     user_search_router,
     tutorials_router,
     shop_router,

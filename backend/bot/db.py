@@ -264,6 +264,88 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _init_reseller_schema(conn: sqlite3.Connection) -> None:
+    """«نماینده» tier (backend/bot/reseller.py): a sub-admin promoted to run
+    sub-admins of their own. Every row here is written only when the
+    superadmin promotes someone; with none, nothing in the panel reads them
+    to any effect."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS resellers (
+            -- admin_id is the reseller's own sub-admin account (admins.id).
+            admin_id INTEGER PRIMARY KEY,
+            telegram_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'active',      -- 'active' | 'revoked'
+            brand_name TEXT,
+            slug TEXT UNIQUE,                            -- login link ?b=<slug>
+            logo_file TEXT,                              -- file name under the logo dir
+            theme TEXT NOT NULL DEFAULT 'purple',        -- purple|green|blue|gray
+            bf_enabled INTEGER NOT NULL DEFAULT 0,
+            bf_ends_at TEXT,
+            -- Settings for the reseller's own top-up bot (their members' card).
+            card_number TEXT,
+            card_holder TEXT,
+            min_gb REAL,
+            max_gb REAL,
+            price_per_gb REAL,
+            -- Plain text, like the panel passwords next to it in this file.
+            bot_token TEXT,
+            bot_username TEXT,
+            bot_enabled INTEGER NOT NULL DEFAULT 0,
+            granted_by INTEGER,
+            granted_at TEXT,
+            updated_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS reseller_members (
+            admin_id INTEGER PRIMARY KEY,
+            reseller_id INTEGER NOT NULL,
+            attached_at TEXT,
+            attached_by INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS ix_reseller_members_reseller
+            ON reseller_members(reseller_id);
+        CREATE TABLE IF NOT EXISTS reseller_panels (
+            reseller_id INTEGER NOT NULL,
+            panel_name TEXT NOT NULL,
+            PRIMARY KEY (reseller_id, panel_name)
+        );
+        CREATE TABLE IF NOT EXISTS reseller_grants (
+            -- Every GB a reseller hands out, billed to them later in one
+            -- weekly invoice. invoice_id: NULL = not invoiced yet, 0 = covered
+            -- by metered billing (never invoiced), anything else = the invoice.
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reseller_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            source TEXT NOT NULL,                        -- create | grant | topup
+            at TEXT NOT NULL,
+            invoice_id INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS ix_reseller_grants_billing
+            ON reseller_grants(reseller_id, invoice_id);
+        CREATE TABLE IF NOT EXISTS reseller_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reseller_id INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            percent INTEGER NOT NULL CHECK (percent BETWEEN 1 AND 90),
+            enabled INTEGER NOT NULL DEFAULT 1,
+            uses INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT,
+            UNIQUE (reseller_id, code)
+        );
+        CREATE TABLE IF NOT EXISTS reseller_meter_parts (
+            -- A metered reseller is billed for their own usage plus their
+            -- members'. Each member's Marzban counter is followed here so a
+            -- reset of one counter can never double-count the others.
+            reseller_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,
+            last_raw INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (reseller_id, admin_id)
+        );
+        """
+    )
+
+
 def init_db() -> None:
     _enable_wal()
     with _connect() as conn:
@@ -971,6 +1053,7 @@ def init_db() -> None:
             );
             """
         )
+        _init_reseller_schema(conn)
         _init_monitoring_schema(conn)
 
     # Outside the transaction above: it opens its own connection.

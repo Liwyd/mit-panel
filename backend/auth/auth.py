@@ -75,6 +75,7 @@ def create_access_token(data: dict):
 SUSPENDED_MESSAGES = {
     "unpaid_invoice": "Your panel is suspended because an invoice is overdue. Pay it in the bot to restore access.",
     "unpaid_debt": "Your panel is suspended because your weekly balance is unpaid. Top up in the bot to restore access.",
+    "reseller": "Your panel has been locked by your reseller. Contact them to restore access.",
 }
 SUSPENDED_DEFAULT_MESSAGE = "Your panel has been suspended. Contact support."
 

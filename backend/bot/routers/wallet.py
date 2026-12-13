@@ -227,7 +227,7 @@ async def my_invoices(message: Message) -> None:
     # During the event the same bills are cheaper through the Black Friday
     # section; say so here too, or someone paying from this list overpays.
     try:
-        if black_friday.is_active():
+        if black_friday.is_active_for(message.from_user.id):
             saving = black_friday.total_saving(message.from_user.id)
             if saving > 0:
                 await message.answer(

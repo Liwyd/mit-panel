@@ -3,6 +3,7 @@ force-join channel, admin creation, panel creation, and per-admin pricing."""
 
 from __future__ import annotations
 
+import html
 import math
 import logging
 
@@ -11,7 +12,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from backend.bot import auto_approve, bills, digest, keyboards, sales, texts, validation
-from backend.bot import access_lock, metering
+from backend.bot import access_lock, metering, reseller
 from backend.bot.filters import SuperadminFilter
 from backend.bot.invoices import describe_due, due_at_for
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for, remember_section, superadmin_kb
@@ -1077,6 +1078,14 @@ async def finish_toggle_payment_mode(message: Message, state: FSMContext) -> Non
         # Billed for real usage already; a second billing model would charge twice.
         await message.answer(
             texts.METERED_NO_OTHER_MODE.format(username=username),
+            reply_markup=superadmin_kb(message.from_user.id),
+        )
+        return
+
+    if current_mode != mode and reseller.is_member(username):
+        # A reseller's member is billed through that reseller, never on credit.
+        await message.answer(
+            texts.RS_MEMBER_NO_CREDIT.format(username=html.escape(username)),
             reply_markup=superadmin_kb(message.from_user.id),
         )
         return

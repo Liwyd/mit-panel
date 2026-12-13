@@ -122,14 +122,14 @@ async def send_daily_forecasts(bot: Bot) -> int:
 
         # During Black Friday each forecast carries the event's block and entry
         # button; outside it the message and its keyboard are exactly as before.
-        if black_friday.is_active():
+        if black_friday.is_active_for(telegram_id):
             body += black_friday.forecast_block(telegram_id, username)
 
         try:
             await bot.send_message(
                 telegram_id,
                 texts.FORECAST_TITLE + body,
-                reply_markup=keyboards.forecast_kb(username, show_buy),
+                reply_markup=keyboards.forecast_kb(username, show_buy, telegram_id),
             )
             sent += 1
         except Exception:

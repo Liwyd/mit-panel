@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -14,6 +14,7 @@ from backend.utils.settings_store import (
     logo_media_type,
 )
 from backend.utils.banners import get_banner_path, banner_media_type
+from backend.utils import reseller_logos
 from backend.config import __version__
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
@@ -45,6 +46,20 @@ def _pinned_users(username: str) -> list[dict]:
         return []
 
 
+def _reseller_context(admin_id: int) -> dict | None:
+    """Reseller-tier extras for this admin's dashboard, or None (the payload
+    then stays exactly what it always was). Never breaks the dashboard."""
+    from backend.bot import reseller
+
+    try:
+        return reseller.dashboard_context(admin_id)
+    except Exception as exc:
+        from backend.utils.logger import logger
+
+        logger.warning(f"reseller context unavailable for admin {admin_id}: {exc}")
+        return None
+
+
 def _superadmin_overview(db: Session) -> dict:
     return {
         "admins": [AdminOutput.from_orm(admin) for admin in crud.get_all_admins(db)],
@@ -63,10 +78,13 @@ def _admin_context(db: Session, username: str) -> dict:
     """
     admin_data = crud.get_admin_by_username(db, username)
     panel_data = crud.get_panel_by_name(db, admin_data.panel)
-    news_data = crud.get_news(db)
+    reseller_ctx = _reseller_context(admin_data.id)
+    # A reseller's members see their reseller's world, not MIT's announcements.
+    news_data = [] if reseller_ctx and reseller_ctx.get("member") else crud.get_news(db)
     return {
         "admin": admin_data,
         "panel": panel_data,
+        "reseller": reseller_ctx,
         "news": [
             {
                 "id": news.id,
@@ -80,6 +98,13 @@ def _admin_context(db: Session, username: str) -> dict:
         "metered": _metered_usage(admin_data.id),
         "pinned": _pinned_users(username),
     }
+
+
+def _reseller_payload(ctx: dict | None) -> dict:
+    """Keys added to a member's or a reseller's dashboard; nothing for anyone else."""
+    if not ctx:
+        return {}
+    return {"branding": ctx["branding"], **({"reseller": True} if ctx.get("reseller") else {})}
 
 
 @router.get("/", description="Get dashboard data")
@@ -123,12 +148,32 @@ async def read_dashboard_data(
                 "pinned": context["pinned"],
                 "users": users,
                 **({"metered": context["metered"]} if context["metered"] else {}),
+                **_reseller_payload(context["reseller"]),
             },
         )
 
 
 @router.get("/branding", description="Public branding for the login page")
-async def get_branding():
+async def get_branding(b: str | None = Query(None, max_length=64)):
+    # `?b=<slug>` is a reseller's login link. An unknown (or revoked) slug gets
+    # the ordinary payload with the same status, so slugs cannot be probed.
+    if b:
+        from backend.bot import reseller
+
+        branded = await run_in_threadpool(reseller.branding_for_slug, b)
+        if branded:
+            return ResponseModel(
+                success=True,
+                message="Branding retrieved successfully",
+                data={
+                    "login_title": branded["brand_name"],
+                    "brand_name": branded["brand_name"],
+                    "has_logo": branded["has_logo"],
+                    "logo_url": branded["logo_url"],
+                    "theme": branded["theme"],
+                    "black_friday": {"active": branded["bf"]["enabled"], "ends_at": branded["bf"]["ends_at"]},
+                },
+            )
     return ResponseModel(
         success=True,
         message="Branding retrieved successfully",
@@ -140,6 +185,15 @@ async def get_branding():
 async def get_banner(
     news_id: int, current_admin: dict = Depends(get_current_admin)
 ):
+    if current_admin.get("role") == "admin":
+        from backend.bot import reseller
+
+        # A reseller's members are shown no announcements, banners included.
+        if await run_in_threadpool(reseller.is_member, current_admin["username"]):
+            return JSONResponse(
+                status_code=404,
+                content={"success": False, "message": "No banner set"},
+            )
     path = get_banner_path(news_id)
     if not path:
         return JSONResponse(
@@ -158,6 +212,30 @@ async def get_login_logo():
             content={"success": False, "message": "No logo set"},
         )
     return FileResponse(path, media_type=logo_media_type())
+
+
+@router.get("/reseller-logo/{slug}", description="A reseller's logo (public, by login slug)")
+async def get_reseller_logo(slug: str):
+    from backend.bot import reseller
+
+    row = await run_in_threadpool(reseller.get_by_slug, slug)
+    path = reseller_logos.path_for(row["logo_file"]) if row else None
+    if not path:
+        return JSONResponse(
+            status_code=404,
+            content={"success": False, "message": "No logo set"},
+        )
+    # The file is an image the reseller uploaded: it is only ever shown as that
+    # image, never sniffed into anything else and never allowed to run.
+    return FileResponse(
+        path,
+        media_type=reseller_logos.media_type(row["logo_file"]),
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "public, max-age=3600",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )
 
 
 @router.get("/version", description="Panel version (public)")

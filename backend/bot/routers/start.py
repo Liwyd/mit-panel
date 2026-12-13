@@ -86,12 +86,12 @@ async def note_first_start(bot: Bot, user) -> None:
         logger.exception("could not record the first /start of %s", getattr(user, "id", None))
 
 
-async def _black_friday_promo(message: Message) -> None:
+async def _black_friday_promo(message: Message, user_id: int | None = None) -> None:
     """While the event runs, everyone who starts the bot hears about it — with
     the time left, and without a price."""
     left = black_friday.time_left_text()
-    if left is None:
-        return
+    if left is None or black_friday.hidden_for(user_id):
+        return  # not running, or a reseller's member: the event is not theirs
     try:
         # A new panel is quoted at the public price (""), so this says whether
         # buying one now really comes with gift GB.
@@ -137,9 +137,9 @@ async def _welcome(bot: Bot, user, message: Message) -> None:
         # total is meaningless, and per-panel numbers belong in «🗄 پنل‌های من».
         await message.answer(
             texts.START_LINKED.format(name=html.escape(user.full_name or "")),
-            reply_markup=keyboards.main_menu_kb(),
+            reply_markup=keyboards.main_menu_kb(user.id),
         )
-    await _black_friday_promo(message)
+    await _black_friday_promo(message, user.id)
 
 
 @router.message(CommandStart())

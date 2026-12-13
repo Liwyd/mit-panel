@@ -188,3 +188,86 @@ def api(mon):
         yield client
     finally:
         app.dependency_overrides.pop(get_current_admin, None)
+
+
+# --- «نماینده» (resellers) -----------------------------------------------------
+
+
+class ResellerEnv:
+    """The panel's two databases as one file, for tests that cross them.
+
+    The reseller code reads `admins`/`panels` with plain sqlite3 (the bot's
+    connection) and writes them through SQLAlchemy, so a test needs every table
+    in the one temp file the `ledger` fixture made. Rows are inserted with SQL
+    so no model default hides what a test relies on."""
+
+    def __init__(self, ledger_module, factory):
+        self.db = ledger_module
+        self.factory = factory
+        self._next_admin = 100
+
+    def execute(self, sql, params=()):
+        with self.db._connect() as conn:
+            return conn.execute(sql, params)
+
+    def query(self, sql, params=()):
+        with self.db._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def one(self, sql, params=()):
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def panel(self, name="p1", url=None, panel_type="marzban", active=True):
+        self.execute(
+            "INSERT INTO panels (panel_type, name, url, username, password, is_active) VALUES (?, ?, ?, 'sudo', 'pw', ?)",
+            (panel_type, name, url or f"http://{name}.test", 1 if active else 0),
+        )
+        return name
+
+    def admin(self, username, panel="p1", telegram_id=None, traffic=0, active=True, password_hash="h"):
+        self._next_admin += 1
+        self.execute(
+            "INSERT INTO admins (id, username, panel, hashed_password, traffic, initial_traffic, telegram_id, is_active, "
+            "update_return_traffic, delete_return_traffic, marzban_all_inbounds) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)",
+            (self._next_admin, username, panel, password_hash, traffic, traffic, telegram_id, 1 if active else 0),
+        )
+        return self._next_admin
+
+    def make_reseller(self, username, panels=None, panel="p1", telegram_id=None, **kwargs):
+        from backend.bot import reseller
+
+        admin_id = self.admin(username, panel=panel, telegram_id=telegram_id)
+        reseller.grant_reseller(admin_id, panels=panels or [panel], granted_by=1, **kwargs)
+        return admin_id
+
+    def make_member(self, reseller_id, username, panel="p1", telegram_id=None, traffic=0):
+        admin_id = self.admin(username, panel=panel, telegram_id=telegram_id, traffic=traffic)
+        self.execute(
+            "INSERT INTO reseller_members (admin_id, reseller_id, attached_at) VALUES (?, ?, '2026-12-01T00:00:00+00:00')",
+            (admin_id, reseller_id),
+        )
+        return admin_id
+
+
+@pytest.fixture()
+def rs(ledger, monkeypatch, tmp_path):
+    """A shared panel+bot database, temp logo and settings directories."""
+    from backend.utils import reseller_logos, settings_store
+
+    engine = create_engine(f"sqlite:///{ledger.bot_config.sqlite_path}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr(engin_module, "sessionLocal", factory)
+    for module in (panel_client_module, access_lock_module, approvals_module, usage_sync_module, bot_provision_module):
+        monkeypatch.setattr(module, "sessionLocal", factory)
+    monkeypatch.setattr(reseller_logos, "LOGO_DIR", str(tmp_path / "logos"))
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(settings_store, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(settings_store, "_settings_cache", None)
+    monkeypatch.setattr(settings_store, "_settings_cache_time", 0)
+    env = ResellerEnv(ledger, factory)
+    env.panel("p1")
+    yield env
+    engine.dispose()
