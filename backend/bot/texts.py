@@ -603,6 +603,7 @@ INVOICE_VOLUME_DELIVERED_LINE = (
     "📦 حجم هدیهٔ قبلی: {sold_gb} گیگابایت (در صورت پرداخت، همان ردیف به فروش تبدیل می‌شود؛ حجم تازه‌ای اضافه نمی‌شود)\n"
 )
 INVOICE_VOLUME_NONE_LINE = "📦 این فاکتور فروش ترافیک ندارد.\n"
+INVOICE_VOLUME_USAGE_LINE = "📊 مصرف واقعی این هفته: {gb:.2f} گیگابایت\n"
 INVOICE_REMINDER = (
     "⚠️ یادآوری فاکتور پرداخت‌نشده #{id}\n\n"
     "💰 مبلغ: {amount:,} تومان\n"
@@ -1845,3 +1846,114 @@ ONHOLD_DELETED = (
 ONHOLD_DELETED_NO_RETURN = (
     "🗑 کاربر <b>{username}</b> چون {days} روز از ساخت او گذشت و هنوز وصل نشده بود، خودکار حذف شد."
 )
+
+
+# ---- «نماینده» (reseller) tier ------------------------------------------------
+BTN_GRANT_RESELLER = "🤝 دادن نمایندگی"
+BTN_RESELLERS = "👥 نماینده‌ها"
+
+RS_PICK_ADMIN = (
+    "🤝 <b>دادن نمایندگی</b>\n\n"
+    "کدام ساب‌ادمین نماینده شود؟ نماینده می‌تواند ساب‌ادمین‌های خودش را بسازد، حجم بدهد، "
+    "قفل/باز کند و ظاهر پنل را برند خودش کند. حجمی که می‌دهد هر جمعه به‌صورت یک فاکتور از او گرفته می‌شود."
+)
+RS_NO_CANDIDATES = "هیچ ساب‌ادمین فعالی روی پنل مرزبان نیست که بتواند نماینده شود."
+RS_PICK_PANELS = (
+    "🗄 <b>{username}</b> روی کدام پنل‌ها ساب‌ادمین بسازد؟\n"
+    "پنل خودش از قبل انتخاب شده؛ با زدن هر پنل آن را روشن/خاموش کنید و «ادامه» را بزنید."
+)
+RS_PANELS_NONE = "⚠️ حداقل یک پنل را انتخاب کنید."
+RS_ASK_BOT = "🤖 ربات مدیریت شارژ هم می‌خواهد یا فقط ارتقای پنل؟"
+RS_ASK_TOKEN = (
+    "🔑 توکن ربات را از @BotFather بفرستید.\n"
+    "ربات جدیدی باشد که جای دیگری استفاده نمی‌شود."
+)
+RS_TOKEN_CHECKING = "⏳ در حال بررسی توکن…"
+RS_WORKING = "⏳ در حال انجام…"
+RS_TOKEN_BAD = "⚠️ {error}\nتوکن درست را بفرستید یا انصراف بزنید."
+RS_TOKEN_IN_USE = "⚠️ این توکن برای نماینده دیگری ثبت شده است."
+RS_GRANTED = (
+    "✅ <b>{username}</b> نماینده شد.\n\n"
+    "برند: {brand}\n"
+    "پنل‌ها: {panels}\n"
+    "{bot_line}"
+    "لینک ورود اختصاصی:\n{links}"
+)
+RS_BOT_LINE_ON = "ربات: @{bot} (روشن)\n"
+RS_BOT_LINE_OFF = "ربات: ندارد\n"
+RS_REVOKED = (
+    "✅ نمایندگی <b>{username}</b> لغو شد.\n"
+    "ساب‌ادمین‌هایش ({count}) به شما برگشتند؛ ربات خاموش شد و سابقه حجم‌ها و فاکتورها می‌ماند."
+)
+RS_NONE_YET = "هنوز نماینده‌ای ندارید. با «🤝 دادن نمایندگی» شروع کنید."
+RS_LIST_TITLE = "👥 <b>نماینده‌ها</b> ({count}) — یکی را انتخاب کنید:"
+RS_DETAIL = (
+    "🤝 <b>{username}</b>\n"
+    "برند: {brand} · تم: {theme}\n"
+    "ساب‌ادمین‌ها: {members}\n"
+    "پنل‌ها: {panels}\n"
+    "ربات: {bot}\n"
+    "حجم فاکتورنشده: {pending_gb:.2f} گیگ\n"
+    "لینک ورود:\n{links}"
+)
+RS_BOT_ON = "@{bot} (روشن)"
+RS_BOT_NONE = "ندارد"
+RS_MEMBERS_TITLE = "👥 ساب‌ادمین‌های <b>{username}</b> ({count}) — برای جداکردن، روی نام بزنید:"
+RS_MEMBERS_NONE = "👥 <b>{username}</b> هنوز ساب‌ادمینی ندارد."
+RS_ATTACH_PICK = "کدام ساب‌ادمین به <b>{username}</b> وصل شود؟"
+RS_ATTACH_NONE = "ساب‌ادمین آزادی برای وصل‌کردن نیست."
+RS_ATTACHED = "✅ <b>{member}</b> به <b>{username}</b> وصل شد."
+RS_DETACHED = "✅ <b>{member}</b> از <b>{username}</b> جدا شد و به شما برگشت."
+RS_PANELS_SAVED = "✅ پنل‌های <b>{username}</b>: {panels}"
+RS_TOKEN_SAVED = "✅ ربات <b>{username}</b> روی @{bot} تنظیم شد."
+RS_BOT_REMOVED = "✅ ربات <b>{username}</b> حذف شد."
+RS_REVOKE_CONFIRM = (
+    "⛔ لغو نمایندگی <b>{username}</b>؟\n"
+    "ساب‌ادمین‌هایش ({count}) به شما برمی‌گردند، ربات خاموش می‌شود. "
+    "سابقه حجم و فاکتورها می‌ماند."
+)
+RS_GONE = "این نماینده دیگر وجود ندارد."
+RS_CANCELLED = "لغو شد."
+RS_FAILED = "❌ انجام نشد: {error}"
+BTN_RS_BOT_YES = "🤖 با ربات مدیریت شارژ"
+BTN_RS_BOT_NO = "فقط ارتقای پنل"
+BTN_RS_CONTINUE = "✅ ادامه"
+BTN_RS_MEMBERS = "👥 ساب‌ادمین‌ها"
+BTN_RS_PANELS = "🗄 پنل‌ها"
+BTN_RS_TOKEN = "🔑 توکن ربات"
+BTN_RS_REMOVE_BOT = "🗑 حذف ربات"
+BTN_RS_REVOKE = "⛔ لغو نمایندگی"
+BTN_RS_REVOKE_YES = "⛔ بله، لغو کن"
+BTN_RS_ATTACH = "➕ وصل‌کردن ساب‌ادمین"
+BTN_RS_BACK = "🔙 بازگشت"
+BTN_RS_PREV = "◀️ قبلی"
+BTN_RS_NEXT = "بعدی ▶️"
+RS_ERROR_FA = {
+    "invalid": "ورودی معتبر نیست",
+    "forbidden": "اجازه این کار را ندارید",
+    "not_found": "پیدا نشد",
+    "conflict": "با وضعیت فعلی جور نیست",
+    "upstream": "ارتباط با مرزبان/تلگرام برقرار نشد",
+}
+RS_MEMBER_NO_CREDIT = (
+    "🤝 <b>{username}</b> ساب‌ادمین یک نماینده است؛ پرداخت با تأخیر/مصرفی برایش روشن نمی‌شود. "
+    "اول از نماینده جدایش کنید."
+)
+
+# Main bot, for a member whose reseller has a bot of their own.
+RS_USE_RESELLER_BOT = "برای شارژ از ربات @{bot} استفاده کنید."
+
+# Weekly invoice for the GB a reseller handed out.
+RESELLER_INVOICE_DESCRIPTION = (
+    "حجم تحویل‌شده به ساب‌ادمین‌ها — هفته {period}: {gb:.2f} گیگابایت × {price:,} تومان"
+)
+RESELLER_INVOICE_VOLUME_LINE = "📦 حجم تحویل‌شده به ساب‌ادمین‌ها: {gb:.2f} گیگابایت (حجم تازه‌ای اضافه نمی‌شود)\n"
+RESELLER_BILLED_SUPERADMIN = (
+    "🤝 فاکتور نماینده <b>{username}</b> (#{id})\n"
+    "حجم تحویل‌شده: {gb:.2f} گیگ · مبلغ: {amount:,} تومان{note}"
+)
+RESELLER_BILL_NOT_DELIVERED = "\n⚠️ پیام فاکتور به نماینده نرسید."
+RESELLER_BILL_SKIPPED = "🤝 فاکتور نماینده <b>{username}</b> صادر نشد: {note}"
+RESELLER_BILL_FAILED = "🤝 صدور فاکتور نماینده <b>{username}</b> با خطا روبه‌رو شد؛ هفته بعد دوباره تلاش می‌شود."
+RESELLER_BILL_NO_TELEGRAM = "آیدی تلگرام او ثبت نشده است."
+RESELLER_BILL_NO_PRICE = "قیمت هر گیگ او تعیین نشده است."

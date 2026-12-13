@@ -366,3 +366,22 @@ def test_re_enabling_starts_from_a_fresh_baseline(shared):
     _use(100)  # used while off: paid the normal way, never billed here
     _run(metering.enable(1, by=9))
     assert metering.usage(1)["unsettled_bytes"] == 0
+
+
+def test_notify_invoice_delivers_with_the_usage_line(ledger):
+    import asyncio
+
+    from backend.bot import db as bot_db
+    from backend.bot import metering as m
+
+    inv = bot_db.create_invoice(telegram_id=42, amount=150000, description="w", due_at=None,
+                                usage_gb=12.5, week_stamp="m:2026-50", billing_kind="usage_traffic")
+    inv_id = inv if isinstance(inv, int) else inv.id
+    sent = []
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append((chat_id, text))
+
+    assert asyncio.run(m.notify_invoice(FakeBot(), 42, inv_id)) is True
+    assert sent and "12.50" in sent[0][1]

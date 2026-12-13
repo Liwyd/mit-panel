@@ -359,6 +359,16 @@ def _in_other_mode(conn, admin) -> bool:
         return False
 
 
+def _is_reseller_member(conn, admin_id: int) -> bool:
+    """A reseller's member is billed through that reseller, never on their own."""
+    try:
+        return conn.execute(
+            "SELECT 1 FROM reseller_members WHERE admin_id = ?", (admin_id,)
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
 async def _owned_users(panel, username: str) -> list[dict]:
     """Every user the admin owns, read in full or not at all."""
     try:
@@ -380,6 +390,8 @@ def _check_can_enable(conn, admin_id: int):
         raise MeteringError("این ادمین غیرفعال است")
     if _in_other_mode(conn, admin):
         raise MeteringError("اول پرداخت با تأخیر/مصرفی قبلی این ادمین را خاموش کنید")
+    if _is_reseller_member(conn, admin_id):
+        raise MeteringError("این ادمین عضو یک نماینده است؛ اول از نماینده جدا کنید")
     return admin, panel
 
 
@@ -399,8 +411,13 @@ async def preview_enable(admin_id: int) -> dict:
 
 
 async def enable(admin_id: int, by: int | None, now: datetime | None = None) -> dict:
+    from backend.bot import reseller_metering
+
     now = now or _now()
     info = await preview_enable(admin_id)
+    # A reseller is billed for their members' usage too: start following each
+    # member's counter at its current value (nothing for anyone else).
+    member_counters = await reseller_metering.snapshot(admin_id)
     with transaction() as conn:
         admin, _ = _check_can_enable(conn, admin_id)
         raw = info["counter_bytes"]
@@ -420,6 +437,8 @@ async def enable(admin_id: int, by: int | None, now: datetime | None = None) -> 
              info["credit_bytes"]),
         )
         _event(conn, admin_id, "enable", now, bytes_=raw, note=f"by {by}; credit {info['credit_bytes']}")
+        if member_counters:
+            reseller_metering.init_parts(conn, admin_id, member_counters)
     logger.info("metered billing enabled for %s at counter %s, credit %s",
                 info["username"], info["counter_bytes"], info["credit_bytes"])
     return info
@@ -459,16 +478,21 @@ async def disable(admin_id: int, now: datetime | None = None) -> Settlement:
     """Final invoice (usage + buy-back of the quota live users keep), the
     ledger brought in line with Marzban so the usage sync charges nothing
     twice, switch off. Any read failure refuses the whole thing."""
+    from backend.bot import reseller_metering
+
     now = now or _now()
     acct, _, raw, users = await _disable_reads(admin_id)
     username = acct["username"]
     price = db.get_effective_price(username)
+    member_counters = await reseller_metering.final_readings(admin_id)
 
     with transaction() as conn:
         acct = account(conn, admin_id)
         if acct is None or not acct["enabled"]:
             raise MeteringError("این ادمین ویژه نیست")
         apply_reading(conn, admin_id, raw, now)
+        # A reseller's members' last usage is part of the final invoice.
+        reseller_metering.close_parts(conn, admin_id, member_counters, now)
         result = settle(conn, admin_id, FINAL_PREFIX + _iso(now), now, price,
                         final=True, final_outstanding=outstanding(users))
         stamp = now.replace(tzinfo=None).isoformat(sep=" ")
@@ -520,6 +544,10 @@ async def poll(now: datetime) -> list[str]:
                     continue
                 if apply_reading(conn, acct["admin_id"], raw, now):
                     notes.append(texts.METERED_COUNTER_RESET.format(username=escape(acct["username"])))
+    # A metered reseller also owes for their members' usage (no-op otherwise).
+    from backend.bot import reseller_metering
+
+    await reseller_metering.poll(accounts, now)
     return notes
 
 
@@ -571,6 +599,7 @@ async def notify_invoice(bot, telegram_id: int, invoice_id: int) -> bool:
             texts.INVOICE_FOR_CUSTOMER.format(
                 id=invoice.id, amount=invoice.amount, description=invoice.description,
                 due=describe_due(invoice.due_at),
+                volume_line=texts.INVOICE_VOLUME_USAGE_LINE.format(gb=float(invoice.usage_gb or 0)),
             ),
             reply_markup=keyboards.pay_invoice_kb(invoice.id),
         )
