@@ -64,10 +64,15 @@ class AdminTaskService:
             return False
 
     async def update_user_in_panel(
-        self, username: str, user_data: ClientUpdateInput
+        self, username: str, user_data: ClientUpdateInput, on_hold_seconds: int = 0
     ) -> bool:
         try:
-            response_status = await self.api_service.update_user(username, user_data)
+            if on_hold_seconds:
+                response_status = await self.api_service.update_user(
+                    username, user_data, on_hold_seconds=on_hold_seconds
+                )
+            else:
+                response_status = await self.api_service.update_user(username, user_data)
             if response_status != 200:
                 logger.error(
                     f"Failed to update client {username} in panel by admin {self.admin_username}: {response_status}"

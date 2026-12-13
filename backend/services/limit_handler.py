@@ -61,6 +61,14 @@ class AdminLimiter:
         if self.admin.delete_return_traffic:
             crud.increase_admin_traffic(self.db, self.admin, traffic)
 
+    def refund(self, amount: int) -> None:
+        """Unconditionally give traffic back to the admin's budget, whatever
+        their return-traffic flags say. For deletions the panel makes itself
+        (a user that never connected), where the reseller did nothing to
+        forfeit what they paid. The counterpart of `charge`."""
+        if amount > 0 and not self.metered:
+            crud.increase_admin_traffic(self.db, self.admin, amount)
+
     def apply_update(self, old_total: int, new_total: int, used: int = 0) -> None:
         """Adjust the admin's remaining traffic by the change in a user's committed
         traffic, where committed = max(limit, used). Already-consumed traffic is

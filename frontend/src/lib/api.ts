@@ -350,7 +350,14 @@ export const userAPI = {
         if (!response.data.success || !response.data.data) throw new Error('Could not confirm revocation; refresh before retrying')
         return response.data.data.subscription_url
     },
-    createUser: async (email: string, totalGb: number, expiryDatetime?: string | number | null): Promise<ClientsOutput> => {
+    // `onHoldDays` (Marzban only) starts the validity at the user's first
+    // connection instead of now, for that many days.
+    createUser: async (
+        email: string,
+        totalGb: number,
+        expiryDatetime?: string | number | null,
+        onHoldDays?: number | null
+    ): Promise<ClientsOutput> => {
         const submitData = {
             email,
             id: uuidv4(),
@@ -359,6 +366,7 @@ export const userAPI = {
             total: Math.round(totalGb * 1024 * 1024 * 1024),
             sub_id: generateSubId(),
             flow: '',
+            ...(onHoldDays && onHoldDays > 0 ? { on_hold: true, on_hold_days: onHoldDays } : {}),
         }
 
         const response = await api.post<ResponseModel<ClientsOutput>>(`/admin/user`, submitData)
@@ -378,7 +386,8 @@ export const userAPI = {
         subId: string,
         enable: boolean = true,
         flow: string = '',
-        userId?: string
+        userId?: string,
+        onHoldDays?: number | null
     ): Promise<ClientsOutput> => {
         // Sanitize sub_id to remove leading and trailing slashes to prevent double slashes in subscription URL
         const sanitizedSubId = subId?.replace(/^\/+|\/+$/g, '') || '';
@@ -390,6 +399,8 @@ export const userAPI = {
             total: Math.round(totalGb * 1024 * 1024 * 1024),
             sub_id: sanitizedSubId,
             flow,
+            // A new validity length for a user still waiting for its first connection.
+            ...(onHoldDays && onHoldDays > 0 ? { on_hold_days: onHoldDays } : {}),
         }
 
         const identifier = (userUuid && userUuid !== '0') ? userUuid : (userId || '0')
@@ -440,6 +451,27 @@ export const userAPI = {
 
         if (!response.data.success) {
             throw new Error(response.data.message || 'Failed to reset user usage')
+        }
+    },
+}
+
+// Pinned users: the sub-admin's own shortcut to the top of the list.
+export const pinAPI = {
+    pin: async (userKey: string): Promise<void> => {
+        const response = await api.post<ResponseModel<void>>(`/admin/pin`, { user_key: userKey })
+
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to pin user')
+        }
+    },
+
+    unpin: async (userKey: string): Promise<void> => {
+        const response = await api.delete<ResponseModel<void>>(`/admin/pin`, {
+            params: { user_key: userKey },
+        })
+
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to unpin user')
         }
     },
 }

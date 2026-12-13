@@ -80,6 +80,7 @@ async def _run_bot() -> None:
     from backend.bot.weekly import run_weekly_scheduler
     from backend.bot.auto_approve import run_auto_approver
     from backend.bot.usage_sync import run_usage_sync
+    from backend.bot.onhold_cleanup import run_onhold_cleanup
 
     if not bot_config.bot_token:
         return
@@ -123,6 +124,7 @@ async def _run_bot() -> None:
         asyncio.create_task(_supervised("usage_sync", partial(run_usage_sync, bot))),
         asyncio.create_task(_supervised("digest_scheduler", partial(run_digest_scheduler, bot))),
         asyncio.create_task(_supervised("access_lock", partial(access_lock.run_access_lock_monitor, bot))),
+        asyncio.create_task(_supervised("onhold_cleanup", partial(run_onhold_cleanup, bot))),
     ]
     try:
         await dp.start_polling(bot)

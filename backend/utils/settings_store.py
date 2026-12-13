@@ -191,6 +191,12 @@ DEFAULTS = {
     # «تحلیل مشتریان»: a customer's metric is "stable" while it moved by no more
     # than this many percent against the comparison month (1-50).
     "customer_change_threshold": 10,
+    # Users created with «validity from first connection» that still have not
+    # connected after this many days are deleted automatically and their volume
+    # goes back to the reseller; the owner is warned `onhold_warn_days` days
+    # before it happens.
+    "onhold_cleanup_days": 60,
+    "onhold_warn_days": 7,
     "monitoring": MONITORING_DEFAULTS,
 }
 

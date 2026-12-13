@@ -1,11 +1,12 @@
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 
 from backend.db.engin import get_db
 from backend.auth import get_current_admin
-from backend.schema._input import ClientInput, ClientUpdateInput
+from backend.schema._input import ClientInput, ClientUpdateInput, PinInput
 from backend.services import (
     add_new_user,
     update_a_user,
@@ -13,6 +14,7 @@ from backend.services import (
     get_all_users_from_panel,
     reset_a_user_usage,
 )
+from backend.bot import db as bot_db
 from backend.db import crud
 from backend.services.limit_handler import AdminLimiter
 from backend.services.marzban.api import APIService, MarzbanUserUnavailable
@@ -181,3 +183,64 @@ async def get_analytics(
             logger.warning(f"Analytics: could not read node usage of {admin.username}: {e}")
 
     return ResponseModel(success=True, message="Analytics retrieved successfully", data=data)
+
+
+# Pinning is a convenience of the sub-admin's own list; a superadmin has no
+# such list, but pinning for themselves is harmless, so both roles may call it.
+_PIN_ROLES = ("admin", "superadmin")
+
+
+@router.post("/pin", description="Pin a user to the top of the dashboard list")
+async def pin_user(
+    pin: PinInput,
+    current_admin: dict = Depends(get_current_admin),
+):
+    if current_admin.get("role") not in _PIN_ROLES:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Not authorized to access this resource."},
+        )
+    user_key = pin.user_key.strip()
+    if not user_key:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "message": "user_key is required"},
+        )
+    try:
+        pinned = await run_in_threadpool(bot_db.add_pin, current_admin["username"], user_key)
+    except Exception:
+        logger.exception("Pinning failed for %s", current_admin["username"])
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"success": False, "message": "Could not pin the user"},
+        )
+    if not pinned:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "success": False,
+                "message": f"You can pin at most {bot_db.MAX_PINS_PER_ADMIN} users",
+            },
+        )
+    return ResponseModel(success=True, message="User pinned")
+
+
+@router.delete("/pin", description="Unpin a user")
+async def unpin_user(
+    user_key: str,
+    current_admin: dict = Depends(get_current_admin),
+):
+    if current_admin.get("role") not in _PIN_ROLES:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Not authorized to access this resource."},
+        )
+    try:
+        await run_in_threadpool(bot_db.remove_pin, current_admin["username"], user_key.strip())
+    except Exception:
+        logger.exception("Unpinning failed for %s", current_admin["username"])
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"success": False, "message": "Could not unpin the user"},
+        )
+    return ResponseModel(success=True, message="User unpinned")

@@ -93,6 +93,10 @@ class ClientsOutput(BaseModel):
     expiry_date_unix: Optional[int]
     sub_id: Optional[str] = None
     flow: Optional[str] = None
+    # Marzban «on hold»: enabled, but its validity only starts at the first
+    # connection. `status` stays True for such a user (it is not disabled).
+    on_hold: bool = False
+    on_hold_days: Optional[int] = None
 
     class Config:
         from_attributes = True

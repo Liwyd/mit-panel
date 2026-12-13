@@ -15,7 +15,7 @@ import {
     Search,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import { dashboardAPI, userAPI } from '@/lib/api'
+import { dashboardAPI, pinAPI, userAPI } from '@/lib/api'
 import { bytesToGB, formatTraffic } from '@/lib/traffic-converter'
 import { formatDate, cn } from '@/lib/utils'
 import { getUserRole, getUsername } from '@/lib/auth'
@@ -234,6 +234,11 @@ export function DashboardPage() {
     // before a row action must not overwrite the list that followed it.
     const latestFetch = useRef(0)
 
+    // Pin toggles whose request is still out, as user key -> wanted state. A
+    // refetch that started before the click lands answers with the old pins;
+    // laying these over it keeps the optimistic state from flickering back.
+    const inFlightPins = useRef(new Map<string, boolean>())
+
     useEffect(() => {
         fetchDashboardData()
     }, [])
@@ -354,6 +359,14 @@ export function DashboardPage() {
             }
 
             if (fetchId !== latestFetch.current) return
+            if (inFlightPins.current.size) {
+                let pinned = data.pinned ?? []
+                inFlightPins.current.forEach((wanted, key) => {
+                    pinned = pinned.filter((p) => p.user_key !== key)
+                    if (wanted) pinned = [{ user_key: key, pinned_at: new Date().toISOString() }, ...pinned]
+                })
+                data.pinned = pinned
+            }
             setDashboardData(data)
             writeDashboardCache(data)
             setError(null)
@@ -372,6 +385,41 @@ export function DashboardPage() {
         setDashboardData((previous) =>
             previous?.users ? { ...previous, users: change(previous.users) } : previous
         )
+    }
+
+    // Pinned users, most recently pinned first. Edited in place so a pin shows
+    // the moment it is clicked, and kept in the dashboard data so the saved
+    // copy a reload paints from agrees with it.
+    const setPinnedLocally = (userKey: string, pinned: boolean, at?: number) => {
+        setDashboardData((previous) => {
+            if (!previous) return previous
+            const rest = (previous.pinned ?? []).filter((pin) => pin.user_key !== userKey)
+            if (!pinned) return { ...previous, pinned: rest }
+            const entry = { user_key: userKey, pinned_at: new Date().toISOString() }
+            if (at === undefined) return { ...previous, pinned: [entry, ...rest] }
+            // Putting back a pin whose removal failed: where it was, not the front.
+            const restored = [...rest]
+            restored.splice(Math.min(at, restored.length), 0, entry)
+            return { ...previous, pinned: restored }
+        })
+    }
+
+    const handleTogglePin = async (user: ClientsOutput) => {
+        const key = user.username
+        if (inFlightPins.current.has(key)) return
+        const before = dashboardData?.pinned ?? []
+        const index = before.findIndex((pin) => pin.user_key === key)
+        const wasPinned = index !== -1
+        inFlightPins.current.set(key, !wasPinned)
+        setPinnedLocally(key, !wasPinned)
+        try {
+            await (wasPinned ? pinAPI.unpin(key) : pinAPI.pin(key))
+        } catch (err: unknown) {
+            setPinnedLocally(key, wasPinned, wasPinned ? index : undefined)
+            toast.error(err instanceof Error && err.message ? err.message : wasPinned ? 'Failed to unpin user' : 'Failed to pin user')
+        } finally {
+            inFlightPins.current.delete(key)
+        }
     }
 
     // One button, both halves of the panel's own numbers: the overview and the
@@ -412,6 +460,7 @@ export function DashboardPage() {
             await userAPI.deleteUser(uuid, username, id)
             setUserToDelete(null)
             updateUsersLocally((users) => users.filter((user) => user.username !== username))
+            setPinnedLocally(username, false)
             fetchDashboardData()
         } catch (err: any) {
             console.error('Failed to delete user:', err)
@@ -465,7 +514,10 @@ export function DashboardPage() {
                 user.id?.toString()
             )
             updateUsersLocally((users) =>
-                users.map((row) => (row.username === user.username ? { ...row, status: !user.status } : row))
+                users.map((row) =>
+                    // A user switched off is no longer waiting on its first connection.
+                    row.username === user.username ? { ...row, status: !user.status, on_hold: false } : row
+                )
             )
             fetchDashboardData()
         } catch (err: any) {
@@ -501,6 +553,8 @@ export function DashboardPage() {
         if (statusFilter === 'inactive') return !user.status
         return true
     })
+
+    const pinnedKeys = new Set((dashboardData?.pinned ?? []).map((pin) => pin.user_key))
 
     return (
         <PageLayout
@@ -1096,8 +1150,20 @@ export function DashboardPage() {
                                 )
                             }
 
-                            const reversedUsers = [...filteredUsers].reverse()
-                            const paginatedUsers = reversedUsers.slice(
+                            // Newest first; pinned users above everyone, the latest pin
+                            // first. Sorted before paginating, so pins lead page one
+                            // while search and the status filter still apply.
+                            const pinRank = new Map((dashboardData.pinned ?? []).map((pin, rank) => [pin.user_key, rank]))
+                            const newestFirst = [...filteredUsers].reverse()
+                            const orderedUsers = pinRank.size === 0
+                                ? newestFirst
+                                : [
+                                    ...newestFirst
+                                        .filter((user) => pinRank.has(user.username))
+                                        .sort((a, b) => pinRank.get(a.username)! - pinRank.get(b.username)!),
+                                    ...newestFirst.filter((user) => !pinRank.has(user.username)),
+                                ]
+                            const paginatedUsers = orderedUsers.slice(
                                 (currentPage - 1) * usersPerPage,
                                 currentPage * usersPerPage
                             )
@@ -1118,6 +1184,8 @@ export function DashboardPage() {
                                         setShowQrDialog(true)
                                     }}
                                     onToggleStatus={(user) => handleToggleStatus(user)}
+                                    pinnedKeys={pinnedKeys}
+                                    onTogglePin={handleTogglePin}
                                 />
                             )
                         })()}
@@ -1139,6 +1207,7 @@ export function DashboardPage() {
                 }}
                 user={selectedUser}
                 existingUsernames={(dashboardData?.users || []).map((u) => u.username)}
+                panelType={dashboardData?.panel_type}
             />
 
             {/* Delete Confirmation Dialog */}

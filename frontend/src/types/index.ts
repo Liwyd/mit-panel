@@ -279,6 +279,16 @@ export interface ClientsOutput {
     expiry_date_unix: number | null
     sub_id?: string
     flow?: string
+    /** Marzban «on hold»: enabled, validity starts at the first connection. */
+    on_hold?: boolean
+    /** Length of that validity, in days (only for an on-hold user). */
+    on_hold_days?: number | null
+}
+
+/** A user the sub-admin pinned to the top of their list. */
+export interface PinnedUser {
+    user_key: string
+    pinned_at: string
 }
 
 // API Response Types
@@ -366,6 +376,10 @@ export interface MeteredUsage {
 
 export interface DashboardData {
     can_revoke_subscription?: boolean
+    /** The admin's panel software ('marzban', '3x-ui', ...). */
+    panel_type?: string
+    /** The caller's pinned users, most recently pinned first. */
+    pinned?: PinnedUser[]
     metered?: MeteredUsage
     remaining_traffic?: number
     initial_traffic?: number

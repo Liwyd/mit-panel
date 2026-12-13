@@ -1,3 +1,5 @@
+import math
+import time
 from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator
@@ -78,6 +80,24 @@ class ClientInput(BaseModel):
     total: float = Field(ge=104857600, description="Minimum 0.1 GB (100 MB)")
     sub_id: str
     flow: str = ""
+    # Marzban only: start the validity at the user's first connection instead
+    # of now. The days come from `on_hold_days`, or are derived from
+    # `expiry_time` when that is absent. Ignored by every other panel type.
+    on_hold: bool = False
+    on_hold_days: Optional[int] = Field(None, ge=1, le=3650)
+
+    def on_hold_seconds(self, now: float | None = None) -> int:
+        """Validity to start at first connection, in seconds; 0 when the user
+        is created the ordinary way (not requested, or no days to count)."""
+        if not self.on_hold:
+            return 0
+        days = self.on_hold_days
+        if days is None:
+            if not self.expiry_time:
+                return 0
+            remaining = self.expiry_time / 1000 - (time.time() if now is None else now)
+            days = math.ceil(remaining / 86400)
+        return days * 86400 if days > 0 else 0
 
 
 class ClientUpdateInput(BaseModel):
@@ -87,6 +107,13 @@ class ClientUpdateInput(BaseModel):
     total: float = Field(ge=104857600, description="Minimum 0.1 GB (100 MB)")
     sub_id: str
     flow: str = ""
+    # Marzban only, for a user still waiting for its first connection: a new
+    # validity length in days. Absent keeps the one it already has.
+    on_hold_days: Optional[int] = Field(None, ge=1, le=3650)
+
+
+class PinInput(BaseModel):
+    user_key: str = Field(min_length=1, max_length=200)
 
 
 class NewsInput(BaseModel):

@@ -946,6 +946,29 @@ def init_db() -> None:
                 restored INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (admin_username, user_key)
             );
+            CREATE TABLE IF NOT EXISTS onhold_users (
+                -- Marzban users a reseller created with «validity from first
+                -- connection» and that have not connected yet. The daily
+                -- cleanup (backend/bot/onhold_cleanup.py) removes the ones
+                -- still waiting after onhold_cleanup_days and gives the
+                -- volume back. A row is dropped once its user is gone,
+                -- connected or no longer on hold.
+                panel TEXT NOT NULL,
+                username TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                data_limit INTEGER,
+                warned_at TEXT,
+                PRIMARY KEY (panel, username)
+            );
+            CREATE TABLE IF NOT EXISTS pinned_users (
+                -- Users a sub-admin pinned to the top of their dashboard list.
+                -- user_key is the username exactly as the list shows it.
+                admin_username TEXT NOT NULL,
+                user_key TEXT NOT NULL,
+                pinned_at TEXT NOT NULL,
+                PRIMARY KEY (admin_username, user_key)
+            );
             """
         )
         _init_monitoring_schema(conn)
@@ -1432,6 +1455,97 @@ def list_pending_requests() -> list[TopupRequest]:
             "SELECT * FROM topup_requests WHERE status = 'pending' ORDER BY created_at"
         ).fetchall()
         return [TopupRequest(**dict(row)) for row in rows]
+
+
+# ------------------------------------------------- «from first connection» users
+
+
+def record_onhold_user(
+    panel: str, username: str, owner: str, data_limit: int, created_at: str | None = None
+) -> None:
+    """Start tracking a just-created on-hold user. Replaces an older row of the
+    same name, so a user deleted and made again starts its own 60 days."""
+    stamp = created_at or datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO onhold_users
+                (panel, username, owner, created_at, data_limit, warned_at)
+            VALUES (?, ?, ?, ?, ?, NULL)
+            """,
+            (panel, username, owner, stamp, int(data_limit or 0)),
+        )
+
+
+def list_onhold_users() -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM onhold_users ORDER BY panel, owner, created_at"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def mark_onhold_warned(panel: str, username: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE onhold_users SET warned_at = ? WHERE panel = ? AND username = ?",
+            (datetime.now(timezone.utc).isoformat(), panel, username),
+        )
+
+
+def drop_onhold_user(panel: str, username: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM onhold_users WHERE panel = ? AND username = ?", (panel, username)
+        )
+
+
+# ------------------------------------------------------------ pinned users
+
+MAX_PINS_PER_ADMIN = 200
+
+
+def list_pins(admin_username: str) -> list[dict]:
+    """One admin's pins, the most recently pinned first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT user_key, pinned_at FROM pinned_users
+            WHERE admin_username = ? ORDER BY pinned_at DESC, rowid DESC
+            """,
+            (admin_username,),
+        ).fetchall()
+        return [{"user_key": row["user_key"], "pinned_at": row["pinned_at"]} for row in rows]
+
+
+def add_pin(admin_username: str, user_key: str) -> bool:
+    """Pin a user. Idempotent: pinning twice keeps the first pin. False only
+    when the admin is at MAX_PINS_PER_ADMIN and this would be a new one."""
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        # One statement, so two concurrent requests cannot both pass the
+        # count and overshoot the limit.
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO pinned_users (admin_username, user_key, pinned_at)
+            SELECT ?, ?, ?
+            WHERE (SELECT COUNT(*) FROM pinned_users WHERE admin_username = ?) < ?
+            """,
+            (admin_username, user_key, now, admin_username, MAX_PINS_PER_ADMIN),
+        )
+        row = conn.execute(
+            "SELECT 1 FROM pinned_users WHERE admin_username = ? AND user_key = ?",
+            (admin_username, user_key),
+        ).fetchone()
+        return row is not None
+
+
+def remove_pin(admin_username: str, user_key: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM pinned_users WHERE admin_username = ? AND user_key = ?",
+            (admin_username, user_key),
+        )
 
 
 def get_setting(key: str) -> str | None:

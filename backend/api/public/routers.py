@@ -32,6 +32,19 @@ def _metered_usage(admin_id: int) -> dict | None:
         return None
 
 
+def _pinned_users(username: str) -> list[dict]:
+    from backend.bot import db as bot_db
+
+    try:
+        return bot_db.list_pins(username)
+    except Exception as exc:
+        # The dashboard must never break over pins.
+        from backend.utils.logger import logger
+
+        logger.warning(f"pinned users unavailable for {username}: {exc}")
+        return []
+
+
 def _superadmin_overview(db: Session) -> dict:
     return {
         "admins": [AdminOutput.from_orm(admin) for admin in crud.get_all_admins(db)],
@@ -65,6 +78,7 @@ def _admin_context(db: Session, username: str) -> dict:
         # «ادمین ویژه»: billed for real usage. Only GB, never prices;
         # absent for everyone else, so their dashboard is unchanged.
         "metered": _metered_usage(admin_data.id),
+        "pinned": _pinned_users(username),
     }
 
 
@@ -103,6 +117,10 @@ async def read_dashboard_data(
                 "news": context["news"],
                 "sub_url": panel_data.sub_url,
                 "can_revoke_subscription": panel_data.panel_type == "marzban",
+                # Which panel software the admin's users live on: the form only
+                # offers «validity from first connection» on Marzban.
+                "panel_type": panel_data.panel_type,
+                "pinned": context["pinned"],
                 "users": users,
                 **({"metered": context["metered"]} if context["metered"] else {}),
             },

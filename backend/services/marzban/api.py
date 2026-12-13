@@ -476,16 +476,23 @@ class APIService:
         expire_ts = user.expiry_time // 1000 if user.expiry_time else 0
         data_limit = int(user.total) if user.total is not None else 0
 
+        # «From first connection»: Marzban takes `on_hold` only with a positive
+        # duration and no fixed expiry, and starts the clock itself when the
+        # user first connects. `on_hold_timeout` would activate the user on a
+        # date instead, which is exactly what this must not do, so it stays
+        # None either way.
+        hold = user.on_hold_seconds()
+
         data = {
             "username": user.email,
-            "status": "active",
-            "expire": expire_ts,
+            "status": "on_hold" if hold else "active",
+            "expire": 0 if hold else expire_ts,
             "data_limit": data_limit,
             "data_limit_reset_strategy": "no_reset",
             "inbounds": self.inbounds,
             "proxies": proxies,
             "note": "",
-            "on_hold_expire_duration": 0,
+            "on_hold_expire_duration": hold,
             "on_hold_timeout": None,
         }
 
@@ -498,7 +505,14 @@ class APIService:
         )
         return response.status_code
 
-    async def update_user(self, username: str, user_data: ClientUpdateInput) -> int:
+    async def update_user(
+        self, username: str, user_data: ClientUpdateInput, *, on_hold_seconds: int = 0
+    ) -> int:
+        """`on_hold_seconds` > 0 keeps (or puts back) a user that has not
+        connected yet in Marzban's «on hold» state with that validity, instead
+        of turning it active: an active user with no expiry would be unlimited.
+        The expiry is then not sent at all; Marzban sets it on first connection.
+        """
         await self._login()
         expire_ts = user_data.expiry_time // 1000 if user_data.expiry_time else 0
         data_limit = int(user_data.total) if user_data.total is not None else 0
@@ -512,6 +526,10 @@ class APIService:
             "inbounds": {},
             "note": "",
         }
+        if on_hold_seconds > 0 and user_data.enable:
+            update_data["status"] = "on_hold"
+            update_data["on_hold_expire_duration"] = int(on_hold_seconds)
+            del update_data["expire"]
 
         response = await self._call(
             self.session.put,

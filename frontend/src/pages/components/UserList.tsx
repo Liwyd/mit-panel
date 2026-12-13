@@ -47,6 +47,9 @@ export interface UserListProps {
     onRevoke?: (user: ClientsOutput) => void
     onShowQr: (user: ClientsOutput) => void
     onToggleStatus: (user: ClientsOutput) => void
+    /** Usernames the admin pinned; with `onTogglePin` each row gets a pin button. */
+    pinnedKeys?: ReadonlySet<string>
+    onTogglePin?: (user: ClientsOutput) => void
 }
 
 export function userKey(user: ClientsOutput) {
@@ -109,6 +112,8 @@ function UserRow({
     onRevoke,
     onShowQr,
     onToggleStatus,
+    pinnedKeys,
+    onTogglePin,
 }: UserRowProps) {
     const reduced = !!useReducedMotion()
     const online = lastOnlineInfo(user.online_at)
@@ -174,7 +179,12 @@ function UserRow({
                     'grid gap-x-4 gap-y-3 grid-cols-[minmax(0,1fr)_auto] md:ul-grid md:items-center',
                 )}
             >
-                <Identity user={user} online={online.online} />
+                <Identity
+                    user={user}
+                    online={online.online}
+                    pinned={!!pinnedKeys?.has(user.username)}
+                    onTogglePin={onTogglePin}
+                />
 
                 {/* Mobile: caret top-right, beside the identity. */}
                 <animated.span
@@ -190,12 +200,12 @@ function UserRow({
                 </div>
 
                 <div className="hidden md:block">
-                    <Expiry unix={user.expiry_date_unix} />
+                    <Expiry unix={user.expiry_date_unix} onHold={user.on_hold} />
                 </div>
 
                 <div className="col-span-2 flex items-center justify-between md:col-span-1 md:justify-end">
                     <span className="md:hidden text-xs text-muted-foreground">
-                        <Expiry unix={user.expiry_date_unix} compact />
+                        <Expiry unix={user.expiry_date_unix} onHold={user.on_hold} compact />
                     </span>
                     {actionsBar}
                 </div>
@@ -224,7 +234,7 @@ function UserRow({
                             accent={online.online ? 'text-emerald-500' : undefined}
                         />
                         <span className="md:hidden">
-                            <Meta icon={CalendarBlankIcon} label="Expiry" value={<Expiry unix={user.expiry_date_unix} inline />} />
+                            <Meta icon={CalendarBlankIcon} label="Expiry" value={<Expiry unix={user.expiry_date_unix} onHold={user.on_hold} inline />} />
                         </span>
                     </div>
 
@@ -253,8 +263,18 @@ function UserRow({
 
 /* ------------------------------------------------------------------ pieces */
 
-function Identity({ user, online }: { user: ClientsOutput; online: boolean }) {
-    const tone = online ? 'online' : user.status ? 'active' : 'inactive'
+function Identity({
+    user,
+    online,
+    pinned,
+    onTogglePin,
+}: {
+    user: ClientsOutput
+    online: boolean
+    pinned: boolean
+    onTogglePin?: (user: ClientsOutput) => void
+}) {
+    const tone = online ? 'online' : !user.status ? 'inactive' : user.on_hold ? 'onhold' : 'active'
     return (
         <div className="flex min-w-0 items-center gap-2.5">
             <span
@@ -263,6 +283,7 @@ function Identity({ user, online }: { user: ClientsOutput; online: boolean }) {
                     'relative h-2 w-2 shrink-0 rounded-full',
                     tone === 'online' && 'bg-emerald-500',
                     tone === 'active' && 'bg-foreground/30',
+                    tone === 'onhold' && 'bg-sky-500',
                     tone === 'inactive' && 'bg-destructive',
                 )}
             >
@@ -271,14 +292,62 @@ function Identity({ user, online }: { user: ClientsOutput; online: boolean }) {
                 )}
             </span>
             <div className="min-w-0">
-                <div className="truncate font-mono text-sm font-medium tracking-tight">{user.username}</div>
-                <StatusText tone={tone} />
+                <div className="flex min-w-0 items-center gap-1">
+                    <div className="truncate font-mono text-sm font-medium tracking-tight">{user.username}</div>
+                    {onTogglePin && <PinButton pinned={pinned} onClick={() => onTogglePin(user)} />}
+                </div>
+                <StatusText tone={tone} days={user.on_hold_days} />
             </div>
         </div>
     )
 }
 
-function StatusText({ tone }: { tone: 'online' | 'active' | 'inactive' }) {
+/**
+ * A hollow circle that fills amber when the user is pinned. The state is
+ * carried by `aria-pressed`, so the accessible name stays the same either way.
+ */
+function PinButton({ pinned, onClick }: { pinned: boolean; onClick: () => void }) {
+    return (
+        <span className="pointer-events-auto relative z-10 -my-1.5 inline-flex shrink-0">
+            <PressButton
+                onClick={onClick}
+                aria-label="سنجاق"
+                aria-pressed={pinned}
+                title="سنجاق"
+                lift={1.15}
+                className="group/pin inline-flex h-7 w-7 items-center justify-center rounded-full"
+            >
+                <span
+                    aria-hidden
+                    className={cn(
+                        'block h-3 w-3 rounded-full border-[1.5px] transition-[transform,background-color,border-color] duration-200 ease-out motion-reduce:transition-none',
+                        pinned
+                            ? 'scale-110 border-amber-400 bg-amber-400'
+                            : 'scale-100 border-muted-foreground/45 bg-transparent group-hover/pin:border-amber-400',
+                    )}
+                />
+            </PressButton>
+        </span>
+    )
+}
+
+function StatusText({
+    tone,
+    days,
+}: {
+    tone: 'online' | 'active' | 'inactive' | 'onhold'
+    days?: number | null
+}) {
+    if (tone === 'onhold') {
+        return (
+            <span
+                dir="rtl"
+                className="mt-0.5 inline-flex items-center rounded-full bg-sky-500/10 px-2 py-px text-[11px] font-medium text-sky-600 dark:text-sky-400"
+            >
+                در انتظار اولین اتصال{days ? ` · ${days} روز` : ''}
+            </span>
+        )
+    }
     const label = { online: 'Online', active: 'Active', inactive: 'Inactive' }[tone]
     return (
         <div
@@ -320,7 +389,25 @@ function TrafficMeter({ used, limit, reduced }: { used: number; limit: number; r
     )
 }
 
-function Expiry({ unix, compact = false, inline = false }: { unix: number | null; compact?: boolean; inline?: boolean }) {
+function Expiry({
+    unix,
+    onHold = false,
+    compact = false,
+    inline = false,
+}: {
+    unix: number | null
+    onHold?: boolean
+    compact?: boolean
+    inline?: boolean
+}) {
+    // Waiting for the first connection: the date does not exist yet.
+    if (onHold && !unix) {
+        return (
+            <span dir="rtl" className={cn('inline-block text-muted-foreground', !compact && !inline && 'text-sm')}>
+                پس از اولین اتصال
+            </span>
+        )
+    }
     if (!unix) return <span className="text-sm text-muted-foreground">No expiry</span>
     const info = formatExpiryWithDays(unix)
     const tone = info.isExpired ? 'text-destructive' : info.daysLeft <= 7 ? 'text-amber-500' : 'text-muted-foreground'
@@ -409,6 +496,7 @@ function PressButton({
     onClick: () => void
     lift?: number
     'aria-label'?: string
+    'aria-pressed'?: boolean
     title?: string
 }) {
     const reduced = !!useReducedMotion()

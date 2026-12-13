@@ -20,6 +20,7 @@ from backend.services.marzban import APIService as marzban_APIService
 from backend.services.guard import APIService as guard_APIService
 from backend.db import crud
 from backend.bot import consumption, customer_stats
+from backend.bot import db as bot_db
 from backend.bot.consumption_ledger import BillingDeferred
 from backend.services.marzban.api import MarzbanAPIError
 from backend.services.user_list_cache import (
@@ -49,6 +50,62 @@ def _refreshes_user_list(handler):
     return wrapper
 
 
+def _as_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _on_hold_seconds_for_update(user: dict, update: ClientUpdateInput) -> int:
+    """Validity, in seconds, to send when editing or toggling a Marzban user so
+    that a user which has not connected yet stays «on hold»; 0 when the update
+    is an ordinary one.
+
+    Without this, an edit that keeps such a user enabled would send plain
+    "active" with no expiry and make it unlimited. Two cases:
+      * the user is on hold now: keep it there (a new length when the form
+        sends one, the existing length otherwise);
+      * the admin disabled it before it ever connected and now turns it back
+        on: put it back on hold. Recognised by a stored hold length with no
+        expiry, no traffic and no connection - a user that connected already
+        has an expiry and is treated as an ordinary one.
+    """
+    if not update.enable:
+        return 0
+    status = str(user.get("status") or "").lower()
+    stored = _as_int(user.get("on_hold_expire_duration"))
+    if status == "on_hold":
+        return update.on_hold_days * 86400 if update.on_hold_days else max(stored, 0)
+    if (
+        status == "disabled"
+        and stored > 0
+        and not update.expiry_time
+        and not user.get("expire")
+        and not user.get("online_at")
+        and not _as_int(user.get("used_traffic"))
+    ):
+        return stored
+    return 0
+
+
+def _track_on_hold(panel_name: str, admin_username: str, username: str, data_limit) -> None:
+    """Remember a user waiting for its first connection for the daily cleanup.
+    Never raises: the user already exists on the panel and was charged."""
+    try:
+        bot_db.record_onhold_user(panel_name, username, admin_username, int(data_limit or 0))
+    except Exception:
+        logger.exception(f"Could not record on-hold user {username} of {admin_username}")
+
+
+def _forget_pin(admin_username: str, username: str) -> None:
+    """A deleted user's pin has nothing to point at; drop it best-effort."""
+    try:
+        bot_db.remove_pin(admin_username, username)
+    except Exception:
+        logger.warning(f"Could not drop the pin of deleted user {username}", exc_info=True)
+
+
 async def _read_marzban_users(url: str, username: str, password: str) -> list[ClientsOutput]:
     """One admin's users as the dashboard shows them, straight from Marzban.
 
@@ -71,16 +128,22 @@ async def _read_marzban_users(url: str, username: str, password: str) -> list[Cl
     users = []
     for user in raw:
         expire_val = user.get("expire")
+        # «On hold» is switched on: it only waits for the first connection to
+        # start its validity, so it must not read as a disabled user.
+        on_hold = user.get("status") == "on_hold"
+        hold_seconds = _as_int(user.get("on_hold_expire_duration")) if on_hold else 0
         users.append(
             ClientsOutput(
                 username=user.get("username"),
-                status=True if user.get("status") == "active" else False,
+                status=user.get("status") in ("active", "on_hold"),
                 is_online=False,
                 online_at=user.get("online_at"),
                 data_limit=user.get("data_limit") or 0,
                 used_data=user.get("used_traffic") or 0,
                 expiry_date_unix=expire_val * 1000 if expire_val else None,
                 sub_id=user.get("subscription_url"),
+                on_hold=on_hold,
+                on_hold_days=-(-hold_seconds // 86400) if hold_seconds > 0 else None,
             )
         )
     return users
@@ -487,7 +550,9 @@ async def _confirm_marzban_create(admin_task, admin_username: str, username: str
     return False
 
 
-def _finalize_marzban_create(db, admin_check, admin_username: str, user_input) -> ResponseModel:
+def _finalize_marzban_create(
+    db, admin_check, admin_username: str, user_input, *, on_hold_panel: str | None = None
+) -> ResponseModel:
     """Ledger a just-created Marzban user, then charge the reseller for it.
 
     Ledger first, traffic second — the ordering the usage sync itself uses
@@ -505,6 +570,8 @@ def _finalize_marzban_create(db, admin_check, admin_username: str, user_input) -
     )
     customer_stats.record_mutation(admin_username, "create")
     admin_check.reduce_usage(user_input.total, user_input.total)
+    if on_hold_panel:
+        _track_on_hold(on_hold_panel, admin_username, user_input.email, user_input.total)
     return ResponseModel(success=True, message="User added successfully")
 
 
@@ -665,11 +732,18 @@ async def add_new_user(
                     f"Failed to resolve all-inbounds for admin {admin_username}: {e}"
                 )
 
+        # «Validity from first connection»: only worth tracking when the create
+        # really went out as on hold (days > 0), see ClientInput.on_hold_seconds.
+        held_panel = panel.name if user_input.on_hold_seconds() else None
+
         if tracked:
-            return await _consumption_change(
+            created = await _consumption_change(
                 _admin, admin_task, user_input.email, "create",
                 lambda _: admin_task.api_service.create_user(user_input), int(user_input.total),
             )
+            if held_panel and getattr(created, "success", False):
+                _track_on_hold(held_panel, admin_username, user_input.email, user_input.total)
+            return created
         existing_user = await admin_task.get_user_by_username(user_input.email)
         if isinstance(existing_user, dict) and existing_user.get("username"):
             # The username is already on Marzban. If it belongs to this admin and
@@ -686,7 +760,10 @@ async def add_new_user(
                     f"Adopting orphaned Marzban user {user_input.email} for admin "
                     f"{admin_username}: already on the panel but never ledgered"
                 )
-                return _finalize_marzban_create(db, admin_check, admin_username, user_input)
+                return _finalize_marzban_create(
+                    db, admin_check, admin_username, user_input,
+                    on_hold_panel=panel.name if existing_user.get("status") == "on_hold" else None,
+                )
             logger.warning(
                 f"Attempt to add duplicate user: {user_input.email} by admin: {admin_username}"
             )
@@ -711,7 +788,9 @@ async def add_new_user(
                     f"Create of {user_input.email} for {admin_username} reported failure "
                     f"but the user exists on the panel; recording it"
                 )
-                return _finalize_marzban_create(db, admin_check, admin_username, user_input)
+                return _finalize_marzban_create(
+                    db, admin_check, admin_username, user_input, on_hold_panel=held_panel
+                )
             return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 content={
@@ -721,7 +800,9 @@ async def add_new_user(
             )
         # Ledger row for the usage sync: this user was paid for here, so it must
         # not be reported as debt later.
-        return _finalize_marzban_create(db, admin_check, admin_username, user_input)
+        return _finalize_marzban_create(
+            db, admin_check, admin_username, user_input, on_hold_panel=held_panel
+        )
 
     if panel.panel_type == "tx-ui":
         if not admin_check.admin_is_active():
@@ -939,6 +1020,11 @@ async def update_a_user(
                 payload = user_input
                 if not payload.enable and str(raw.get("status") or "").lower() in ("limited", "expired"):
                     payload = payload.model_copy(update={"enable": True})
+                hold = _on_hold_seconds_for_update(raw, payload)
+                if hold:
+                    return admin_task.api_service.update_user(
+                        payload.email, payload, on_hold_seconds=hold
+                    )
                 return admin_task.api_service.update_user(payload.email, payload)
 
             return await _consumption_change(
@@ -987,7 +1073,9 @@ async def update_a_user(
             )
 
         update_user = await admin_task.update_user_in_panel(
-            user_input.email, user_input
+            user_input.email,
+            user_input,
+            on_hold_seconds=_on_hold_seconds_for_update(user_info, user_input),
         )
 
         if not update_user:
@@ -1313,8 +1401,15 @@ async def reset_a_user_usage(
 
 @consumption.serialize_user_change
 @_refreshes_user_list
-async def delete_a_user(admin_username: str, uuid: str, db: Session) -> bool:
-    """This function deletes a user from the panel associated with the given admin."""
+async def delete_a_user(
+    admin_username: str, uuid: str, db: Session, refund_unused: bool = False
+) -> bool:
+    """This function deletes a user from the panel associated with the given admin.
+
+    `refund_unused` is for deletions the panel decides on itself (the on-hold
+    cleanup): the unused volume then goes back to the reseller even when their
+    account does not return traffic on delete, since they did not choose it.
+    """
 
     _admin = crud.get_admin_by_username(db, admin_username)
     panel = crud.get_panel_by_name(db, _admin.panel)
@@ -1463,9 +1558,13 @@ async def delete_a_user(admin_username: str, uuid: str, db: Session) -> bool:
 
         admin_task = MarzbanAdminTaskService(admin_username=admin_username, db=db)
         if consumption.enrollment(db, _admin.id):
-            return await _consumption_change(
+            # The consumption ledger decides what comes back here.
+            deleted = await _consumption_change(
                 _admin, admin_task, username, "delete", lambda _: admin_task.api_service.delete_user(username),
             )
+            if getattr(deleted, "success", False):
+                _forget_pin(admin_username, username)
+            return deleted
         user_info = await admin_task.get_user_by_username(username)
 
         if not user_info:
@@ -1495,10 +1594,13 @@ async def delete_a_user(admin_username: str, uuid: str, db: Session) -> bool:
             )
 
         admin_check.increase_usage(traffic)
+        if refund_unused and not _admin.delete_return_traffic:
+            admin_check.refund(traffic)
         logger.info(
             f"User {user_info['username']} deleted by admin {admin_username}, traffic returned: {round(traffic / (1024 ** 3), 2)} GB"
         )
         crud.delete_marzban_user(db, owner=admin_username, username=username)
+        _forget_pin(admin_username, username)
 
         return ResponseModel(
             success=True,
