@@ -20,7 +20,7 @@ from aiogram.types import CallbackQuery, Message
 
 from backend.bot import bot_requests, reseller as rs, texts
 from backend.bot.reseller import ResellerError
-from backend.bot.reseller_bots import keyboards, sales, topups
+from backend.bot.reseller_bots import delivery, keyboards, sales, topups
 from backend.bot.reseller_bots.common import (
     Guard, as_int, brand, drop_markup, edit_quietly, esc, failure_text, own_member, price_text, sale_error_text,
     send_receipt, send_sale_receipt,
@@ -239,23 +239,22 @@ def build(guard: Guard) -> Router:
         sale = outcome.sale
         buyer_id = int(sale["telegram_id"])
         if outcome.status == sales.APPROVED:
-            links = []
-            try:
-                links = rs.login_links(row["slug"]) if row.get("slug") else []
-            except Exception:
-                logger.warning("login links of reseller %s could not be read", row["admin_id"], exc_info=True)
-            delivered = await _tell(bot, buyer_id, texts.RB_SALE_APPROVED_BUYER.format(
-                username=esc(sale["username"]), password=esc(outcome.password), gb=sale["gb"],
-                links=texts.RB_SALE_LINKS.format(links="\n".join(esc(link) for link in links)) if links else "",
-            ))
+            # The buyer: login, the reseller's link buttons, then the member menu
+            # (they are a member now; their keyboard is still the guest's).
+            delivered = await delivery.hand_over_login(
+                bot, row, buyer_id, username=sale["username"], password=outcome.password, gb=sale["gb"],
+                menu=keyboards.member_menu_kb(),
+            )
             text = texts.RB_SALE_APPROVED_OWNER.format(id=sale["id"], username=esc(sale["username"]), gb=sale["gb"])
             if not delivered:
                 # The buyer cannot be reached from here: the reseller hands the login over.
-                text += texts.RB_SALE_NOT_SENT_OWNER.format(
-                    username=esc(sale["username"]), password=esc(outcome.password)
-                )
-            outcome.password = ""
+                text += texts.RB_SALE_NOT_SENT_OWNER
             await _tell(bot, owner_id, text)
+            await delivery.show_owner_login(
+                bot, row, owner_id, buyer_id=buyer_id, username=sale["username"], password=outcome.password,
+                gb=sale["gb"], panel=outcome.panel,
+            )
+            outcome.password = ""
             return
         await _tell(bot, owner_id, texts.RB_SALE_FAILED_OWNER.format(
             id=sale["id"], error=sale_error_text(outcome.code, outcome.error),

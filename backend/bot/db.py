@@ -378,6 +378,14 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS ix_reseller_sales_queue
             ON reseller_sales(reseller_id, status);
+        CREATE TABLE IF NOT EXISTS reseller_bot_users (
+            -- Who has already started a reseller's own bot: the reseller is
+            -- told the first time only (reseller_bots/delivery.py).
+            reseller_id INTEGER NOT NULL,
+            telegram_id INTEGER NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            PRIMARY KEY (reseller_id, telegram_id)
+        );
         CREATE TABLE IF NOT EXISTS reseller_meter_parts (
             -- A metered reseller is billed for their own usage plus their
             -- members'. Each member's Marzban counter is followed here so a

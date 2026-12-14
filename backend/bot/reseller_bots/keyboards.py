@@ -7,10 +7,15 @@ user typed is ever put in one.
 
 from __future__ import annotations
 
+import logging
+import re
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 from backend.bot import texts
+
+logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 8
 
@@ -72,6 +77,47 @@ def code_step_kb() -> ReplyKeyboardMarkup:
 
 def cancel_kb() -> ReplyKeyboardMarkup:
     return _reply((texts.BTN_CANCEL,), (1,))
+
+
+# ------------------------------------------------------------------ the login addresses
+
+
+def reseller_login_kb(slug: str | None) -> InlineKeyboardMarkup | None:
+    """One link button per login address of this reseller (`/r/<slug>/login`,
+    never the panel's own path), the way the main bot's `panel_login_kb` does
+    for the main panel. None when there is nothing to link to, so a caller can
+    send its message without a keyboard; it never raises, as the message it
+    goes under (a login) matters more than the buttons."""
+    if not slug:
+        return None
+    try:
+        from backend.bot import reseller
+
+        links = reseller.login_buttons(slug)
+    except Exception:
+        logger.warning("login buttons of %s could not be built", slug, exc_info=True)
+        return None
+    if not links:
+        return None
+    kb = InlineKeyboardBuilder()
+    for label, url in links:
+        kb.button(text=label, url=url)
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+_TG_USERNAME = re.compile(r"[A-Za-z0-9_]{3,32}")
+
+
+def message_user_kb(username: str | None) -> InlineKeyboardMarkup | None:
+    """«💬 پیام به کاربر»: a link to the person's chat. Only for someone with a
+    Telegram username (there is no link to one without it)."""
+    if not username or not _TG_USERNAME.fullmatch(username):
+        return None
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RB_MESSAGE_USER, url=f"https://t.me/{username}")
+    kb.adjust(1)
+    return kb.as_markup()
 
 
 # ------------------------------------------------------------------ guest and member: buying

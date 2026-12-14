@@ -463,17 +463,19 @@ def test_the_happy_path_creates_the_panel_once_clears_the_password_and_tells_the
     row = only_sale(world)
     assert (row["status"], row["admin_id"], row["panel"], row["error"]) == ("approved", 900, "p1", None)
     assert row["password"] is None and row["reviewed_at"]
-    # the buyer gets the login and the reseller's own address
+    # the buyer gets the login, then the member menu; the reseller's own addresses are buttons, not text
     said = bot.said(BUYER)
-    assert len(said) == 1
+    assert len(said) == 2 and said[1] == texts.RB_MEMBER_MENU_PROMPT
     assert "<code>newuser</code>" in said[0] and "<code>Passw0rd1</code>" in said[0] and "100" in said[0]
     slug = reseller.get_active(world["rita"])["slug"]
     links = reseller.login_links(slug)
-    assert links and all(link.endswith(f"/r/{slug}/login") and link in said[0] for link in links)
-    # the owner is told, and the buttons are gone
-    assert "تأیید شد" in bot.said(OWNER)[-1] and "newuser" in bot.said(OWNER)[-1]
+    assert links and all(link.endswith(f"/r/{slug}/login") for link in links)
+    assert not any(link in said[0] for link in links) and "http" not in said[0]
+    assert {url for _, url in bot.url_buttons(BUYER)} <= set(links) and bot.url_buttons(BUYER)
+    # the owner is told, then gets the login too, and the buttons are gone
+    assert "تأیید شد" in bot.said(OWNER)[-2] and "newuser" in bot.said(OWNER)[-2]
     assert bot.edits() and bot.edits()[0].reply_markup is None
-    assert "Passw0rd1" not in bot.said(OWNER)[-1]
+    assert "Passw0rd1" not in bot.said(OWNER)[-2] and "Passw0rd1" in bot.said(OWNER)[-1]
     assert not sales.list_pending(world["rita"])
 
 
@@ -537,7 +539,7 @@ def test_a_double_tap_creates_the_panel_once(world, made):
     run(bot.tap(OWNER, f"rbn_ok:{sale_id}"))
     run(bot.tap(OWNER, f"rbn_ok:{sale_id}"))
     assert made.await_count == 1
-    assert len(bot.said(BUYER)) == 1
+    assert len(bot.said(BUYER)) == 2  # the login and the member menu, once
     assert sum("قبلاً بررسی" in text for text, _ in bot.alerts()) == 2
 
 

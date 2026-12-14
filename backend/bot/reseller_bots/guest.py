@@ -9,13 +9,13 @@ handler recognises ends in the factory's fallback, which shows the guest menu.
 
 from __future__ import annotations
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from backend.bot import texts
-from backend.bot.reseller_bots import keyboards
+from backend.bot.reseller_bots import delivery, keyboards
 from backend.bot.reseller_bots.common import Guard, brand, esc
 from backend.bot.reseller_bots.member import support_contact
 from backend.bot.reseller_bots.middleware import HasRole
@@ -31,12 +31,13 @@ def build(guard: Guard) -> Router:
         return keyboards.guest_menu_kb()
 
     @router.message(CommandStart())
-    async def start(message: Message, state: FSMContext, reseller: dict) -> None:
+    async def start(message: Message, state: FSMContext, bot: Bot, reseller: dict) -> None:
         await state.clear()
         await message.answer(
             texts.RB_WELCOME_GUEST.format(name=esc(message.from_user.full_name), brand=brand(reseller)),
             reply_markup=menu(),
         )
+        await delivery.notify_first_start(bot, reseller, message.from_user)  # never raises
 
     @router.message(F.text == texts.BTN_CANCEL)
     async def cancel(message: Message, state: FSMContext) -> None:

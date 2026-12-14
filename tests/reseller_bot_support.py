@@ -127,6 +127,14 @@ class Harness:
                 out.extend((b.text, b.callback_data) for b in row)
         return out
 
+    def url_buttons(self, chat_id: int | None = None) -> list[tuple[str, str]]:
+        """(label, url) of every link button in the sent messages."""
+        out = []
+        for call in self.sent(chat_id):
+            for row in getattr(getattr(call, "reply_markup", None), "inline_keyboard", None) or []:
+                out.extend((b.text, b.url) for b in row if b.url)
+        return out
+
     def last_reply_labels(self, chat_id: int) -> list[str]:
         """The labels of the reply keyboard on the latest message sent there."""
         for call in reversed(self.sent(chat_id)):

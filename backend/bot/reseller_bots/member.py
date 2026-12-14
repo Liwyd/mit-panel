@@ -20,7 +20,7 @@ from backend.bot import bot_requests, db, panel_client, panels, texts, validatio
 from backend.bot import reseller as rs
 from backend.bot.card_payment import send_card_instructions
 from backend.bot.panel_client import PanelClientError
-from backend.bot.reseller_bots import keyboards, topups
+from backend.bot.reseller_bots import delivery, keyboards, topups
 from backend.bot.reseller_bots.common import (
     Guard, brand, chunked, delete_quietly, discount_lines, esc, own_panel, price_text, send_receipt,
 )
@@ -76,12 +76,13 @@ def build(guard: Guard) -> Router:
     # ---------------------------------------------------------------- basics
 
     @router.message(CommandStart())
-    async def start(message: Message, state: FSMContext, reseller: dict) -> None:
+    async def start(message: Message, state: FSMContext, bot: Bot, reseller: dict) -> None:
         await state.clear()
         await message.answer(
             texts.RB_WELCOME_MEMBER.format(name=esc(message.from_user.full_name), brand=brand(reseller)),
             reply_markup=menu(),
         )
+        await delivery.notify_first_start(bot, reseller, message.from_user)  # never raises
 
     @router.message(F.text == texts.BTN_CANCEL)
     async def cancel(message: Message, state: FSMContext) -> None:
@@ -96,8 +97,11 @@ def build(guard: Guard) -> Router:
             await message.answer(texts.RB_NO_PANELS, reply_markup=menu())
             return
         pages = chunked([texts.RB_PANELS_HEADER] + [panel_line(m) for m in mine])
+        # Like the main bot's list: the reseller's login buttons right under it.
+        # Without any, the menu goes there as before.
+        under = keyboards.reseller_login_kb(reseller.get("slug")) or menu()
         for index, page in enumerate(pages):
-            await message.answer(page, reply_markup=menu() if index == len(pages) - 1 else None)
+            await message.answer(page, reply_markup=under if index == len(pages) - 1 else None)
 
     @router.message(F.text == texts.BTN_RB_SUPPORT)
     async def support(message: Message, state: FSMContext, reseller: dict) -> None:

@@ -1275,6 +1275,8 @@ USAGE_SYNC_PAID_CUSTOMER = "بدهی با موفقیت پرداخت شد اکن�
 
 BTN_PANEL_LOGIN_VPN = "ورود به پنل با VPN"
 BTN_PANEL_LOGIN_DIRECT = "ورود به پنل بدون VPN"
+# A reseller's login link when the settings give no VPN / direct distinction.
+BTN_RB_LOGIN = "🔗 ورود به پنل"
 PANEL_MENU_PROMPT = "برای ادامه از منوی زیر استفاده کنید."
 
 # Optional monthly bot hosting, separate from traffic purchases.
@@ -2247,22 +2249,34 @@ RB_SALE_FAILED_OWNER = (
     "علت: {error}\n"
     "به خریدار گفته شد که خرید در حال بررسی است. اگر پرداخت کرده، با او هماهنگ کنید."
 )
-RB_SALE_NOT_SENT_OWNER = (
-    "\n\n⚠️ پیام به خریدار نرسید؛ اطلاعات ورود را خودتان برایش بفرستید:\n"
-    "👤 <code>{username}</code>\n🔑 <code>{password}</code>"
+RB_SALE_NOT_SENT_OWNER = "\n\n⚠️ پیام به خریدار نرسید؛ اطلاعات ورود در پیام بعدی است، خودتان برایش بفرستید."
+# The login block the reseller gets after an approval (the buyer's own copy is
+# RB_SALE_APPROVED_BUYER). The main bot's superadmin copy is PANEL_LINK_INFO.
+RB_SALE_CREDENTIALS_OWNER = (
+    "🔐 اطلاعات ورود پنل خریدار\n"
+    "👤 خریدار: {buyer}\n"
+    "🆔 آیدی عددی: <code>{telegram_id}</code>\n"
+    "🗄 سرور: {panel}\n\n"
+    "👤 نام کاربری: <code>{username}</code>\n"
+    "🔑 رمز عبور: <code>{password}</code>\n"
+    "📊 حجم: {gb:g} گیگابایت"
 )
 RB_SALE_ERRORS = {
     "no_panel": "هیچ سروری به حساب شما اختصاص داده نشده است",
     "taken": "این نام کاربری دیگر آزاد نیست",
     "internal": "خطای پیش‌بینی‌نشده؛ گزارش را به پشتیبانی بدهید",
 }
+# The login a buyer (or a member made in the web panel) is handed. No links in
+# the text: the reseller's login addresses are the inline buttons under it.
 RB_SALE_APPROVED_BUYER = (
-    "✅ خرید شما تأیید شد.\n\n"
+    "🎉 پنل شما آماده است!\n\n"
     "👤 نام کاربری: <code>{username}</code>\n"
     "🔑 رمز عبور: <code>{password}</code>\n"
-    "📊 حجم: {gb:g} گیگابایت{links}"
+    "📊 حجم: {gb:g} گیگابایت\n\n"
+    "برای مدیریت پنل خود از منوی زیر استفاده کنید."
 )
-RB_SALE_LINKS = "\n\n🔗 ورود به پنل:\n{links}"
+# The second message, which only exists to put the member menu on their keyboard.
+RB_MEMBER_MENU_PROMPT = "منوی پنل شما 👇"
 RB_SALE_FAILED_BUYER = (
     "⏳ خرید #{id} شما در حال بررسی است و هنوز تکمیل نشده است. "
     "لطفاً با پشتیبانی {brand} تماس بگیرید.{contact}"
@@ -2275,6 +2289,19 @@ RB_SALE_ASK_REASON = (
 RB_SALE_REJECTED_BUYER = "❌ خرید #{id} شما توسط {brand} رد شد.{reason} اگر پرداخت کرده‌اید، با پشتیبانی تماس بگیرید."
 RB_SALE_REASON_LINE = "\nدلیل: {reason}"
 RB_SALE_REJECTED_OWNER = "❌ خرید #{id} رد شد و به خریدار اطلاع داده شد."
+
+# Sent to the reseller, in their own bot, the first time a Telegram account starts it
+# (the main bot's NEW_START_NOTIFICATION_*; every value is HTML-escaped by the sender).
+RB_NEW_START_NOTICE = (
+    "👤 کاربر جدیدی ربات شما را استارت کرد\n"
+    "نام: {full_name}\n"
+    "یوزرنیم: {username}\n"
+    "آیدی عددی: <code>{telegram_id}</code>\n"
+    "وضعیت: {status}"
+)
+RB_NEW_START_LINKED = "متصل ✅ (پنل‌ها: {panels})"
+RB_NEW_START_UNLINKED = "متصل نشده ⚠️"
+BTN_RB_MESSAGE_USER = "💬 پیام به کاربر"
 
 # Sent through the MAIN bot to a reseller whose bot token Telegram refused.
 RB_TOKEN_REFUSED = (

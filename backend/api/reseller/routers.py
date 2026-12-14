@@ -184,6 +184,17 @@ async def create_member(body: MemberCreateInput, me: dict = Depends(get_current_
         logger.info("reseller %s could not create a member: %s", me["username"], exc.message)
         return _fail(exc)
     logger.info("reseller %s created member %s (%s GB)", me["username"], body.username, body.gb)
+    if body.telegram_id:
+        # Tell the new owner their login in the reseller's own bot (when it is
+        # running): in its own task, so it can neither fail nor delay this answer.
+        try:
+            from backend.bot.reseller_bots import delivery
+
+            delivery.deliver_new_member_later(
+                me["admin_id"], body.telegram_id, username=body.username, password=body.password, gb=body.gb
+            )
+        except Exception:
+            logger.warning("the login of %s could not be queued for delivery", body.username, exc_info=True)
     return JSONResponse(status_code=201, content=_json(_ok("Member created", member)))
 
 

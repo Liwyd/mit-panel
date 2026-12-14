@@ -372,6 +372,18 @@ def members_of_telegram(reseller_id: int, telegram_id: int | None) -> list[dict]
     return rows
 
 
+def note_bot_user(reseller_id: int, telegram_id: int) -> bool:
+    """Remember that this Telegram account has started THIS reseller's bot.
+    True only the first time, which is when the reseller is told; the insert
+    is one statement, so two simultaneous /starts cannot both be "the first"."""
+    with transaction() as conn:
+        done = conn.execute(
+            "INSERT OR IGNORE INTO reseller_bot_users (reseller_id, telegram_id, first_seen_at) VALUES (?, ?, ?)",
+            (reseller_id, int(telegram_id), _now()),
+        )
+        return done.rowcount == 1
+
+
 def member_of(reseller_id: int, member_id: int) -> dict | None:
     """One member of THIS reseller, or None. Every member endpoint resolves
     through here: a member of anyone else, or a non-member, is simply absent."""
@@ -511,13 +523,22 @@ def dashboard_context(admin_id: int) -> dict | None:
     return None
 
 
+def _login_link(value, slug: str) -> str | None:
+    """`<origin>/r/<slug>/login` for one configured panel address, or None when
+    it is not an http(s) address. Only the origin is used."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(str(value or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return f"{parts.scheme}://{parts.netloc}/r/{slug}/login"
+
+
 def login_links(slug: str) -> list[str]:
     """The login addresses to hand a reseller: `<origin>/r/<slug>/login`, one
     for each host the settings know a panel address on (end users' first). Only
     the origin of those addresses is used, so the panel's own URL path never
     appears in a reseller's link."""
-    from urllib.parse import urlsplit
-
     from backend.bot.config import bot_config
     from backend.utils.settings_store import DEFAULTS, get_settings
 
@@ -530,13 +551,43 @@ def login_links(slug: str) -> list[str]:
         values.append(bot_config.panel_link_url)
     links: list[str] = []
     for value in values:
-        parts = urlsplit(str(value).strip())
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            continue
-        link = f"{parts.scheme}://{parts.netloc}/r/{slug}/login"
-        if link not in links:
+        link = _login_link(value, slug)
+        if link and link not in links:
             links.append(link)
     return links
+
+
+def login_buttons(slug: str) -> list[tuple[str, str]]:
+    """The login addresses of `login_links` as (label, url) for the link
+    buttons of a reseller's bot, labelled and ordered like the main bot's
+    `panel_login_kb` (VPN first, then direct). The address is always the
+    reseller's `/r/<slug>/login`, never the panel's own path.
+
+    Identical addresses are offered once. When neither of the two settings
+    gives an address, the general panel link is used, under one generic label.
+    The general link is not offered next to them, as the main bot does not."""
+    from backend.bot import texts
+    from backend.bot.config import bot_config
+    from backend.utils.settings_store import DEFAULTS, get_settings
+
+    settings = get_settings()
+
+    def configured(key: str) -> str:
+        return str(settings.get(key) or DEFAULTS.get(key) or "").strip()
+
+    buttons: list[tuple[str, str]] = []
+    for label, key in (
+        (texts.BTN_PANEL_LOGIN_VPN, "bot_panel_login_vpn_url"),
+        (texts.BTN_PANEL_LOGIN_DIRECT, "bot_panel_login_direct_url"),
+    ):
+        link = _login_link(configured(key), slug)
+        if link and all(link != url for _, url in buttons):
+            buttons.append((label, link))
+    if not buttons:
+        link = _login_link(configured("bot_panel_link_url") or bot_config.panel_link_url, slug)
+        if link:
+            buttons.append((texts.BTN_RB_LOGIN, link))
+    return buttons
 
 
 # ------------------------------------------------------------------ validation
@@ -1003,7 +1054,7 @@ def announce_member_created(row: dict, *, username: str, password: str, panel: s
         task = asyncio.get_running_loop().create_task(
             _send_member_created_notice(
                 reseller=str(row.get("username") or row.get("brand_name") or ""),
-                username=username, password=password, panel=panel, gb=gb,
+                username=username, password=password, panel=panel, gb=gb, slug=row.get("slug"),
             )
         )
     except Exception:
@@ -1013,7 +1064,9 @@ def announce_member_created(row: dict, *, username: str, password: str, panel: s
     task.add_done_callback(_notice_tasks.discard)
 
 
-async def _send_member_created_notice(*, reseller: str, username: str, password: str, panel: str, gb: float) -> None:
+async def _send_member_created_notice(
+    *, reseller: str, username: str, password: str, panel: str, gb: float, slug: str | None = None
+) -> None:
     try:
         from backend.bot import main_bot, texts
         from backend.bot.config import bot_config
@@ -1022,8 +1075,15 @@ async def _send_member_created_notice(*, reseller: str, username: str, password:
             reseller=html.escape(reseller), username=html.escape(username),
             password=html.escape(password), panel=html.escape(panel), gb=f"{gb:g}",
         )
+        markup = None
+        if slug:
+            from backend.bot.reseller_bots.keyboards import reseller_login_kb
+
+            markup = reseller_login_kb(slug)  # their login addresses, as buttons; None when there are none
         for chat_id in bot_config.superadmin_id_list:
-            await main_bot.send(chat_id, text)
+            sent = await main_bot.send(chat_id, text, reply_markup=markup)
+            if not sent and markup is not None:
+                await main_bot.send(chat_id, text)  # the buttons may be what Telegram refused: the login matters more
     except Exception:
         logger.exception("the new-member notice could not be sent")
 
