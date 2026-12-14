@@ -221,6 +221,28 @@ function syncDom() {
         document.title = DEFAULT_TITLE
         titleSet = false
     }
+    syncIcons(brand ? brandLogoSrc(brand) : null)
+}
+
+// The page's own icons, remembered the first time they are touched, so a
+// branded session can hand them back unchanged when it ends.
+let originalIcons: Map<HTMLLinkElement, string> | null = null
+
+/** A reseller's logo as the tab and home-screen icon; MIT's otherwise. */
+function syncIcons(logo: string | null) {
+    const links = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="apple-touch-icon"]'))
+    if (!links.length) return
+    if (!originalIcons) {
+        if (!logo) return
+        originalIcons = new Map(links.map((link) => [link, link.getAttribute('href') ?? '']))
+    }
+    for (const link of links) {
+        const href = logo ?? originalIcons.get(link) ?? link.getAttribute('href') ?? ''
+        if (link.getAttribute('href') !== href) {
+            link.setAttribute('href', href)
+            link.removeAttribute('type')
+        }
+    }
 }
 
 function commit() {
