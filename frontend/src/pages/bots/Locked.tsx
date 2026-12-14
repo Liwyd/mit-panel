@@ -1,11 +1,15 @@
 import { Lock, LifeBuoy } from 'lucide-react'
 import { buttonVariants } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
+import { useBrand } from '@/lib/brand'
+import { PATH_SLUG } from '@/lib/base'
 
 const SUPPORT_URL = 'https://t.me/MITsupports'
 
 // What an admin without a bot sees: the section, blurred, behind a notice.
 export function LockedBots() {
+    const { reseller, member } = useBrand()
+    const underReseller = member || (PATH_SLUG !== null && !reseller)
     return (
         <div className="relative min-h-[560px] overflow-hidden rounded-2xl border border-border">
             {/* a blurred, inert picture of the section */}
@@ -43,8 +47,11 @@ export function LockedBots() {
                     </span>
                     <div className="space-y-1">
                         <b className="block text-lg">دسترسی به این بخش برای حساب شما فعال نشده است</b>
-                        <p className="text-sm text-muted-foreground leading-6">جهت فعال‌سازی، لطفاً با پشتیبانی تماس بگیرید.</p>
+                        <p className="text-sm text-muted-foreground leading-6">
+                            {underReseller ? 'جهت فعال‌سازی، لطفاً با نماینده‌ی خود تماس بگیرید.' : 'جهت فعال‌سازی، لطفاً با پشتیبانی تماس بگیرید.'}
+                        </p>
                     </div>
+                    {!underReseller && (
                     <a
                         href={SUPPORT_URL}
                         target="_blank"
@@ -53,6 +60,7 @@ export function LockedBots() {
                     >
                         <LifeBuoy className="h-4 w-4" /> تماس با پشتیبانی
                     </a>
+                    )}
                 </div>
             </div>
         </div>
