@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 
 from aiogram import Bot, F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -22,11 +22,11 @@ from backend.bot.card_payment import send_card_instructions
 from backend.bot.panel_client import PanelClientError
 from backend.bot.reseller_bots import keyboards, topups
 from backend.bot.reseller_bots.common import (
-    Guard, brand, chunked, delete_quietly, esc, own_panel, price_text, send_receipt,
+    Guard, brand, chunked, delete_quietly, discount_lines, esc, own_panel, price_text, send_receipt,
 )
 from backend.bot.reseller_bots.keyboards import MENU_TEXTS
 from backend.bot.reseller_bots.middleware import HasRole
-from backend.bot.reseller_bots.states import Password, TopUp
+from backend.bot.reseller_bots.states import Buy, Password, TopUp
 from backend.bot.units import bytes_to_gb
 
 logger = logging.getLogger(__name__)
@@ -207,17 +207,14 @@ def build(guard: Guard) -> Router:
             await state.clear()
             await message.answer(texts.RB_PANEL_GONE, reply_markup=menu())
             return
-        q = topups.quote(row, data["gb"], code)
-        await state.update_data(amount=q.amount, code=q.code, percent=q.percent)
+        q = topups.quote(row, data["gb"], code, topups.occasion_for(row))
+        await state.update_data(amount=q.amount, code=q.code, percent=q.percent, occasion=q.occasion_percent)
         await state.set_state(TopUp.receipt)
         holder = row.get("card_holder")
-        discount = texts.RB_DISCOUNT_LINE.format(
-            code=esc(q.code), percent=q.percent, list_amount=q.list_amount
-        ) if q.code else ""
         await send_card_instructions(
             message,
             texts.RB_CARD_INSTRUCTIONS.format(
-                gb=q.gb, price=q.amount, discount_line=discount, card_number=esc(row["card_number"]),
+                gb=q.gb, price=q.amount, discount_line=discount_lines(q), card_number=esc(row["card_number"]),
                 holder_line=texts.RB_HOLDER_LINE.format(holder=esc(holder)) if holder else "",
             ),
             row["card_number"],
@@ -239,6 +236,7 @@ def build(guard: Guard) -> Router:
             q = topups.Quote(
                 gb=float(data["gb"]), list_amount=0, percent=int(data.get("percent") or 0),
                 amount=int(data["amount"]), code=data.get("code"),
+                occasion_percent=int(data.get("occasion") or 0),
             )
             try:
                 topup_id = topups.create(reseller, member, user_id, q, message.photo[-1].file_id)
@@ -258,7 +256,8 @@ def build(guard: Guard) -> Router:
     async def receipt_not_a_photo(message: Message) -> None:
         await message.answer(texts.RB_NOT_A_PHOTO)
 
-    @router.message(F.photo)
+    # Not while a purchase awaits its receipt: that photo is the purchase router's.
+    @router.message(F.photo, ~StateFilter(Buy.receipt))
     async def stray_photo(message: Message) -> None:
         if message.media_group_id:
             return  # the rest of an album whose first photo was already filed

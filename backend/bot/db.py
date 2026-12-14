@@ -351,6 +351,33 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS ix_reseller_topups_queue
             ON reseller_topups(reseller_id, status);
+        CREATE TABLE IF NOT EXISTS reseller_sales (
+            -- A stranger's card-to-card purchase of a NEW panel in a reseller's
+            -- own bot. pending until the reseller approves (the panel is then
+            -- created as the reseller's member and its volume billed to them
+            -- like any other grant) or rejects it. 'approving' is the claim
+            -- held while the panel is being created; a row never stays there.
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reseller_id INTEGER NOT NULL,
+            telegram_id INTEGER NOT NULL,                -- the buyer
+            username TEXT NOT NULL,                      -- the panel login they chose
+            -- Plain text, and only while the row is pending: it is set to NULL
+            -- the moment the row leaves 'pending' (claimed, rejected, failed).
+            password TEXT,
+            panel TEXT,                                  -- filled once a panel is chosen
+            gb REAL NOT NULL,
+            amount INTEGER NOT NULL,                     -- toman, after code and occasion
+            code TEXT,
+            occasion_percent INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',      -- pending | approving | approved | rejected | failed
+            file_id TEXT,                                -- the receipt photo, for that bot
+            admin_id INTEGER,                            -- the panel that was created
+            error TEXT,
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS ix_reseller_sales_queue
+            ON reseller_sales(reseller_id, status);
         CREATE TABLE IF NOT EXISTS reseller_meter_parts (
             -- A metered reseller is billed for their own usage plus their
             -- members'. Each member's Marzban counter is followed here so a

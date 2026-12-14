@@ -4,36 +4,31 @@ The reseller row is read fresh each time, never kept: revoking a reseller or
 switching their bot off silences it on the very next message, and a member who
 was detached stops being one at once. Roles:
 
-* owner    - the reseller's own Telegram account;
-* member   - an account that owns a panel attached to THIS reseller;
-* outsider - everyone else, including a member of a different reseller. They
-             get one short refusal and nothing reaches a handler.
+* owner  - the reseller's own Telegram account;
+* member - an account that owns a panel attached to THIS reseller;
+* guest  - everyone else, including a member of a different reseller. A guest
+           may buy a new panel (which then belongs to THIS reseller) and reach
+           support; nothing else. Only the guest and purchase routers answer
+           them (every other router sits behind `HasRole`), and what those do
+           not recognise ends in the factory's fallback, which shows the guest
+           menu.
 """
 
 from __future__ import annotations
 
-import html
-import time
-
 from aiogram import BaseMiddleware
 from aiogram.filters import BaseFilter
-from aiogram.types import CallbackQuery
 
-from backend.bot import reseller, texts
-
-# An outsider is answered at most this often, so a stranger who floods the bot
-# cannot spend its Telegram send budget on refusals.
-REFUSAL_INTERVAL = 30.0
-_REFUSAL_MEMORY = 2000
+from backend.bot import reseller
 
 
-def role_of(row: dict, telegram_id: int) -> str | None:
+def role_of(row: dict, telegram_id: int) -> str:
     owner_id = row.get("telegram_id")
     if owner_id and int(owner_id) == int(telegram_id):
         return "owner"
     if reseller.members_of_telegram(row["admin_id"], telegram_id):
         return "member"
-    return None
+    return "guest"
 
 
 class ResellerContext(BaseMiddleware):
@@ -42,7 +37,6 @@ class ResellerContext(BaseMiddleware):
 
     def __init__(self, reseller_id: int):
         self.reseller_id = reseller_id
-        self._refused: dict[int, float] = {}
 
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
@@ -55,42 +49,16 @@ class ResellerContext(BaseMiddleware):
         row = reseller.get_active(self.reseller_id)
         if row is None or not row.get("bot_enabled"):
             return None  # revoked or switched off; the runtime is about to stop this bot
-        role = role_of(row, user.id)
-        if role is None:
-            await self._refuse(event, row, user.id)
-            return None
         data["reseller"] = row
-        data["role"] = role
+        data["role"] = role_of(row, user.id)
         return await handler(event, data)
-
-    async def _refuse(self, event, row: dict, user_id: int) -> None:
-        now = time.monotonic()
-        if now - self._refused.get(user_id, -REFUSAL_INTERVAL) < REFUSAL_INTERVAL:
-            if isinstance(event, CallbackQuery):
-                await _quiet(event.answer())
-            return
-        if len(self._refused) >= _REFUSAL_MEMORY:
-            self._refused.clear()
-        self._refused[user_id] = now
-        brand = row.get("brand_name") or row.get("username") or ""
-        if isinstance(event, CallbackQuery):
-            await _quiet(event.answer(texts.RB_OUTSIDER.format(brand=brand), show_alert=True))
-        elif getattr(event, "answer", None) is not None:
-            await _quiet(event.answer(texts.RB_OUTSIDER.format(brand=html.escape(brand))))
-
-
-async def _quiet(awaitable) -> None:
-    try:
-        await awaitable
-    except Exception:
-        pass
 
 
 class HasRole(BaseFilter):
-    """Passes only when the middleware decided the sender has this role."""
+    """Passes only when the middleware decided the sender has one of these roles."""
 
-    def __init__(self, role: str):
-        self.role = role
+    def __init__(self, *roles: str):
+        self.roles = roles
 
     async def __call__(self, event, role: str | None = None) -> bool:
-        return role == self.role
+        return role in self.roles

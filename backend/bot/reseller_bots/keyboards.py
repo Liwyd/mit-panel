@@ -14,8 +14,13 @@ from backend.bot import texts
 
 PAGE_SIZE = 8
 
+GUEST_LABELS = (
+    texts.BTN_RB_BUY,
+    texts.BTN_RB_SUPPORT,
+)
 MEMBER_LABELS = (
     texts.BTN_RB_TOPUP,
+    texts.BTN_RB_BUY,
     texts.BTN_RB_MY_PANELS,
     texts.BTN_RB_PASSWORD,
     texts.BTN_RB_REQUEST_BOT,
@@ -23,6 +28,7 @@ MEMBER_LABELS = (
 )
 OWNER_LABELS = (
     texts.BTN_RB_RECEIPTS,
+    texts.BTN_RB_SALES,
     texts.BTN_RB_MEMBERS,
     texts.BTN_RB_CODES,
     texts.BTN_RB_SETTINGS,
@@ -31,7 +37,7 @@ OWNER_LABELS = (
 )
 # The taps that must never be swallowed as the answer to a question: every
 # label of this bot's menus, plus Cancel and the code step's skip.
-MENU_TEXTS = frozenset(MEMBER_LABELS + OWNER_LABELS + (texts.BTN_CANCEL, texts.BTN_RB_NO_CODE))
+MENU_TEXTS = frozenset(GUEST_LABELS + MEMBER_LABELS + OWNER_LABELS + (texts.BTN_CANCEL, texts.BTN_RB_NO_CODE))
 
 
 def _reply(labels, layout) -> ReplyKeyboardMarkup:
@@ -42,16 +48,22 @@ def _reply(labels, layout) -> ReplyKeyboardMarkup:
     return kb.as_markup(resize_keyboard=True)
 
 
+def guest_menu_kb() -> ReplyKeyboardMarkup:
+    return _reply(GUEST_LABELS, (2,))
+
+
 def member_menu_kb() -> ReplyKeyboardMarkup:
-    return _reply(MEMBER_LABELS, (2, 2, 1))
+    return _reply(MEMBER_LABELS, (2, 2, 2))
 
 
 def owner_menu_kb() -> ReplyKeyboardMarkup:
-    return _reply(OWNER_LABELS, (2, 2, 2))
+    return _reply(OWNER_LABELS, (2, 2, 2, 1))
 
 
 def menu_for(role: str) -> ReplyKeyboardMarkup:
-    return owner_menu_kb() if role == "owner" else member_menu_kb()
+    if role == "owner":
+        return owner_menu_kb()
+    return member_menu_kb() if role == "member" else guest_menu_kb()
 
 
 def code_step_kb() -> ReplyKeyboardMarkup:
@@ -60,6 +72,17 @@ def code_step_kb() -> ReplyKeyboardMarkup:
 
 def cancel_kb() -> ReplyKeyboardMarkup:
     return _reply((texts.BTN_CANCEL,), (1,))
+
+
+# ------------------------------------------------------------------ guest and member: buying
+
+
+def buy_code_kb() -> InlineKeyboardMarkup:
+    """The «no discount code» skip of the purchase flow."""
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RB_NO_CODE, callback_data="rbg_nc")
+    kb.adjust(1)
+    return kb.as_markup()
 
 
 # ------------------------------------------------------------------ member
@@ -81,6 +104,21 @@ def receipt_review_kb(topup_id: int) -> InlineKeyboardMarkup:
     kb.button(text=texts.BTN_RB_APPROVE, callback_data=f"rbt_ok:{topup_id}")
     kb.button(text=texts.BTN_RB_REJECT, callback_data=f"rbt_no:{topup_id}")
     kb.adjust(2)
+    return kb.as_markup()
+
+
+def sale_review_kb(sale_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RB_APPROVE, callback_data=f"rbn_ok:{sale_id}")
+    kb.button(text=texts.BTN_RB_REJECT, callback_data=f"rbn_no:{sale_id}")
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+def sale_reason_kb(sale_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_RB_SALE_SKIP, callback_data=f"rbn_sk:{sale_id}")
+    kb.adjust(1)
     return kb.as_markup()
 
 

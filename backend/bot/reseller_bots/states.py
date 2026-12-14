@@ -27,3 +27,17 @@ class AddCode(StatesGroup):
     code = State()
     percent = State()
 
+
+
+class Buy(StatesGroup):
+    """A guest or member buying a NEW panel."""
+
+    gb = State()
+    code = State()
+    username = State()
+    password = State()
+    receipt = State()
+
+
+class RejectSale(StatesGroup):
+    reason = State()

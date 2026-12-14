@@ -1,14 +1,16 @@
 """The money side of a reseller bot's card top-up. No Telegram in here.
 
-A member quotes volume at their reseller's own price (less a discount code),
-pays card-to-card and sends the receipt; that becomes a `reseller_topups` row
-that waits for the reseller. Approving it grants the volume through
-`reseller.grant_volume`, which writes the ledger row for the weekly bill; the
-row's status flips in that same transaction, so approving twice grants once.
+A member quotes volume at their reseller's own price (less a discount code and
+the occasion the reseller opted in to), pays card-to-card and sends the receipt;
+that becomes a `reseller_topups` row that waits for the reseller. Approving it
+grants the volume through `reseller.grant_volume`, which writes the ledger row
+for the weekly bill; the row's status flips in that same transaction, so
+approving twice grants once.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from contextlib import closing
@@ -19,6 +21,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from backend.bot import db, reseller
 from backend.bot.config import bot_config
 from backend.bot.consumption_ledger import transaction
+
+logger = logging.getLogger(__name__)
 
 PENDING = "pending"
 APPROVED = "approved"
@@ -41,9 +45,10 @@ class TopupError(Exception):
 class Quote:
     gb: float
     list_amount: int  # toman, no code
-    percent: int
+    percent: int  # the discount code's
     amount: int  # toman to pay
     code: str | None
+    occasion_percent: int = 0  # the occasion's, on top of the code
 
 
 def _now() -> str:
@@ -100,11 +105,25 @@ def find_code(reseller_id: int, text) -> dict | None:
     return None
 
 
-def quote(row: dict, gb: float, code: dict | None = None) -> Quote:
-    """price = gb x price per GB x (1 - percent/100), in whole toman, halves up."""
+def occasion_for(row: dict) -> int:
+    """The occasion discount this reseller's prices carry right now (0 when they
+    did not opt in or none runs). A failed read is "no occasion": a quote must
+    never fail because the occasion could not be looked up."""
+    try:
+        return int(reseller.occasion_discount_percent(row) or 0)
+    except Exception:
+        logger.warning("could not read the occasion discount of reseller %s", row.get("admin_id"), exc_info=True)
+        return 0
+
+
+def quote(row: dict, gb: float, code: dict | None = None, occasion_percent: int = 0) -> Quote:
+    """price = gb x price per GB x (1 - code/100) x (1 - occasion/100), in whole
+    toman, halves up. The two discounts multiply (a code is taken off the
+    occasion's price, not added to it) and the result is rounded once, at the end."""
     gross = Decimal(str(gb)) * Decimal(str(row["price_per_gb"]))
     percent = int(code["percent"]) if code else 0
-    net = gross * (100 - percent) / 100
+    occasion = max(0, min(90, int(occasion_percent or 0)))
+    net = gross * (100 - percent) * (100 - occasion) / 10_000
     whole = Decimal(1)
     return Quote(
         gb=float(gb),
@@ -112,6 +131,7 @@ def quote(row: dict, gb: float, code: dict | None = None) -> Quote:
         percent=percent,
         amount=max(1, int(net.quantize(whole, ROUND_HALF_UP))),
         code=code["code"] if code else None,
+        occasion_percent=occasion,
     )
 
 

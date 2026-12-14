@@ -1978,8 +1978,11 @@ BTN_RB_MY_PANELS = "📊 پنل‌های من"
 BTN_RB_PASSWORD = "🔑 تغییر رمز"
 BTN_RB_REQUEST_BOT = "🤖 درخواست ربات فروش"
 BTN_RB_SUPPORT = "☎️ پشتیبانی"
+# Reply-keyboard label of the guest menu (a stranger) and of the member menu
+BTN_RB_BUY = "🛒 خرید پنل جدید"
 # Reply-keyboard labels, owner menu
 BTN_RB_RECEIPTS = "🧾 رسیدهای در انتظار"
+BTN_RB_SALES = "🛍 خریدهای در انتظار"
 BTN_RB_MEMBERS = "👥 ادمین‌ها"
 BTN_RB_CODES = "🏷 کدهای تخفیف"
 BTN_RB_SETTINGS = "⚙️ تنظیمات"
@@ -1990,6 +1993,7 @@ BTN_RB_NO_CODE = "⏭ بدون کد تخفیف"
 # Inline buttons
 BTN_RB_APPROVE = "✅ تأیید"
 BTN_RB_REJECT = "❌ رد"
+BTN_RB_SALE_SKIP = "⏭ بدون دلیل"
 BTN_RB_GRANT = "➕ افزایش حجم"
 BTN_RB_LOCK = "🔒 قفل"
 BTN_RB_UNLOCK = "🔓 باز کردن قفل"
@@ -2006,7 +2010,6 @@ BTN_RB_OCCASION_ON = "🎉 روشن کردن مناسبت‌ها"
 BTN_RB_OCCASION_OFF = "⏹ خاموش کردن مناسبت‌ها"
 
 # Everyone
-RB_OUTSIDER = "این ربات مخصوص اعضای {brand} است."
 RB_WELCOME_MEMBER = (
     "سلام {name} 👋\n"
     "به ربات <b>{brand}</b> خوش آمدید.\n"
@@ -2187,6 +2190,91 @@ RB_BOT_REQUESTS_HEADER = "🤖 درخواست‌های ربات در انتظا�
 RB_BOTREQ_APPROVED = "✅ تأیید شد و برای پشتیبانی فرستاده شد"
 RB_BOTREQ_REJECTED_TOAST = "❌ رد شد"
 RB_BOTREQ_GONE = "⚠️ این درخواست دیگر باز نیست."
+
+# Guest: a stranger buying a new panel (the reseller's bot sells like the main one)
+RB_WELCOME_GUEST = (
+    "سلام {name} 👋\n"
+    "به ربات <b>{brand}</b> خوش آمدید.\n"
+    "برای خرید پنل جدید «🛒 خرید پنل جدید» را بزنید."
+)
+RB_BUY_NOT_READY = "⚠️ خرید از این ربات هنوز راه‌اندازی نشده است. با مدیر {brand} در ارتباط باشید."
+RB_BUY_ASK_GB = (
+    "🛒 <b>خرید پنل جدید</b>\n\n"
+    "چند گیگابایت می‌خواهید؟ (از {min_gb:g} تا {max_gb:g} گیگ)\n"
+    "قیمت هر گیگابایت: {price} تومان"
+)
+RB_BUY_CARD_INSTRUCTIONS = (
+    "🛒 <b>خرید پنل جدید</b>\n"
+    "👤 نام کاربری: <code>{username}</code>\n"
+    "📊 حجم: {gb:g} گیگابایت\n\n"
+    "💳 لطفاً مبلغ <b>{price:,}</b> تومان را به شماره کارت زیر واریز کنید:\n\n"
+    "<code>{card_number}</code>\n"
+    "{holder_line}"
+    "{discount_line}"
+)
+RB_OCCASION_LINE = "🎉 تخفیف مناسبتی: {percent}٪\n"
+RB_BUY_SUBMITTED = (
+    "⏳ رسید شما ثبت شد و برای بررسی به مدیر {brand} فرستاده شد. "
+    "پس از تأیید، اطلاعات ورود همین‌جا برای شما ارسال می‌شود."
+)
+RB_BUY_TOO_MANY = "⚠️ شما {limit} خرید در انتظار بررسی دارید. تا بررسی آن‌ها خرید تازه ثبت نکنید."
+RB_BUY_GONE = "⚠️ این خرید دیگر معتبر نیست. دوباره از «🛒 خرید پنل جدید» شروع کنید."
+RB_BUY_STRAY_PHOTO = (
+    "🖼 تصویر دریافت شد، اما خرید بازی ندارید.\n"
+    "اگر این رسید پرداخت است، اول «🛒 خرید پنل جدید» را بزنید و پس از نمایش شماره کارت، رسید را بفرستید."
+)
+
+# Owner: the purchases waiting for them
+RB_NO_SALES = "✅ خریدی در انتظار بررسی نیست."
+RB_SALES_HEADER = "🛍 خریدهای در انتظار: {shown} از {total}"
+RB_SALE_CAPTION = (
+    "🛒 <b>خرید پنل جدید #{id}</b>\n"
+    "👤 خریدار: {buyer}\n"
+    "🆔 آیدی عددی: <code>{telegram_id}</code>\n"
+    "▪️ نام کاربری پنل: <code>{username}</code>\n"
+    "📊 حجم: {gb:g} گیگابایت\n"
+    "💰 مبلغ: {amount:,} تومان{code_line}{occasion_line}"
+)
+RB_SALE_OCCASION_LINE = "\n🎉 تخفیف مناسبتی: {percent}٪"
+RB_SALE_GONE = "⚠️ این خرید پیدا نشد."
+RB_SALE_ALREADY = "ℹ️ این خرید قبلاً بررسی شده است."
+RB_SALE_APPROVED_OWNER = (
+    "✅ خرید #{id} تأیید شد: پنل <b>{username}</b> با {gb:g} گیگابایت ساخته شد "
+    "و در صورت‌حساب هفتگی شما ثبت می‌شود."
+)
+RB_SALE_FAILED_OWNER = (
+    "⚠️ خرید #{id} انجام نشد و هیچ حجمی داده نشد.\n"
+    "علت: {error}\n"
+    "به خریدار گفته شد که خرید در حال بررسی است. اگر پرداخت کرده، با او هماهنگ کنید."
+)
+RB_SALE_NOT_SENT_OWNER = (
+    "\n\n⚠️ پیام به خریدار نرسید؛ اطلاعات ورود را خودتان برایش بفرستید:\n"
+    "👤 <code>{username}</code>\n🔑 <code>{password}</code>"
+)
+RB_SALE_ERRORS = {
+    "no_panel": "هیچ سروری به حساب شما اختصاص داده نشده است",
+    "taken": "این نام کاربری دیگر آزاد نیست",
+    "internal": "خطای پیش‌بینی‌نشده؛ گزارش را به پشتیبانی بدهید",
+}
+RB_SALE_APPROVED_BUYER = (
+    "✅ خرید شما تأیید شد.\n\n"
+    "👤 نام کاربری: <code>{username}</code>\n"
+    "🔑 رمز عبور: <code>{password}</code>\n"
+    "📊 حجم: {gb:g} گیگابایت{links}"
+)
+RB_SALE_LINKS = "\n\n🔗 ورود به پنل:\n{links}"
+RB_SALE_FAILED_BUYER = (
+    "⏳ خرید #{id} شما در حال بررسی است و هنوز تکمیل نشده است. "
+    "لطفاً با پشتیبانی {brand} تماس بگیرید.{contact}"
+)
+RB_SALE_CONTACT = "\n👉 {contact}"
+RB_SALE_ASK_REASON = (
+    "❌ خرید #{id} رد می‌شود. اگر می‌خواهید دلیل را برای خریدار بنویسید همین‌جا بفرستید، "
+    "وگرنه «بدون دلیل» را بزنید."
+)
+RB_SALE_REJECTED_BUYER = "❌ خرید #{id} شما توسط {brand} رد شد.{reason} اگر پرداخت کرده‌اید، با پشتیبانی تماس بگیرید."
+RB_SALE_REASON_LINE = "\nدلیل: {reason}"
+RB_SALE_REJECTED_OWNER = "❌ خرید #{id} رد شد و به خریدار اطلاع داده شد."
 
 # Sent through the MAIN bot to a reseller whose bot token Telegram refused.
 RB_TOKEN_REFUSED = (

@@ -59,7 +59,7 @@ def test_the_routers_are_built_fresh_every_time():
     # the same dispatcher factory can run any number of times, each with its own routers
     dps = [build_dispatcher(1) for _ in range(3)]
     assert len({id(dp) for dp in dps}) == 3
-    assert len({id(r) for dp in dps for r in dp.sub_routers}) == 9
+    assert len({id(r) for dp in dps for r in dp.sub_routers}) == 3 * len(first)
 
 
 def test_no_reseller_router_is_attached_to_the_main_bot():
@@ -99,50 +99,52 @@ def test_roles_owner_member_outsider(world):
     assert texts.BTN_RB_TOPUP in labels and texts.BTN_RB_RECEIPTS not in labels
 
     run(bot.send(STRANGER, "/start"))
-    assert bot.said(STRANGER) == ["این ربات مخصوص اعضای Rita VPN است."]
+    # a stranger is a guest: welcomed by the brand, offered to buy and to ask for support, nothing more
+    assert "Rita VPN" in bot.said(STRANGER)[0] and "مخصوص اعضای" not in bot.said(STRANGER)[0]
+    assert bot.last_reply_labels(STRANGER) == [texts.BTN_RB_BUY, texts.BTN_RB_SUPPORT]
 
 
-def test_a_member_of_another_reseller_is_an_outsider(world):
+def test_a_member_of_another_reseller_is_a_guest_here(world):
     bot = harness(world)  # Rita's bot
     run(bot.send(OTHER_MEMBER, "/start"))  # Sam's member
     run(bot.send(OTHER_OWNER, "/start"))  # Sam himself
-    assert bot.said(OTHER_MEMBER) == ["این ربات مخصوص اعضای Rita VPN است."]
-    assert bot.said(OTHER_OWNER) == ["این ربات مخصوص اعضای Rita VPN است."]
-    # and Rita's people are outsiders on Sam's bot
+    for person in (OTHER_MEMBER, OTHER_OWNER):
+        assert "Rita VPN" in bot.said(person)[0]
+        assert bot.last_reply_labels(person) == [texts.BTN_RB_BUY, texts.BTN_RB_SUPPORT]
+    # and Rita's people are guests on Sam's bot
     sams = harness(world, "sam")
     run(sams.send(MEMBER, "/start"))
-    assert sams.said(MEMBER) and "مخصوص اعضای" in sams.said(MEMBER)[0]
+    run(sams.send(OWNER, "/start"))
+    assert sams.last_reply_labels(MEMBER) == [texts.BTN_RB_BUY, texts.BTN_RB_SUPPORT]
+    assert sams.last_reply_labels(OWNER) == [texts.BTN_RB_BUY, texts.BTN_RB_SUPPORT]
 
 
-def test_an_outsider_never_reaches_a_handler_and_is_not_flooded_with_refusals(world):
+def test_a_guest_reaches_no_member_or_owner_handler(world):
     bot = harness(world)
-    for _ in range(5):
-        run(bot.send(STRANGER, texts.BTN_RB_TOPUP))
-        run(bot.send(STRANGER, texts.BTN_RB_RECEIPTS))
-    run(bot.tap(STRANGER, "rbt_ok:1"))
-    assert len(bot.said(STRANGER)) == 1  # one refusal, then quiet
-    assert bot.alerts() == [("", False)]  # the tap is answered silently: no handler, no pop-up
+    for _ in range(3):
+        for label in (texts.BTN_RB_TOPUP, texts.BTN_RB_MY_PANELS, texts.BTN_RB_PASSWORD, texts.BTN_RB_RECEIPTS,
+                      texts.BTN_RB_SALES, texts.BTN_RB_MEMBERS, texts.BTN_RB_SETTINGS):
+            run(bot.send(STRANGER, label))
+    for data in ("rbt_ok:1", "rbn_ok:1", "rbm:1", "rbc_add", "rbs:card_number", "rbo_t", "rbq_ok:1", "rbp:topup:1"):
+        run(bot.tap(STRANGER, data))
+    # every message got the guest menu, and no tap did anything (silently answered)
+    assert all(text == texts.RB_FALLBACK.format(brand="Rita VPN") for text in bot.said(STRANGER))
+    assert bot.alerts() == [("", False)] * 8
     assert not world["rs"].query("SELECT * FROM reseller_topups")
+    assert not world["rs"].query("SELECT * FROM reseller_sales")
+    assert reseller.list_codes(world["rita"]) == []
 
 
-def test_a_refusal_is_repeated_only_after_the_interval(world, monkeypatch):
-    from backend.bot.reseller_bots import middleware
-
-    bot = harness(world)
-    run(bot.send(STRANGER, "hi"))
-    monkeypatch.setattr(middleware.time, "monotonic", lambda: 10**9)
-    run(bot.send(STRANGER, "hi"))
-    assert len(bot.said(STRANGER)) == 2
-
-
-def test_a_detached_member_stops_being_one_at_once(world):
+def test_a_detached_member_becomes_a_guest_at_once(world):
     bot = harness(world)
     run(bot.send(MEMBER, "/start"))
     assert texts.BTN_RB_TOPUP in bot.last_reply_labels(MEMBER)
     run(reseller.detach(world["rita"], world["mem1"]))
     bot.clear()
     run(bot.send(MEMBER, "/start"))
-    assert bot.said(MEMBER) == ["این ربات مخصوص اعضای Rita VPN است."]
+    assert "Rita VPN" in bot.said(MEMBER)[0]
+    assert texts.BTN_RB_TOPUP not in bot.last_reply_labels(MEMBER)
+    assert bot.last_reply_labels(MEMBER) == [texts.BTN_RB_BUY, texts.BTN_RB_SUPPORT]
 
 
 def test_a_switched_off_or_revoked_bot_answers_nobody(world):

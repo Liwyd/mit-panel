@@ -1,4 +1,10 @@
-"""A reseller's own top-up bot.
+"""A reseller's own bot: card top-ups for their members and sales of new panels.
+
+Three kinds of people talk to it (see middleware.py): the reseller (owner), the
+owners of their panels (members) and everyone else (guests). A guest may buy a
+new panel (purchase.py); once the reseller approves it (sales.py) the panel is
+created as the reseller's member and its volume billed to the reseller later,
+exactly like volume they grant from the web panel.
 
 Every reseller with a bot token gets one `Bot` + `Dispatcher` (see
 backend/bot/reseller_runtime.py). Everything in this package is built per

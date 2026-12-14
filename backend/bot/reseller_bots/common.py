@@ -7,7 +7,7 @@ import logging
 
 from aiogram.types import Message
 
-from backend.bot import reseller, texts
+from backend.bot import db, reseller, texts
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ class Guard:
         self.receipts: set[int] = set()  # telegram ids busy submitting a receipt
         self.reviews: set[int] = set()  # top-up ids being approved or rejected
         self.requests: set[int] = set()  # bot-request ids being approved or rejected
+        self.sales: set[int] = set()  # new-panel sale ids being approved or rejected
 
 
 def brand(row: dict) -> str:
@@ -84,6 +85,17 @@ def failure_text(exc: reseller.ResellerError) -> str:
     return texts.RS_FAILED.format(error=detail)
 
 
+def discount_lines(q) -> str:
+    """The «what you got off» lines under a quote (`topups.Quote`): the code's,
+    then the occasion's."""
+    lines = ""
+    if q.code:
+        lines += texts.RB_DISCOUNT_LINE.format(code=esc(q.code), percent=q.percent, list_amount=q.list_amount)
+    if q.occasion_percent:
+        lines += texts.RB_OCCASION_LINE.format(percent=q.occasion_percent)
+    return lines
+
+
 def receipt_caption(topup: dict) -> str:
     code_line = texts.RB_RECEIPT_CODE_LINE.format(code=esc(topup["code"])) if topup.get("code") else ""
     return texts.RB_RECEIPT_CAPTION.format(
@@ -110,6 +122,63 @@ async def send_receipt(bot, chat_id: int, topup: dict) -> bool:
     except Exception as exc:
         logger.error("receipt #%s could not be delivered to %s: %s", topup["id"], chat_id, exc)
         return False
+
+
+def buyer_label(telegram_id: int, full_name: str | None = None, username: str | None = None) -> str:
+    """Who a purchase came from, ready for HTML: their name and @username when
+    known (what they just sent, else what the panel remembers), else just a link
+    to the account."""
+    if not (full_name and username):
+        try:
+            known = db.get_user(int(telegram_id)) or {}
+        except Exception:
+            known = {}
+        full_name = full_name or known.get("full_name")
+        username = username or known.get("username")
+    parts = [esc(full_name)] if full_name else []
+    if username:
+        parts.append("@" + esc(username))
+    return " ".join(parts) or f'<a href="tg://user?id={int(telegram_id)}">{int(telegram_id)}</a>'
+
+
+def sale_caption(sale: dict, buyer: str | None = None) -> str:
+    return texts.RB_SALE_CAPTION.format(
+        id=sale["id"], buyer=buyer or buyer_label(sale["telegram_id"]), telegram_id=sale["telegram_id"],
+        username=esc(sale["username"]), gb=sale["gb"], amount=sale["amount"],
+        code_line=texts.RB_RECEIPT_CODE_LINE.format(code=esc(sale["code"])) if sale.get("code") else "",
+        occasion_line=(
+            texts.RB_SALE_OCCASION_LINE.format(percent=sale["occasion_percent"])
+            if sale.get("occasion_percent") else ""
+        ),
+    )
+
+
+async def send_sale_receipt(bot, chat_id: int, sale: dict, buyer: str | None = None) -> bool:
+    """A purchase's receipt with its approve/reject buttons, to the reseller. A
+    photo the bot can no longer resend goes as text."""
+    from backend.bot.reseller_bots import keyboards
+
+    markup = keyboards.sale_review_kb(sale["id"])
+    caption = sale_caption(sale, buyer)
+    try:
+        if sale.get("file_id"):
+            try:
+                await bot.send_photo(chat_id, sale["file_id"], caption=caption, reply_markup=markup)
+                return True
+            except Exception as exc:
+                logger.warning("sale #%s photo could not be sent: %s", sale["id"], exc)
+        await bot.send_message(chat_id, caption + texts.RB_RECEIPT_NO_PHOTO, reply_markup=markup)
+        return True
+    except Exception as exc:
+        logger.error("sale #%s could not be delivered to %s: %s", sale["id"], chat_id, exc)
+        return False
+
+
+def sale_error_text(code: str, message: str) -> str:
+    """Why a purchase could not be made, for the reseller: Persian for the kind,
+    the technical detail in brackets."""
+    kind = texts.RB_SALE_ERRORS.get(code) or texts.RS_ERROR_FA.get(code) or ""
+    return f"{kind} ({esc(message)})" if kind else esc(message)
 
 
 async def edit_quietly(message: Message | None, text: str, **kwargs) -> None:

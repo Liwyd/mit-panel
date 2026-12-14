@@ -1,10 +1,12 @@
-"""A reseller bot's owner side: receipts, members, discount codes, settings, the
-occasion and the mit-seller requests of their members.
+"""A reseller bot's owner side: top-up receipts, the purchases of new panels,
+members, discount codes, settings, the occasion and the mit-seller requests of
+their members.
 
 Everything sits behind `HasRole("owner")`. Nothing a callback carries is
 trusted: a receipt is looked up with this reseller's id (`topups.get`), a
-member through `reseller.member_of` and a code or a request the same way, so an
-id forged out of another reseller's world is simply "not found".
+purchase the same way (`sales.get`), a member through `reseller.member_of` and a
+code or a request likewise, so an id forged out of another reseller's world is
+simply "not found".
 """
 
 from __future__ import annotations
@@ -18,13 +20,15 @@ from aiogram.types import CallbackQuery, Message
 
 from backend.bot import bot_requests, reseller as rs, texts
 from backend.bot.reseller import ResellerError
-from backend.bot.reseller_bots import keyboards, topups
+from backend.bot.reseller_bots import keyboards, sales, topups
 from backend.bot.reseller_bots.common import (
-    Guard, as_int, brand, drop_markup, edit_quietly, esc, failure_text, own_member, price_text, send_receipt,
+    Guard, as_int, brand, drop_markup, edit_quietly, esc, failure_text, own_member, price_text, sale_error_text,
+    send_receipt, send_sale_receipt,
 )
 from backend.bot.reseller_bots.keyboards import MENU_TEXTS, SETTING_KEYS
+from backend.bot.reseller_bots.member import support_contact
 from backend.bot.reseller_bots.middleware import HasRole
-from backend.bot.reseller_bots.states import AddCode, EditSetting, GrantGb
+from backend.bot.reseller_bots.states import AddCode, EditSetting, GrantGb, RejectSale
 from backend.bot.units import bytes_to_gb
 
 logger = logging.getLogger(__name__)
@@ -170,11 +174,171 @@ def build(guard: Guard) -> Router:
     async def reject_receipt(call: CallbackQuery, bot: Bot, reseller: dict) -> None:
         await review(call, bot, reseller, False)
 
-    async def _tell(bot: Bot, chat_id: int, text: str) -> None:
+    async def _tell(bot: Bot, chat_id: int, text: str, **kwargs) -> bool:
         try:
-            await bot.send_message(chat_id, text)
+            await bot.send_message(chat_id, text, **kwargs)
+            return True
         except Exception as exc:
             logger.warning("could not message %s: %s", chat_id, exc)
+            return False
+
+    # ---------------------------------------------------------------- «🛍 خریدهای در انتظار»
+
+    @router.message(F.text == texts.BTN_RB_SALES)
+    async def pending_sales(message: Message, state: FSMContext, bot: Bot, reseller: dict) -> None:
+        await state.clear()
+        queue = sales.list_pending(reseller["admin_id"])
+        if not queue:
+            await message.answer(texts.RB_NO_SALES, reply_markup=menu())
+            return
+        total = sales.pending_count(reseller["admin_id"])
+        await message.answer(texts.RB_SALES_HEADER.format(shown=len(queue), total=total), reply_markup=menu())
+        for sale in queue:
+            await send_sale_receipt(bot, message.chat.id, sale)
+
+    def _sale_for(call: CallbackQuery, row: dict) -> dict | None:
+        """The sale a button names, only if it is THIS reseller's."""
+        sale_id = as_int(call.data.partition(":")[2])
+        return sales.get(row["admin_id"], sale_id) if sale_id is not None else None
+
+    @router.callback_query(F.data.startswith("rbn_ok:"))
+    async def approve_sale(call: CallbackQuery, state: FSMContext, bot: Bot, reseller: dict) -> None:
+        sale = _sale_for(call, reseller)
+        if sale is None:
+            await call.answer(texts.RB_SALE_GONE, show_alert=True)
+            return
+        if sale["status"] != sales.PENDING:
+            await call.answer(
+                texts.RB_WORKING if sale["status"] == sales.APPROVING else texts.RB_SALE_ALREADY, show_alert=True
+            )
+            if sale["status"] != sales.APPROVING:
+                await drop_markup(_chat(call))
+            return
+        if sale["id"] in guard.sales:
+            await call.answer(texts.RB_WORKING, show_alert=True)
+            return
+        if await state.get_state() == RejectSale.reason.state:
+            await state.clear()  # whatever is typed next is not the reason of a rejection any more
+        guard.sales.add(sale["id"])
+        try:
+            # Telegram lets a callback be answered only for a short while and a
+            # panel takes longer to make: answer now, report in messages.
+            await call.answer(texts.RB_WORKING)
+            try:
+                outcome = await sales.approve(reseller["admin_id"], sale["id"])
+            except sales.SaleError:
+                await drop_markup(_chat(call))  # lost the race to another tap or process
+                await _tell(bot, call.from_user.id, texts.RB_SALE_ALREADY)
+                return
+        finally:
+            guard.sales.discard(sale["id"])
+        await drop_markup(_chat(call))
+        await _report_sale(bot, call.from_user.id, reseller, outcome)
+
+    async def _report_sale(bot: Bot, owner_id: int, row: dict, outcome: sales.Outcome) -> None:
+        sale = outcome.sale
+        buyer_id = int(sale["telegram_id"])
+        if outcome.status == sales.APPROVED:
+            links = []
+            try:
+                links = rs.login_links(row["slug"]) if row.get("slug") else []
+            except Exception:
+                logger.warning("login links of reseller %s could not be read", row["admin_id"], exc_info=True)
+            delivered = await _tell(bot, buyer_id, texts.RB_SALE_APPROVED_BUYER.format(
+                username=esc(sale["username"]), password=esc(outcome.password), gb=sale["gb"],
+                links=texts.RB_SALE_LINKS.format(links="\n".join(esc(link) for link in links)) if links else "",
+            ))
+            text = texts.RB_SALE_APPROVED_OWNER.format(id=sale["id"], username=esc(sale["username"]), gb=sale["gb"])
+            if not delivered:
+                # The buyer cannot be reached from here: the reseller hands the login over.
+                text += texts.RB_SALE_NOT_SENT_OWNER.format(
+                    username=esc(sale["username"]), password=esc(outcome.password)
+                )
+            outcome.password = ""
+            await _tell(bot, owner_id, text)
+            return
+        await _tell(bot, owner_id, texts.RB_SALE_FAILED_OWNER.format(
+            id=sale["id"], error=sale_error_text(outcome.code, outcome.error),
+        ))
+        contact = support_contact(row)
+        await _tell(bot, buyer_id, texts.RB_SALE_FAILED_BUYER.format(
+            id=sale["id"], brand=brand(row),
+            contact=texts.RB_SALE_CONTACT.format(contact=contact) if contact else "",
+        ))
+
+    @router.callback_query(F.data.startswith("rbn_no:"))
+    async def reject_sale_ask(call: CallbackQuery, state: FSMContext, reseller: dict) -> None:
+        sale = _sale_for(call, reseller)
+        if sale is None:
+            await call.answer(texts.RB_SALE_GONE, show_alert=True)
+            return
+        if sale["status"] != sales.PENDING:
+            await call.answer(
+                texts.RB_WORKING if sale["status"] == sales.APPROVING else texts.RB_SALE_ALREADY, show_alert=True
+            )
+            if sale["status"] != sales.APPROVING:
+                await drop_markup(_chat(call))
+            return
+        if _chat(call) is None:
+            await call.answer()
+            return
+        await call.answer()
+        await state.set_state(RejectSale.reason)
+        await state.update_data(
+            sale_id=sale["id"], receipt_chat=_chat(call).chat.id, receipt_message=_chat(call).message_id
+        )
+        await _chat(call).answer(
+            texts.RB_SALE_ASK_REASON.format(id=sale["id"]), reply_markup=keyboards.sale_reason_kb(sale["id"])
+        )
+
+    @router.callback_query(F.data.startswith("rbn_sk:"))
+    async def reject_sale_skip(call: CallbackQuery, state: FSMContext, bot: Bot, reseller: dict) -> None:
+        sale_id = as_int(call.data.partition(":")[2])
+        data = await state.get_data() if await state.get_state() == RejectSale.reason.state else {}
+        if await state.get_state() == RejectSale.reason.state:
+            await state.clear()
+        if sale_id is None:
+            await call.answer(texts.RB_SALE_GONE, show_alert=True)
+            return
+        await call.answer()
+        await drop_markup(_chat(call))
+        await finish_reject(bot, call.from_user.id, reseller, sale_id, None, data)
+
+    @router.message(RejectSale.reason, F.text, ~F.text.in_(MENU_TEXTS))
+    async def reject_sale_reason(message: Message, state: FSMContext, bot: Bot, reseller: dict) -> None:
+        data = await state.get_data()
+        await state.clear()
+        sale_id = as_int(data.get("sale_id"))
+        if sale_id is None:
+            await message.answer(texts.RB_SALE_GONE, reply_markup=menu())
+            return
+        await finish_reject(bot, message.from_user.id, reseller, sale_id, message.text.strip()[:200] or None, data)
+
+    async def finish_reject(bot: Bot, owner_id: int, row: dict, sale_id: int, reason: str | None, data: dict) -> None:
+        if sale_id in guard.sales:
+            await _tell(bot, owner_id, texts.RB_WORKING)
+            return
+        guard.sales.add(sale_id)
+        try:
+            try:
+                sale = sales.reject(row["admin_id"], sale_id)
+            except sales.SaleError as exc:
+                await _tell(bot, owner_id, texts.RB_SALE_ALREADY if exc.code == "already_reviewed" else texts.RB_SALE_GONE)
+                return
+        finally:
+            guard.sales.discard(sale_id)
+        if data.get("receipt_chat") and data.get("receipt_message"):
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=data["receipt_chat"], message_id=data["receipt_message"], reply_markup=None
+                )
+            except Exception:
+                pass
+        await _tell(bot, owner_id, texts.RB_SALE_REJECTED_OWNER.format(id=sale["id"]), reply_markup=menu())
+        await _tell(bot, int(sale["telegram_id"]), texts.RB_SALE_REJECTED_BUYER.format(
+            id=sale["id"], brand=brand(row),
+            reason=texts.RB_SALE_REASON_LINE.format(reason=esc(reason)) if reason else "",
+        ))
 
     # ---------------------------------------------------------------- «👥 ادمین‌ها»
 
