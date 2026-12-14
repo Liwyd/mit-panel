@@ -19,8 +19,12 @@ const HTTP_REASONS: Record<number, string> = {
     504: 'مهلت پاسخ سرور مقصد تمام شد',
 }
 
+/** Shown on the login page to a reseller's member who signed in on the panel's own address. */
+export const RESELLER_LINK_MESSAGE = 'لطفاً از لینک پنل نماینده‌ی خود وارد شوید'
+
 // Exact English message -> Persian
 const EXACT: Record<string, string> = {
+    reseller_link: RESELLER_LINK_MESSAGE,
     'Admin with this username already exists': 'ادمینی با این نام کاربری از قبل وجود دارد',
     'Admin not found': 'ادمین پیدا نشد',
     'Panel with this name already exists': 'پنلی با این نام از قبل وجود دارد',

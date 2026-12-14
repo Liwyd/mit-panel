@@ -185,6 +185,5 @@ def settings_kb() -> InlineKeyboardMarkup:
 def occasion_kb(enabled: bool) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text=texts.BTN_RB_OCCASION_OFF if enabled else texts.BTN_RB_OCCASION_ON, callback_data="rbo_t")
-    kb.button(text=texts.BTN_RB_OCCASION_DAYS, callback_data="rbo_d")
     kb.adjust(1)
     return kb.as_markup()

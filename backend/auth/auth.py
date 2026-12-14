@@ -1,7 +1,7 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
@@ -84,8 +84,37 @@ def suspended_message(reason: str) -> str:
     return SUSPENDED_MESSAGES.get(reason, SUSPENDED_DEFAULT_MESSAGE)
 
 
+# A reseller's own address is /r/<slug>/. The middleware in backend/app.py
+# rewrites such a request onto the ordinary routes and leaves the slug on
+# `request.state`; everything below is how auth tells the two apart.
+RESELLER_LINK_MESSAGE = "لطفاً از لینک پنل نماینده‌ی خود وارد شوید"
+
+
+def reseller_slug_of(request: Request) -> str | None:
+    """The `/r/<slug>/` this request came in under, or None on the main path."""
+    return getattr(request.state, "reseller_slug", None)
+
+
+def reseller_link_required() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="reseller_link")
+
+
+def _is_member_safely(username: str) -> bool:
+    """Membership for the main-path rule. Fails open: a hiccup reading the
+    reseller tables must never lock an ordinary admin out of the main panel."""
+    try:
+        from backend.bot import reseller
+
+        return reseller.is_member(username)
+    except Exception:
+        logger.exception("reseller membership lookup failed; allowing main-path access")
+        return False
+
+
 def get_current_admin(
-    token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
+    request: Request,
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
 ):
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -97,6 +126,20 @@ def get_current_admin(
         username: str = payload.get("sub")
         if username is None:
             raise credentials_exception
+
+        # Which address the token is used on. On the main path a reseller's
+        # member is sent to their reseller's link; on /r/<slug>/ only that
+        # reseller and their members are let in (a superadmin token is not, and
+        # gets the same 401 as any other stranger, so the path reveals nothing).
+        slug = reseller_slug_of(request)
+        if slug is None:
+            if payload.get("role") == "admin" and _is_member_safely(username):
+                raise reseller_link_required()
+        else:
+            from backend.bot import reseller
+
+            if payload.get("role") != "admin" or not reseller.may_use_slug(username, slug):
+                raise credentials_exception
 
         # A JWT stays valid for days; an admin locked out since it was issued
         # must not keep using it. 401 (not 403) so the frontend treats it like
@@ -139,23 +182,47 @@ def get_current_superadmin(admin: dict = Depends(get_current_admin)):
     return admin
 
 
-def verify_bot_api_key(x_bot_api_key: str = Header(..., alias="X-Bot-Api-Key")):
+def verify_bot_api_key(request: Request, x_bot_api_key: str = Header(..., alias="X-Bot-Api-Key")):
     """Shared-secret auth for the top-up bot's service-to-service calls.
 
     If BOT_API_KEY isn't configured yet, the bot endpoints stay locked (403)
-    rather than ever matching on an empty/unset value.
+    rather than ever matching on an empty/unset value. Services never call
+    through a reseller's /r/<slug>/ address, so it is refused there too.
     """
-    if not config.BOT_API_KEY or x_bot_api_key != config.BOT_API_KEY:
+    if (
+        not config.BOT_API_KEY
+        or x_bot_api_key != config.BOT_API_KEY
+        or reseller_slug_of(request) is not None
+    ):
         raise HTTPException(status_code=403, detail="Invalid bot API key")
 
 
 @router.post("/login", description="Admin login")
 async def login_for_access_token(
-    form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)
+    request: Request,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
 ):
+    slug = reseller_slug_of(request)
+    if slug is not None:
+        # Under /r/<slug>/ only that reseller and their members may sign in.
+        # Everyone else (the superadmin included) is told exactly what a wrong
+        # password is told, before any password is looked at.
+        from backend.bot import reseller
+
+        if form_data.username == config.ADMIN_USERNAME or not reseller.may_use_slug(
+            form_data.username, slug
+        ):
+            logger.warning(f"Refused login on a reseller address for: {form_data.username}")
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"success": False, "message": "Incorrect username or password"},
+            )
+
     # Check for superadmin credentials
     if (
-        form_data.username == config.ADMIN_USERNAME
+        slug is None
+        and form_data.username == config.ADMIN_USERNAME
         and form_data.password == config.ADMIN_PASSWORD
     ):
         logger.info(f"SuperAdmin login successful: {form_data.username}")
@@ -201,6 +268,20 @@ async def login_for_access_token(
             content={"success": False, "message": "Incorrect username or password"},
         )
 
+    # The password is right, so it is safe to say where this login belongs: a
+    # reseller's member signs in on their reseller's own address, never here.
+    if slug is None:
+        if _is_member_safely(admin.username):
+            logger.info(f"Member login on the main address refused: {admin.username}")
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "success": False,
+                    "message": RESELLER_LINK_MESSAGE,
+                    "detail": "reseller_link",
+                },
+            )
+
     # Password verification already passed against whatever hash is stored —
     # for a locked admin that is the known lock password, which must still
     # not open the dashboard.
@@ -229,11 +310,23 @@ async def login_for_access_token(
     access_token = create_access_token(
         data={"sub": admin.username, "role": "admin", "panel": admin.panel}
     )
+    data = {"access_token": access_token, "token_type": "bearer"}
+    # A reseller's own login also carries their look, so the panel opens in it
+    # instead of flashing MIT's until the first dashboard answer. Nobody else's
+    # response changes; a failure here only costs that nicety.
+    try:
+        from backend.bot import reseller
+
+        own = reseller.active_by_username(admin.username)
+        if own is not None:
+            data["branding"] = reseller.branding_of(own)
+    except Exception:
+        logger.exception("could not attach the reseller's branding to the login")
     return JSONResponse(
         status_code=status.HTTP_200_OK,
         content={
             "success": True,
             "message": "Login successful",
-            "data": {"access_token": access_token, "token_type": "bearer"},
+            "data": data,
         },
     )

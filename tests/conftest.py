@@ -59,6 +59,11 @@ def _isolate_from_live_database(db_session, monkeypatch):
     than trusting each test to remember) means a test can never reach it.
     """
     factory = sessionmaker(bind=db_session.get_bind(), autoflush=False)
+    # The /r/<slug>/ middleware keeps "is this slug live" for a while; a test's
+    # slugs ("boss") mean something else in the next test's database.
+    from backend.bot import reseller as reseller_module
+
+    reseller_module.forget_slug_cache()
     monkeypatch.setattr(engin_module, "sessionLocal", factory)
     monkeypatch.setattr(panel_client_module, "sessionLocal", factory)
     monkeypatch.setattr(access_lock_module, "sessionLocal", factory)

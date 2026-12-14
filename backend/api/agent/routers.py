@@ -21,9 +21,13 @@ router = APIRouter(prefix="/agent", tags=["Agent"])
 
 
 def _verify_agent_token(
+    request: Request,
     x_agent_token: str = Header(..., alias="X-Agent-Token"),
     db: Session = Depends(get_db),
 ) -> Servers:
+    # Agents never call through a reseller's /r/<slug>/ address.
+    if getattr(request.state, "reseller_slug", None) is not None:
+        raise HTTPException(status_code=401, detail="Invalid agent token")
     server = crud.get_server_by_token(db, x_agent_token)
     if not server:
         raise HTTPException(status_code=401, detail="Invalid agent token")

@@ -8,32 +8,49 @@
         // then flipped to dark for users on the dark theme.
         (function () {
             try {
-                // A reseller's colour theme (see src/lib/brand.ts): the login
-                // page takes the one remembered for their login link, every
-                // other page the one saved with the signed-in session. Nobody
-                // else has either, so this adds nothing for them.
-                try {
-                    var brandKey = /\/login\/?$/.test(window.location.pathname) ? 'brand-login' : 'mit:brand'
-                    var saved = JSON.parse(localStorage.getItem(brandKey) || 'null')
-                    var brandTheme = saved && saved.branding && saved.branding.theme
-                    if (brandTheme === 'purple' || brandTheme === 'green' || brandTheme === 'blue' || brandTheme === 'gray') {
-                        document.documentElement.classList.add('theme-' + brandTheme)
+                // On a reseller's address (/r/<slug>/) the server has already
+                // put their theme class on <html> and their look in
+                // window.__BRAND__ (see src/lib/brand.ts). That, and nothing
+                // saved in this browser, decides what the first paint shows.
+                var injected = window.__BRAND__ && typeof window.__BRAND__ === 'object' ? window.__BRAND__ : null
+                var onLogin = /\/login\/?$/.test(window.location.pathname)
+                // A reseller's colour theme: the login page takes the one
+                // remembered for their login link, every other page the one
+                // saved with the signed-in session. Nobody else has either,
+                // so this adds nothing for them.
+                if (!injected) {
+                    try {
+                        var brandKey = onLogin ? 'brand-login' : 'mit:brand'
+                        var saved = JSON.parse(localStorage.getItem(brandKey) || 'null')
+                        // A session saved on a reseller's address belongs to it.
+                        if (saved && saved.slug) saved = null
+                        var brandTheme = saved && saved.branding && saved.branding.theme
+                        if (brandTheme === 'purple' || brandTheme === 'green' || brandTheme === 'blue' || brandTheme === 'gray') {
+                            document.documentElement.classList.add('theme-' + brandTheme)
+                        }
+                    } catch (e) {
+                        // Unreadable or missing: the default theme stands.
                     }
-                } catch (e) {
-                    // Unreadable or missing: the default theme stands.
                 }
                 // Black Friday theme (see src/lib/black-friday.ts): paint it
                 // before React mounts. It is dark-only, the login page included.
-                var bfUntil = Number(localStorage.getItem('bf-until'))
+                // On a reseller's address it is the one the server wrote into the page.
+                var bfUntil = 0
+                if (injected) {
+                    var bf = injected.bf
+                    bfUntil = bf && bf.enabled && bf.ends_at ? Date.parse(bf.ends_at) : 0
+                } else {
+                    bfUntil = Number(localStorage.getItem('bf-until'))
+                }
                 if (bfUntil && bfUntil > Date.now()) {
                     document.documentElement.classList.add('bf')
-                    if (!/\/login\/?$/.test(window.location.pathname)) document.documentElement.classList.add('dark')
+                    if (!onLogin) document.documentElement.classList.add('dark')
                     return
                 }
                 // The login page is light only, so it never takes the class.
                 // Covers a direct hit; LoginPage handles arriving from inside
                 // the app, and hands the theme back on the way out.
-                if (/\/login\/?$/.test(window.location.pathname)) return
+                if (onLogin) return
                 var theme = localStorage.getItem('theme')
                 if (!theme) {
                     theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'

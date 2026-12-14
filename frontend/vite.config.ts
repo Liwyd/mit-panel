@@ -26,12 +26,26 @@ export default defineConfig({
         },
     },
 
+    // Lazy chunks are fetched by code, and the URL that code builds must not
+    // carry the panel's own path: the same build is opened under /r/<slug>/ by
+    // a reseller's members. The server writes the real mount path into
+    // `window.__APP_BASE__` (see src/lib/base.ts). index.html keeps vite's
+    // default: the server rewrites it per address. The CSS names its fonts
+    // relative to itself, so it works wherever the assets are served from.
+    experimental: {
+        renderBuiltUrl(filename, { hostType }) {
+            if (hostType === 'js') {
+                return { runtime: `window.__APP_BASE__+"/"+${JSON.stringify(filename)}` }
+            }
+            if (hostType === 'css') {
+                return { relative: true }
+            }
+            return undefined
+        },
+    },
+
     server: {
         port: 5173,
         open: true,
-    },
-
-    define: {
-        'import.meta.env.VITE_URL_PREFIX': JSON.stringify('__URLPATH__'),
     },
 })

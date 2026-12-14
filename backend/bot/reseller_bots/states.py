@@ -27,6 +27,3 @@ class AddCode(StatesGroup):
     code = State()
     percent = State()
 
-
-class Occasion(StatesGroup):
-    days = State()

@@ -4,10 +4,12 @@ import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { loginSchema, LoginFormData } from '@/types'
 import { authAPI, settingsAPI } from '@/lib/api'
-import { setToken, getDecodedToken, isTokenValid } from '@/lib/auth'
+import { setToken, getDecodedToken, isTokenValid, takeLoginNotice } from '@/lib/auth'
+import { RESELLER_LINK_MESSAGE } from '@/lib/errors'
 import { LoginLogo } from '@/components/LoginLogo'
 import { brandingOnce, useBlackFriday } from '@/lib/black-friday'
 import {
+    applyDashboardBrand,
     brandLogoSrc,
     parseLoginBranding,
     resolveLoginSlug,
@@ -102,13 +104,17 @@ function BrandLoginLogo({ brand }: { brand: Branding }) {
 export function LoginPage() {
     const navigate = useNavigate()
     const blackFriday = useBlackFriday()
-    // A reseller's login link (`?b=<slug>`, or the one this browser remembers):
-    // their logo, name and colour replace MIT's until the server says the link
-    // is not one (then MIT's own comes back and the link is forgotten).
+    // A reseller's login link (their own address /r/<slug>/, the older
+    // `?b=<slug>`, or the one this browser remembers): their logo, name and
+    // colour replace MIT's until the server says the link is not one (then MIT's
+    // own comes back and the link is forgotten). On a reseller's own address the
+    // server already wrote their look into the page, so it is there from the
+    // first paint and is never given up.
     const { login: brand, loginPending } = useBrand()
     const [slug] = useState(resolveLoginSlug)
     const brandPending = !!slug && !brand && loginPending
-    const [serverError, setServerError] = useState<string | null>(null)
+    // A sign-out the user did not ask for explains itself here (once).
+    const [serverError, setServerError] = useState<string | null>(takeLoginNotice)
     const [branding, setBranding] = useState<{ login_title: string; has_logo: boolean }>({
         login_title: 'MIT Panel',
         has_logo: false,
@@ -177,6 +183,11 @@ export function LoginPage() {
             const response = await authAPI.login(data.username, data.password)
             setToken(response.access_token)
             const decoded = getDecodedToken()
+            // A reseller's own look is known the moment they are in, so the
+            // panel never shows MIT's colours while its first page loads.
+            if (response.branding && decoded?.sub) {
+                applyDashboardBrand(decoded.sub, { branding: response.branding, reseller: true })
+            }
             if (decoded?.role) {
                 navigate('/', { replace: true })
             } else {
@@ -184,7 +195,11 @@ export function LoginPage() {
             }
         } catch (error: any) {
             console.error('Login error:', error)
-            setServerError(error?.message || 'ورود ناموفق بود. اطلاعات ورود را بررسی کنید.')
+            setServerError(
+                error?.response?.data?.detail === 'reseller_link'
+                    ? RESELLER_LINK_MESSAGE
+                    : error?.message || 'ورود ناموفق بود. اطلاعات ورود را بررسی کنید.'
+            )
         }
     }
 

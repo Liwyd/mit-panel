@@ -14,7 +14,7 @@ export function LoginLinkSection({ slug, otherLinks }: { slug: string; otherLink
                     <CopyRow key={l} label="لینک ورود (آدرس دیگر)" value={l} />
                 ))}
                 <p className="pf-caption text-muted-foreground">
-                    این لینک را به ادمین‌هایتان بدهید. ورود از خود صفحه‌ی ورود پنل هم کار می‌کند، اما فقط با این لینک برند شما پیش از ورود دیده می‌شود.
+                    این لینک را به ادمین‌هایتان بدهید. ادمین‌های شما فقط از همین لینک می‌توانند وارد شوند و برند شما از همان ابتدا دیده می‌شود.
                 </p>
             </div>
         </SectionCard>

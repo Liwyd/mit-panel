@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -154,13 +154,15 @@ async def read_dashboard_data(
 
 
 @router.get("/branding", description="Public branding for the login page")
-async def get_branding(b: str | None = Query(None, max_length=64)):
-    # `?b=<slug>` is a reseller's login link. An unknown (or revoked) slug gets
+async def get_branding(request: Request, b: str | None = Query(None, max_length=64)):
+    # On a reseller's own address (/r/<slug>/) the slug comes from the path.
+    # `?b=<slug>` is the older login link. An unknown (or revoked) slug gets
     # the ordinary payload with the same status, so slugs cannot be probed.
-    if b:
+    slug = getattr(request.state, "reseller_slug", None) or b
+    if slug:
         from backend.bot import reseller
 
-        branded = await run_in_threadpool(reseller.branding_for_slug, b)
+        branded = await run_in_threadpool(reseller.branding_for_slug, slug)
         if branded:
             return ResponseModel(
                 success=True,

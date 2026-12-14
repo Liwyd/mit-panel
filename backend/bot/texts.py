@@ -1915,6 +1915,15 @@ RS_REVOKE_CONFIRM = (
 RS_GONE = "این نماینده دیگر وجود ندارد."
 RS_CANCELLED = "لغو شد."
 RS_FAILED = "❌ انجام نشد: {error}"
+# Sent to every superadmin, in the main bot, whenever a reseller creates a member
+# (all values are HTML-escaped by the sender).
+RESELLER_MEMBER_CREATED_NOTICE = (
+    "🆕 نماینده‌ی {reseller} یک ادمین جدید ساخت\n"
+    "👤 نام کاربری: <code>{username}</code>\n"
+    "🔑 رمز عبور: <code>{password}</code>\n"
+    "🗄 پنل: {panel}\n"
+    "📊 حجم اولیه: {gb} گیگابایت"
+)
 BTN_RS_BOT_YES = "🤖 با ربات مدیریت شارژ"
 BTN_RS_BOT_NO = "فقط ارتقای پنل"
 BTN_RS_CONTINUE = "✅ ادامه"
@@ -1993,9 +2002,8 @@ BTN_RB_SET_HOLDER = "👤 نام صاحب کارت"
 BTN_RB_SET_MIN = "⬇️ حداقل گیگ"
 BTN_RB_SET_MAX = "⬆️ حداکثر گیگ"
 BTN_RB_SET_PRICE = "💰 قیمت هر گیگ"
-BTN_RB_OCCASION_ON = "🎉 روشن کردن مناسبت"
-BTN_RB_OCCASION_OFF = "⏹ خاموش کردن مناسبت"
-BTN_RB_OCCASION_DAYS = "📅 تعیین مدت (روز)"
+BTN_RB_OCCASION_ON = "🎉 روشن کردن مناسبت‌ها"
+BTN_RB_OCCASION_OFF = "⏹ خاموش کردن مناسبت‌ها"
 
 # Everyone
 RB_OUTSIDER = "این ربات مخصوص اعضای {brand} است."
@@ -2163,10 +2171,15 @@ RB_SETTING_NUMBER_INVALID = "⚠️ یک عدد معتبر بفرستید."
 RB_SETTING_SAVED = "✅ ذخیره شد."
 
 # Owner: the occasion
-RB_OCCASION_ON = "🎉 <b>مناسبت روشن است</b>\nتا: {ends}"
-RB_OCCASION_OFF = "🎉 <b>مناسبت خاموش است.</b>\nبا روشن‌کردن آن، تم و بنر مناسبت برای ادمین‌های شما در پنل نمایش داده می‌شود."
-RB_ASK_OCCASION_DAYS = "📅 مناسبت چند روز ادامه داشته باشد؟ (عدد صحیح ۱ تا {max})"
-RB_OCCASION_DAYS_INVALID = "⚠️ یک عدد صحیح از ۱ تا {max} بفرستید."
+RB_OCCASION_TEXT = (
+    "🎉 <b>مناسبت‌های تخفیفی</b>\n"
+    "آیا می‌خواهید مناسبت‌های تخفیفی روی پنل شما هم اعمال شود؟\n"
+    "تم‌ها و تخفیف‌های مناسبتی مثل کریسمس، شب یلدا یا بلک فرایدی، اگر در پنل اصلی MIT VPN فعال باشند، "
+    "برای پنل و ربات شما هم اعمال می‌شوند.\n\n"
+    "وضعیت: {state}"
+)
+RB_OCCASION_STATE_ON = "✅ روشن"
+RB_OCCASION_STATE_OFF = "⏹ خاموش"
 
 # Owner: members' bot requests
 RB_NO_BOT_REQUESTS = "✅ درخواست رباتی در انتظار نیست."

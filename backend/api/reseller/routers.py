@@ -90,6 +90,7 @@ class SettingsInput(_Strict):
     theme: Literal["purple", "green", "blue", "gray"] | None = None
     bf_enabled: bool | None = None
     bf_ends_at: str | None = Field(None, max_length=40)
+    inherit_occasions: bool | None = None
     card_number: str | None = Field(None, max_length=40)
     card_holder: str | None = Field(None, max_length=reseller.HOLDER_MAX)
     min_gb: float | None = Field(None, gt=0, le=MAX_GB)

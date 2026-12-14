@@ -82,7 +82,7 @@ export function MyPanelPage() {
 
                         <div className="grid items-start gap-5 md:gap-6 lg:grid-cols-2">
                             <BotSettingsSection settings={me.settings} bot={me.bot} onSaved={setSettings} />
-                            <OccasionSection settings={me.settings} branding={me.branding} onSaved={setSettings} onBranding={setBranding} />
+                            <OccasionSection settings={me.settings} onSaved={setSettings} onBranding={setBranding} />
                         </div>
 
                         <CodesSection />

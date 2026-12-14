@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { API_PREFIX, PATH_SLUG } from './base'
 
 /**
  * Reseller («نماینده») branding: the colour theme, logo and name a reseller's
@@ -8,8 +9,14 @@ import { useSyncExternalStore } from 'react'
  *  - the signed-in session: the `branding` block of GET /dashboard/ for a
  *    reseller's member (or the reseller), kept in localStorage so the first
  *    paint after a reload is already themed;
- *  - the login page: `?b=<slug>` selects a reseller's login link, remembered
+ *  - the login page: a reseller's own address (`/r/<slug>/login`) selects their
+ *    brand; on the main address the older `?b=<slug>` link still does, remembered
  *    so a member returning to /login keeps seeing their reseller's brand.
+ *
+ * On a reseller's address the server also writes that reseller's public look
+ * into index.html (`window.__BRAND__`) before anything is painted. It is the
+ * brand of the whole page there: the login page, the spinners and the signed-in
+ * panel start from it, and nothing on that address ever falls back to MIT's.
  *
  * Nothing here runs for an ordinary sub-admin or the superadmin: with no
  * branding the store stays empty, no class is added to <html> and the page
@@ -33,7 +40,7 @@ const THEME_CLASS: Record<BrandTheme, string> = {
     gray: 'theme-gray',
 }
 
-/** A reseller's own «مناسبت» (Black Friday style) switch and end. */
+/** The occasion a reseller's members are shown: the main panel's own, if the reseller opted in. */
 export interface Occasion {
     enabled: boolean
     ends_at: string | null
@@ -63,9 +70,6 @@ export interface BrandView {
     /** A login link was opened and the server has not answered about it yet. */
     loginPending: boolean
 }
-
-/** `<base>` the router is mounted on, without a trailing slash (e.g. `/panel`). */
-export const APP_BASE = import.meta.env.BASE_URL.replace(/\/+$/, '')
 
 const DEFAULT_TITLE = 'MIT Panel'
 const SESSION_KEY = 'mit:brand'
@@ -112,14 +116,20 @@ export function parseLoginBranding(raw: unknown): Branding | null {
     })
 }
 
+/**
+ * The reseller's public look as the server wrote it into index.html, on
+ * `/r/<slug>/` only. Parsed once, synchronously, before the first render; null
+ * on the main address and whenever the server wrote nothing usable.
+ */
+const injected: Branding | null = PATH_SLUG ? parseBranding(window.__BRAND__) : null
+
 /** The URL an <img> can load a reseller's logo from, or null. */
 export function brandLogoSrc(branding: Pick<Branding, 'logo_url'> | null | undefined): string | null {
     const path = branding?.logo_url
     if (!path || !LOGO_RE.test(path)) return null
     // Same root the API client uses; in dev the API may be on another origin.
-    const prefix = import.meta.env.VITE_URL_PREFIX || 'dashboard'
     const origin = import.meta.env.MODE === 'production' ? '' : import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-    return `${origin}/${prefix}${path}`
+    return `${origin}/${API_PREFIX}${path}`
 }
 
 // ---------------------------------------------------------------- state
@@ -137,6 +147,9 @@ function readSession(): Session | null {
         if (!raw) return null
         const s = JSON.parse(raw) as Record<string, unknown> | null
         if (!s || s.v !== 1 || typeof s.owner !== 'string') return null
+        // Saved on one address, read only on that address: a reseller's world
+        // never starts from another's (or from the main panel's) look.
+        if ((typeof s.slug === 'string' ? s.slug : null) !== PATH_SLUG) return null
         const branding = parseBranding(s.branding)
         return { owner: s.owner, reseller: s.reseller === true, member: s.member === true && !!branding, branding }
     } catch {
@@ -146,7 +159,7 @@ function readSession(): Session | null {
 
 function writeSession(next: Session | null) {
     try {
-        if (next) localStorage.setItem(SESSION_KEY, JSON.stringify({ v: 1, ...next }))
+        if (next) localStorage.setItem(SESSION_KEY, JSON.stringify({ v: 1, ...next, ...(PATH_SLUG ? { slug: PATH_SLUG } : {}) }))
         else localStorage.removeItem(SESSION_KEY)
     } catch {
         // Only the first-paint shortcut is lost.
@@ -154,6 +167,9 @@ function writeSession(next: Session | null) {
 }
 
 function readLogin(): { slug: string; branding: Branding } | null {
+    // On a reseller's address the page's own brand is the login brand; what
+    // this browser remembered from another link is of no interest there.
+    if (PATH_SLUG && injected) return { slug: PATH_SLUG, branding: injected }
     try {
         const raw = localStorage.getItem(LOGIN_KEY)
         if (!raw) return null
@@ -181,7 +197,7 @@ function computeView(): BrandView {
     return {
         reseller: session?.reseller === true,
         member: session?.member === true,
-        branding: session?.branding ?? null,
+        branding: session?.branding ?? injected,
         known: session !== null,
         login: login?.branding ?? null,
         loginPending,
@@ -190,7 +206,7 @@ function computeView(): BrandView {
 
 /** The brand whose look is on screen right now. */
 function activeBranding(): Branding | null {
-    return loginActive ? login?.branding ?? null : session?.branding ?? null
+    return (loginActive ? login?.branding : session?.branding) ?? injected
 }
 
 function syncDom() {
@@ -237,6 +253,8 @@ export function useBrand(): BrandView {
  * superadmin, the reseller themselves, the plain login page).
  */
 export function scopedOccasion(): Occasion | null {
+    // A reseller's own address is that reseller's world from the first byte.
+    if (injected) return activeBranding()?.bf ?? injected.bf
     if (loginActive) {
         if (login) return login.branding.bf
         return loginPending ? { enabled: false, ends_at: null } : null
@@ -320,8 +338,9 @@ export function forgetBrandUnlessOwner(owner: string): void {
 
 // ---------------------------------------------------------------- login page
 
-/** A reseller's login link: `?b=<slug>`, else the one remembered on this browser. */
+/** A reseller's login link: their own address, else `?b=<slug>`, else the one remembered on this browser. */
 export function resolveLoginSlug(): string | null {
+    if (PATH_SLUG) return PATH_SLUG
     try {
         const fromUrl = new URLSearchParams(window.location.search).get('b')?.trim().toLowerCase()
         if (fromUrl && SLUG_RE.test(fromUrl)) return fromUrl
@@ -348,6 +367,15 @@ export function setLoginPending(pending: boolean): void {
 /** The server answered for `slug`: remember its brand, or forget it (null = MIT's own). */
 export function setLoginBranding(slug: string | null, branding: Branding | null): void {
     loginPending = false
+    // On a reseller's own address the page was given its brand: a missing answer
+    // (a failed or odd response) keeps it, MIT's own is never shown there, and
+    // nothing is remembered for the other addresses (the main login page must
+    // not turn into one reseller's because someone once opened their link).
+    if (PATH_SLUG) {
+        if (slug && branding) login = { slug, branding }
+        commit()
+        return
+    }
     if (slug && branding) {
         login = { slug, branding }
         try {
@@ -368,7 +396,7 @@ export function setLoginBranding(slug: string | null, branding: Branding | null)
 
 // ---------------------------------------------------------------- helpers
 
-/** `<origin><base>/login?b=<slug>`: the link a reseller hands to their members. */
+/** `<origin>/r/<slug>/login`: the link a reseller hands to their members. */
 export function loginLinkFor(slug: string): string {
-    return `${window.location.origin}${APP_BASE}/login?b=${encodeURIComponent(slug)}`
+    return `${window.location.origin}/r/${encodeURIComponent(slug)}/login`
 }

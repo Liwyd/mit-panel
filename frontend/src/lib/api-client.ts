@@ -1,24 +1,25 @@
 import axios, { AxiosInstance, AxiosError } from 'axios'
-import { getToken, removeToken } from './auth'
-import { formatApiError } from './errors'
+import { getToken, rememberLoginNotice, removeToken } from './auth'
+import { formatApiError, RESELLER_LINK_MESSAGE } from './errors'
+import { API_PREFIX, APP_BASE } from './base'
 
 let apiClient: AxiosInstance | null = null
 
 function getBaseURL(): string {
-    // URL_PREFIX is configurable (e.g., "dashboard" from .env)
-    // Final URL structure: {host}/{URL_PREFIX}/{endpoint}
-    const urlPrefix = import.meta.env.VITE_URL_PREFIX || 'dashboard'
+    // The prefix is wherever the server mounted the app (lib/base.ts): the
+    // panel's URL path, or /r/<slug> on a reseller's address.
+    // Final URL structure: {host}/{API_PREFIX}/{endpoint}
 
     // For production: use current host
     if (import.meta.env.MODE === 'production') {
         const protocol = window.location.protocol
         const host = window.location.host
-        return `${protocol}//${host}/${urlPrefix}`
+        return `${protocol}//${host}/${API_PREFIX}`
     }
 
     // For development: use environment variable or default
     const apiBaseURL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-    return `${apiBaseURL}/${urlPrefix}`
+    return `${apiBaseURL}/${API_PREFIX}`
 } export function initializeApiClient(): AxiosInstance {
     if (apiClient) return apiClient
 
@@ -49,13 +50,23 @@ function getBaseURL(): string {
         (error: AxiosError) => {
             // Handle 401 Unauthorized — but NOT for the login request itself,
             // so the login page can show "wrong username/password" inline.
+            const reqUrl = error.config?.url || ''
+            const onLoginRequest = reqUrl.includes('/login')
             if (error.response?.status === 401) {
-                const reqUrl = error.config?.url || ''
-                if (!reqUrl.includes('/login')) {
+                if (!onLoginRequest) {
                     removeToken()
-                    const prefix = import.meta.env.VITE_URL_PREFIX || 'dashboard'
-                    window.location.href = `/${prefix}/login`
+                    // Always the login of the address the app is open on: a
+                    // reseller's members never land on the panel's own.
+                    window.location.href = `${APP_BASE}/login`
                 }
+            }
+            // A reseller's member who reached the panel's own address (an old
+            // bookmark, a saved session): signed out, told where to go in.
+            const detail = (error.response?.data as { detail?: unknown } | undefined)?.detail
+            if (error.response?.status === 403 && detail === 'reseller_link' && !onLoginRequest) {
+                removeToken()
+                rememberLoginNotice(RESELLER_LINK_MESSAGE)
+                window.location.href = `${APP_BASE}/login`
             }
             // Surface a human-readable "Error <code> — <reason>" everywhere
             error.message = formatApiError(error)

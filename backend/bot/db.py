@@ -362,6 +362,10 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # Whether the reseller's members get the main panel's occasions (themes and
+    # discounts). bf_enabled / bf_ends_at above are the old per-reseller switch,
+    # kept in the table but no longer read.
+    _ensure_column(conn, "resellers", "inherit_occasions", "INTEGER NOT NULL DEFAULT 0")
 
 
 def init_db() -> None:

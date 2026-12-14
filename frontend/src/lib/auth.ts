@@ -3,6 +3,7 @@ import { jwtDecode } from 'jwt-decode'
 import { DecodedToken } from '@/types'
 import { clearPersistedDashboards } from './dashboard-cache'
 import { clearSessionBrand, forgetBrandUnlessOwner } from './brand'
+import { APP_BASE } from './base'
 
 const TOKEN_KEY = 'access_token'
 
@@ -36,6 +37,28 @@ export function removeToken(): void {
     clearPersistedDashboards()
     // A reseller's theme, logo and name belong to the session too.
     clearSessionBrand()
+}
+
+// A message for the login page to show once, for a sign-out the user did not ask
+// for (it survives the full-page redirect to /login).
+const NOTICE_KEY = 'mit:login-notice'
+
+export function rememberLoginNotice(message: string): void {
+    try {
+        sessionStorage.setItem(NOTICE_KEY, message)
+    } catch {
+        // Storage blocked: the login page just opens without the explanation.
+    }
+}
+
+export function takeLoginNotice(): string | null {
+    try {
+        const message = sessionStorage.getItem(NOTICE_KEY)
+        if (message) sessionStorage.removeItem(NOTICE_KEY)
+        return message
+    } catch {
+        return null
+    }
 }
 
 export function getDecodedToken(): DecodedToken | null {
@@ -79,5 +102,5 @@ export function getPanel(): string | null {
 
 export function logout(): void {
     removeToken()
-    window.location.href = import.meta.env.BASE_URL + 'login'
+    window.location.href = `${APP_BASE}/login`
 }

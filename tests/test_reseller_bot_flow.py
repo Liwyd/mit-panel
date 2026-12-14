@@ -172,7 +172,7 @@ def test_granting_without_a_bot_walks_through_and_confirms_with_the_login_link(w
     row = reseller.get_by_slug("alice")
     assert row["bot_enabled"] == 0 and row["bot_token"] is None
     assert reseller.allowed_panels(row["admin_id"]) == ["p1", "p2"]
-    assert "/login?b=alice" in confirmation
+    assert "/r/alice/login" in confirmation
     assert applied == [row["admin_id"]]
     assert run(state.get_state()) is None
 
@@ -329,7 +329,7 @@ def test_the_list_and_detail_screens(managed):
     call = FakeCall(f"rsl_open:{managed}")
     run(flow.open_reseller(call, state))
     detail, actions = call.message.edits[-1]
-    assert "boss" in detail and "/login?b=boss" in detail
+    assert "boss" in detail and "/r/boss/login" in detail
     assert {d.split(":")[0] for _, d in _buttons(actions)} >= {"rsl_mem", "rsl_pan", "rsl_tok", "rsl_rev"}
 
 

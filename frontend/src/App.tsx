@@ -7,6 +7,7 @@ import { DecorBoundary } from '@/components/DecorBoundary'
 import { BrandHeader, BrandName } from '@/components/BrandMark'
 import { ResellerRoute } from '@/components/ResellerRoute'
 import { lazyPage } from '@/lib/lazyPage'
+import { APP_BASE } from '@/lib/base'
 
 // Each page is its own chunk, fetched when first visited, so opening the
 // panel downloads only what the current screen needs.
@@ -28,11 +29,11 @@ import { Menu, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AppToaster } from '@/components/AppToaster'
 
-// BASE_URL carries a trailing slash ("/dashboard/"), and React Router only
-// strips a basename when the URL starts with it in full — so a bare
-// "/dashboard" matched nothing and rendered a blank page, while "/dashboard/"
-// and "/dashboard/login" both worked. Without the slash both forms match.
-const ROUTER_BASENAME = import.meta.env.BASE_URL.replace(/\/+$/, '') || '/'
+// APP_BASE has no trailing slash ("/dashboard", or "/r/acme" on a reseller's
+// address): React Router only strips a basename when the URL starts with it in
+// full, so a trailing slash made a bare "/dashboard" match nothing and render a
+// blank page. Without the slash both forms match.
+const ROUTER_BASENAME = APP_BASE || '/'
 
 function App() {
     return (

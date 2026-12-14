@@ -4,60 +4,42 @@ import { toast } from 'sonner'
 import { resellerAPI } from '@/lib/api'
 import type { Branding } from '@/lib/brand'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import type { ResellerSettings } from '@/types'
 import { SectionCard } from '../profit/parts'
 import { Switch } from '../bots/common'
-import { faDateTime, toTehranInput } from './format'
+import { faDateTime } from './format'
 import { Chip, failure } from './parts'
 
-// Iran has no daylight saving since 2022, so Tehran time is a fixed +03:30.
-const TEHRAN = '+03:30'
-
+/**
+ * One switch: do the main panel's occasions (themes and discounts such as
+ * Christmas, Yalda or Black Friday) apply to this reseller's panel and bot too.
+ * When they do, members see exactly what the main panel shows, and nothing of
+ * it otherwise. The reseller sets no dates of their own any more.
+ */
 export function OccasionSection({
     settings,
-    branding,
     onSaved,
     onBranding,
 }: {
     settings: ResellerSettings
-    branding: Branding
     onSaved: (settings: ResellerSettings) => void
     onBranding: (branding: Branding) => void
 }) {
-    const [enabled, setEnabled] = useState(settings.bf_enabled)
-    const [endsAt, setEndsAt] = useState(toTehranInput(settings.bf_ends_at))
+    const [enabled, setEnabled] = useState(settings.inherit_occasions)
     const [saving, setSaving] = useState(false)
 
-    const saved = toTehranInput(settings.bf_ends_at)
-    const dirty = enabled !== settings.bf_enabled || endsAt !== saved
-    const live = branding.bf.enabled
-    const expired = settings.bf_enabled && !live
+    const dirty = enabled !== settings.inherit_occasions
+    const main = settings.main_occasion
 
     const save = async () => {
-        if (enabled) {
-            if (!endsAt) {
-                toast.error('برای روشن کردن مناسبت، زمان پایان را انتخاب کنید')
-                return
-            }
-            if (Date.parse(`${endsAt}:00${TEHRAN}`) <= Date.now()) {
-                toast.error('زمان پایان باید در آینده باشد')
-                return
-            }
-        }
         try {
             setSaving(true)
-            const result = await resellerAPI.saveSettings({
-                bf_enabled: enabled,
-                // A time without a zone is read as Tehran time by the server.
-                bf_ends_at: endsAt || null,
-            })
+            const result = await resellerAPI.saveSettings({ inherit_occasions: enabled })
             onSaved(result.settings)
             onBranding(result.branding)
-            toast.success(enabled ? 'مناسبت روشن شد' : 'مناسبت خاموش شد')
+            toast.success(enabled ? 'مناسبت‌های تخفیفی روی پنل شما اعمال می‌شود' : 'مناسبت‌های تخفیفی روی پنل شما اعمال نمی‌شود')
         } catch (err) {
-            toast.error(failure(err, 'ذخیره‌ی مناسبت انجام نشد'))
+            toast.error(failure(err, 'ذخیره‌ی تنظیم انجام نشد'))
         } finally {
             setSaving(false)
         }
@@ -65,39 +47,20 @@ export function OccasionSection({
 
     return (
         <SectionCard
-            title="مناسبت (بلک‌فرایدی)"
-            subtitle="تم تیره و شمارش معکوس مناسبت، فقط در پنل ادمین‌های شما"
+            title="مناسبت‌های تخفیفی"
             action={
-                live ? (
-                    <Chip tone="ok">روشن تا {faDateTime(branding.bf.ends_at)}</Chip>
-                ) : expired ? (
-                    <Chip tone="muted">پایان یافته</Chip>
-                ) : (
-                    <Chip tone="muted">خاموش</Chip>
-                )
+                main?.active ? (
+                    <Chip tone="ok">اکنون یک مناسبت فعال است{main.ends_at ? ` تا ${faDateTime(main.ends_at)}` : ''}</Chip>
+                ) : undefined
             }
         >
             <div className="space-y-4">
                 <Switch
                     checked={enabled}
                     onChange={setEnabled}
-                    label="مناسبت روشن باشد"
-                    hint="با روشن بودنش، پنل ادمین‌هایتان تیره می‌شود و شمارش معکوس تا پایان مناسبت دیده می‌شود. مناسبت MIT به آن‌ها نشان داده نمی‌شود."
+                    label="آیا می‌خواهید مناسبت‌های تخفیفی روی پنل شما هم اعمال شود؟"
+                    hint="تم‌ها و تخفیف‌های مناسبتی مثل کریسمس، شب یلدا یا بلک فرایدی، اگر در پنل اصلی MIT VPN فعال باشند، برای پنل و ربات شما هم اعمال می‌شوند."
                 />
-                <div className="space-y-1.5">
-                    <Label htmlFor="rs-bf-end" className="pf-body font-bold">
-                        زمان پایان
-                    </Label>
-                    <Input
-                        id="rs-bf-end"
-                        type="datetime-local"
-                        dir="ltr"
-                        className="max-w-xs"
-                        value={endsAt}
-                        onChange={(e) => setEndsAt(e.target.value)}
-                    />
-                    <p className="pf-caption text-muted-foreground">به وقت تهران. با رسیدن این زمان، مناسبت خودکار خاموش می‌شود.</p>
-                </div>
                 <Button onClick={save} disabled={!dirty || saving}>
                     {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
                     ذخیره

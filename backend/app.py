@@ -1,15 +1,21 @@
 import asyncio
+import html
+import json
+import re
 from pathlib import Path
-from fastapi import FastAPI
+from urllib.parse import urlsplit, urlunsplit
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-from starlette.types import Scope
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import config
 from backend.auth import auth_router
 from backend.api import roter_list
+from backend.bot import reseller
 
 
 app = FastAPI(
@@ -26,6 +32,71 @@ app.add_middleware(
 # The frontend bundle (~1 MB) and the user lists were sent uncompressed; gzip
 # shrinks both to roughly a third. Small responses aren't worth compressing.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+# A reseller's members use https://host/r/<slug>/..., never the panel's own URL
+# path. Every such request is answered by the ordinary routes: this middleware
+# (pure ASGI, so it costs nothing on any other request) moves it onto them and
+# leaves the slug in `request.state` for the code that must treat it
+# differently (the login, the access rules, the branding, index.html).
+_RESELLER_PATH_RE = re.compile(r"/r/([a-z0-9-]{3,32})(/.*)?")
+_MAIN_PREFIX = f"/{config.URLPATH}"
+
+
+class _ResellerPathMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        match = _RESELLER_PATH_RE.fullmatch(scope.get("path") or "")
+        if match is None:
+            await self.app(scope, receive, send)
+            return
+        slug = match.group(1)
+        # A tiny cached sqlite read, run inline on purpose. An unknown or
+        # revoked slug is exactly what any other unknown path answers.
+        if not reseller.slug_is_active(slug):
+            await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+            return
+
+        prefix = f"/r/{slug}"
+        new_path = _MAIN_PREFIX + (match.group(2) or "/")
+        rewritten = dict(scope)
+        rewritten["path"] = new_path
+        raw_path = scope.get("raw_path")
+        if raw_path is not None:
+            if raw_path.startswith(prefix.encode("ascii")):
+                rewritten["raw_path"] = _MAIN_PREFIX.encode("utf-8") + (raw_path[len(prefix):] or b"/")
+            else:
+                rewritten["raw_path"] = new_path.encode("utf-8")
+        state = dict(scope.get("state") or {})
+        state["reseller_slug"] = slug
+        rewritten["state"] = state
+
+        async def send_own(message: Message) -> None:
+            # A redirect (Starlette's slash fix-up) must not send the browser
+            # to the panel's own path.
+            if message["type"] == "http.response.start" and message.get("headers"):
+                message = {**message, "headers": [
+                    (name, _own_location(value, prefix) if name.lower() == b"location" else value)
+                    for name, value in message["headers"]
+                ]}
+            await send(message)
+
+        await self.app(rewritten, receive, send_own)
+
+
+def _own_location(value: bytes, prefix: str) -> bytes:
+    parts = urlsplit(value.decode("latin-1"))
+    if parts.path == _MAIN_PREFIX or parts.path.startswith(_MAIN_PREFIX + "/"):
+        parts = parts._replace(path=prefix + parts.path[len(_MAIN_PREFIX):])
+    return urlunsplit(parts).encode("latin-1")
+
+
+app.add_middleware(_ResellerPathMiddleware)
 
 
 for router in roter_list:
@@ -79,17 +150,122 @@ def _public_root_files(build_path: Path) -> dict[str, Path]:
 _public_files = _public_root_files(frontend_build_path)
 
 
+# index.html as served: the real file with the address the app lives at told to
+# the page before any script runs (`window.__APP_BASE__`), and, on a reseller's
+# /r/<slug>/ address, with the panel's own URL path and look taken out. Kept per
+# (reseller, branding) for as long as the file on disk is the same one.
+_rendered_index: dict[tuple, str] = {}
+_rendered_stamp: tuple | None = None
+_RENDERED_MAX = 256
+
+_HEAD_OPEN_RE = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
+_HTML_OPEN_RE = re.compile(r"<html(?:\s[^>]*)?>", re.IGNORECASE)
+_TITLE_RE = re.compile(r"<title>.*?</title>", re.IGNORECASE | re.DOTALL)
+_ICON_RE = re.compile(r'<link rel="(icon|apple-touch-icon)"[^>]*>')
+_APP_TITLE_RE = re.compile(r'(<meta name="apple-mobile-web-app-title" content=")[^"]*(")')
+_THEME_CLASSES = {name: f"theme-{name}" for name in reseller.THEMES}
+
+
+def _script_json(value) -> str:
+    """JSON that is safe inside an inline <script>: nothing in it can close the
+    tag or open a comment, whatever a reseller named their brand."""
+    return (
+        json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+        .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    )
+
+
+def _brand_html(text: str, base: str, brand: dict) -> str:
+    """The reseller's look in the first bytes of the page: theme class, title,
+    app title and icons, so nothing of MIT's shows before the app starts."""
+    name = html.escape(str(brand.get("brand_name") or ""), quote=True)
+    theme = _THEME_CLASSES.get(brand.get("theme"), _THEME_CLASSES["purple"])
+
+    def with_theme(match: re.Match) -> str:
+        tag = match.group(0)
+        if re.search(r'\sclass="', tag):
+            return re.sub(r'(\sclass=")', rf"\1{theme} ", tag, count=1)
+        return f'{tag[:-1]} class="{theme}">'
+
+    text = _HTML_OPEN_RE.sub(with_theme, text, count=1)
+    text = _TITLE_RE.sub(lambda _: f"<title>{name}</title>", text, count=1)
+    text = _APP_TITLE_RE.sub(lambda m: f"{m.group(1)}{name}{m.group(2)}", text, count=1)
+    logo = brand.get("logo_url") if brand.get("has_logo") else None
+    if logo:
+        href = html.escape(f"{base}{logo}", quote=True)
+        text = _ICON_RE.sub(lambda m: f'<link rel="{m.group(1)}" href="{href}">', text)
+    return text
+
+
+def _render_index(slug: str | None, brand: dict | None) -> str | None:
+    """The page for the main address (`slug` None) or for /r/<slug>/."""
+    global _rendered_stamp
+    try:
+        stamp = (str(index_html_path), index_html_path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if stamp != _rendered_stamp:
+        _rendered_index.clear()
+        _rendered_stamp = stamp
+    key = (slug, _script_json(brand) if brand is not None else "")
+    page = _rendered_index.get(key)
+    if page is None:
+        text = index_html_path.read_text(encoding="utf-8")
+        if slug is None:
+            base = _MAIN_PREFIX
+        else:
+            base = f"/r/{slug}"
+            text = text.replace(f'"{_MAIN_PREFIX}/', f'"{base}/')
+            if brand is not None:
+                text = _brand_html(text, base, brand)
+        scripts = f"<script>window.__APP_BASE__={_script_json(base)}</script>"
+        if brand is not None:
+            scripts += f"<script>window.__BRAND__={_script_json(brand)}</script>"
+        head = _HEAD_OPEN_RE.search(text)
+        page = text[: head.end()] + scripts + text[head.end():] if head else scripts + text
+        if len(_rendered_index) >= _RENDERED_MAX:
+            _rendered_index.clear()
+        _rendered_index[key] = page
+    return page
+
+
+def _not_found() -> JSONResponse:
+    return JSONResponse({"detail": "Not Found"}, status_code=404)
+
+
 @app.get(f"/{config.URLPATH}")
 @app.get(f"/{config.URLPATH}/{{path_name:path}}")
-async def serve_frontend(path_name: str = ""):
+async def serve_frontend(request: Request, path_name: str = ""):
+    slug = getattr(request.state, "reseller_slug", None)
     public_file = _public_files.get(path_name)
     if public_file is not None and public_file.is_file():
+        if slug is not None and public_file.suffix == ".webmanifest":
+            # An installed app is named after the reseller, not after MIT.
+            brand = await run_in_threadpool(reseller.branding_for_slug, slug)
+            if brand is None:
+                return _not_found()
+            try:
+                manifest = json.loads(public_file.read_text(encoding="utf-8"))
+                manifest["name"] = manifest["short_name"] = brand["brand_name"]
+                return Response(
+                    json.dumps(manifest, ensure_ascii=False),
+                    media_type=_PUBLIC_MEDIA_TYPES[".webmanifest"],
+                )
+            except (OSError, ValueError, TypeError):
+                pass  # an unreadable manifest is served as it is, below
         return FileResponse(
             public_file,
             media_type=_PUBLIC_MEDIA_TYPES.get(public_file.suffix),
         )
     if index_html_path.exists():
-        return FileResponse(index_html_path, headers=_NO_CACHE)
+        brand = None
+        if slug is not None:
+            brand = await run_in_threadpool(reseller.branding_for_slug, slug)
+            if brand is None:  # revoked between the middleware's check and now
+                return _not_found()
+        page = _render_index(slug, brand)
+        if page is not None:
+            return HTMLResponse(page, headers=_NO_CACHE)
     return {"error": "Frontend build not found"}
 
 

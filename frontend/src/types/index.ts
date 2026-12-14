@@ -302,6 +302,8 @@ export interface ResponseModel<T = any> {
 export interface LoginResponse {
     access_token: string
     token_type: string
+    /** Only for a reseller's own login: their look, so the panel opens already branded. */
+    branding?: unknown
 }
 
 export interface SystemInfo {
@@ -985,8 +987,10 @@ export interface ResellerMember {
 export interface ResellerSettings {
     brand_name: string
     theme: string
-    bf_enabled: boolean
-    bf_ends_at: string | null
+    /** Whether members get the main panel's occasions (themes and discounts). */
+    inherit_occasions: boolean
+    /** The main panel's occasion right now, whether or not this reseller follows it. */
+    main_occasion?: { active: boolean; ends_at: string | null }
     card_number: string | null
     card_holder: string | null
     min_gb: number | null

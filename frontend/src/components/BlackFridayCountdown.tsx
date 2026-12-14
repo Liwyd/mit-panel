@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useBlackFriday } from '@/lib/black-friday'
+import { PATH_SLUG } from '@/lib/base'
 import { useBrand } from '@/lib/brand'
 
 /*
@@ -152,9 +153,10 @@ const PRINT = printFor('MIT VPN')
 
 export function BlackFridayCountdown() {
     const { active, endsAt } = useBlackFriday()
-    // A reseller's members see their reseller's occasion, under their reseller's name.
+    // A reseller's members see their reseller's occasion, under their reseller's name
+    // (and so does anyone on a reseller's own address, whoever they are).
     const { member, branding } = useBrand()
-    const print = member && branding ? printFor(branding.brand_name.toUpperCase()) : PRINT
+    const print = (member || PATH_SLUG !== null) && branding ? printFor(branding.brand_name.toUpperCase()) : PRINT
     const now = useNow(active)
     const [intro] = useState(() => !introSeen())
 

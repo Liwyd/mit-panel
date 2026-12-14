@@ -1,4 +1,5 @@
 import { getApiClient } from './api-client'
+import { API_PREFIX } from './base'
 import { v4 as uuidv4 } from 'uuid'
 import {
     LoginResponse,
@@ -527,8 +528,7 @@ export interface BrandingInfo {
 }
 
 export function getLogoUrl(bust = false): string {
-    const prefix = import.meta.env.VITE_URL_PREFIX || 'dashboard'
-    const base = `/${prefix}/dashboard/logo`
+    const base = `/${API_PREFIX}/dashboard/logo`
     return bust ? `${base}?t=${Date.now()}` : base
 }
 
@@ -1271,7 +1271,7 @@ export const resellerAPI = {
 
     /** Only the keys given are changed. */
     saveSettings: async (
-        patch: Partial<ResellerSettings>
+        patch: Partial<Omit<ResellerSettings, 'main_occasion'>>
     ): Promise<{ settings: ResellerSettings; branding: Branding }> => {
         const response = await api.put<ResponseModel<{ settings: ResellerSettings; branding: Branding }>>(
             `/reseller/settings`,

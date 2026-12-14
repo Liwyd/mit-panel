@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { settingsAPI, type BrandingInfo } from '@/lib/api'
 import { scopedOccasion, subscribeBrand, type Occasion } from '@/lib/brand'
+import { PATH_SLUG } from '@/lib/base'
 
 /**
  * The temporary Black Friday theme. The superadmin switches it on in Settings
@@ -11,8 +12,11 @@ import { scopedOccasion, subscribeBrand, type Occasion } from '@/lib/brand'
  * before React mounts. Without it every load would flash light first.
  *
  * A reseller's world has an occasion of its own (lib/brand.ts): a member of a
- * reseller, or a visitor of a reseller's login link, sees THAT switch and never
- * MIT's. While such a scope is on, what the global endpoint says is ignored.
+ * reseller, or a visitor of a reseller's login link, sees THAT one and never
+ * MIT's (it is MIT's own only when the reseller opted in). While such a scope
+ * is on, what the global endpoint says is ignored. On a reseller's address
+ * (/r/<slug>/) nothing is remembered in or read from the browser for the
+ * occasion: the page already carries it, and the saved one is MIT's.
  */
 
 export interface BlackFriday {
@@ -30,6 +34,7 @@ let expiry = 0
 const listeners = new Set<(state: BlackFriday) => void>()
 
 function readCached(): BlackFriday {
+    if (PATH_SLUG) return OFF
     try {
         const until = Number(localStorage.getItem(STORAGE_KEY))
         if (until && until > Date.now()) return { active: true, endsAt: new Date(until) }
@@ -40,6 +45,7 @@ function readCached(): BlackFriday {
 }
 
 function remember(state: BlackFriday) {
+    if (PATH_SLUG) return
     try {
         if (state.active && state.endsAt) localStorage.setItem(STORAGE_KEY, String(state.endsAt.getTime()))
         else localStorage.removeItem(STORAGE_KEY)

@@ -10,7 +10,6 @@ id forged out of another reseller's world is simply "not found".
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.filters import CommandStart
@@ -25,12 +24,11 @@ from backend.bot.reseller_bots.common import (
 )
 from backend.bot.reseller_bots.keyboards import MENU_TEXTS, SETTING_KEYS
 from backend.bot.reseller_bots.middleware import HasRole
-from backend.bot.reseller_bots.states import AddCode, EditSetting, GrantGb, Occasion
+from backend.bot.reseller_bots.states import AddCode, EditSetting, GrantGb
 from backend.bot.units import bytes_to_gb
 
 logger = logging.getLogger(__name__)
 
-MAX_OCCASION_DAYS = 365
 # A value typed into a setting prompt that clears the setting.
 CLEAR_WORDS = {"-", "—", "پاک"}
 
@@ -51,10 +49,10 @@ def settings_text(row: dict) -> str:
 
 
 def occasion_text(row: dict) -> str:
-    state = rs.branding_of(row)["bf"]
-    if state["enabled"]:
-        return texts.RB_OCCASION_ON.format(ends=esc(str(state["ends_at"] or "")[:16].replace("T", " ")))
-    return texts.RB_OCCASION_OFF
+    on = bool(row.get("inherit_occasions"))
+    return texts.RB_OCCASION_TEXT.format(
+        state=texts.RB_OCCASION_STATE_ON if on else texts.RB_OCCASION_STATE_OFF
+    )
 
 
 def member_text(member: dict) -> str:
@@ -454,62 +452,26 @@ def build(guard: Guard) -> Router:
     @router.message(F.text == texts.BTN_RB_OCCASION)
     async def occasion_screen(message: Message, state: FSMContext, reseller: dict) -> None:
         await state.clear()
-        enabled = rs.branding_of(reseller)["bf"]["enabled"]
-        await message.answer(occasion_text(reseller), reply_markup=keyboards.occasion_kb(enabled))
-
-    async def show_occasion(call: CallbackQuery, row: dict) -> None:
-        fresh = rs.get_active(row["admin_id"]) or row
-        await edit_quietly(
-            _chat(call), occasion_text(fresh),
-            reply_markup=keyboards.occasion_kb(rs.branding_of(fresh)["bf"]["enabled"]),
+        await message.answer(
+            occasion_text(reseller), reply_markup=keyboards.occasion_kb(bool(reseller.get("inherit_occasions")))
         )
 
     @router.callback_query(F.data == "rbo_t")
     async def occasion_toggle(call: CallbackQuery, state: FSMContext, reseller: dict) -> None:
-        current = rs.branding_of(reseller)["bf"]
-        if current["enabled"]:
-            patch = {"bf_enabled": False}
-        elif current["ends_at"] and datetime.fromisoformat(current["ends_at"]) > datetime.now(timezone.utc):
-            patch = {"bf_enabled": True}
-        else:
-            # Nothing to switch back on: it needs a new end first.
-            await call.answer()
-            await ask_days(call, state)
-            return
+        # Always from the stored row, not from the screen the tap came from: a
+        # second tap on a stale message must not flip it back by accident.
+        current = rs.get_active(reseller["admin_id"]) or reseller
         try:
-            rs.update_settings(reseller["admin_id"], patch)
+            rs.update_settings(reseller["admin_id"], {"inherit_occasions": not current.get("inherit_occasions")})
         except ResellerError as exc:
             await call.answer(failure_text(exc)[:190], show_alert=True)
             return
         await call.answer(texts.RB_DONE)
-        await show_occasion(call, reseller)
-
-    async def ask_days(call: CallbackQuery, state: FSMContext) -> None:
-        if _chat(call) is None:
-            return
-        await state.set_state(Occasion.days)
-        await _chat(call).answer(texts.RB_ASK_OCCASION_DAYS.format(max=MAX_OCCASION_DAYS), reply_markup=keyboards.cancel_kb())
-
-    @router.callback_query(F.data == "rbo_d")
-    async def occasion_days(call: CallbackQuery, state: FSMContext) -> None:
-        await call.answer()
-        await ask_days(call, state)
-
-    @router.message(Occasion.days, F.text, ~F.text.in_(MENU_TEXTS))
-    async def occasion_days_value(message: Message, state: FSMContext, reseller: dict) -> None:
-        number = topups.parse_number(message.text)
-        if number is None or number != int(number) or not 1 <= number <= MAX_OCCASION_DAYS:
-            await message.answer(texts.RB_OCCASION_DAYS_INVALID.format(max=MAX_OCCASION_DAYS))
-            return
-        ends = datetime.now(timezone.utc) + timedelta(days=int(number))
-        try:
-            rs.update_settings(reseller["admin_id"], {"bf_ends_at": ends.isoformat(), "bf_enabled": True})
-        except ResellerError as exc:
-            await message.answer(failure_text(exc))
-            return
-        await state.clear()
-        fresh = rs.get_active(reseller["admin_id"]) or reseller
-        await message.answer(occasion_text(fresh), reply_markup=menu())
+        fresh = rs.get_active(reseller["admin_id"]) or current
+        await edit_quietly(
+            _chat(call), occasion_text(fresh),
+            reply_markup=keyboards.occasion_kb(bool(fresh.get("inherit_occasions"))),
+        )
 
     # ---------------------------------------------------------------- «🤖 درخواست‌های ربات»
 

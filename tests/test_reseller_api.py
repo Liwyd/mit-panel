@@ -76,7 +76,9 @@ def test_me_has_the_profile_and_never_the_bot_token(client, rs):
     data = body["data"]
     assert data["bot"] == {"enabled": True, "username": "tokeny_bot"}
     assert data["panels"] == ["p1"] and data["reseller"]["slug"] == "tokeny"
-    assert data["login_links"] and all("/login?b=tokeny" in link for link in data["login_links"])
+    # A reseller's link is their own /r/<slug>/ address and never shows the panel's URL path.
+    assert data["login_links"] and all(link.endswith("/r/tokeny/login") for link in data["login_links"])
+    assert not any(f"/{config.URLPATH}/" in link for link in data["login_links"])
     assert "SECRET-TOKEN" not in client.get(f"{P}/reseller/me", headers=auth("tokeny")).text
     listing = client.get(f"{P}/superadmin/resellers", headers=auth("root", "superadmin"))
     assert "SECRET-TOKEN" not in listing.text and listing.json()["data"][0]["has_token"] is True
@@ -132,8 +134,9 @@ def test_grant_lock_unlock_enable_disable_on_an_own_member(client, tier):
     assert tier["env"].one("SELECT traffic FROM admins WHERE id = ?", (member,))["traffic"] == 25 * GB
     assert client.post(f"{P}/reseller/members/{member}/lock", headers=headers).status_code == 200
     assert client.post(f"{P}/reseller/members/{member}/lock", headers=headers).status_code == 409
-    # A locked member's own login is refused with the reseller's reason.
-    locked = client.get(f"{P}/dashboard/", headers=auth("mine"))
+    # A locked member's own login is refused with the reseller's reason (members
+    # use their reseller's own address, /r/<slug>/).
+    locked = client.get("/r/boss/dashboard/", headers=auth("mine"))
     assert locked.status_code == 401 and "reseller" in locked.json()["detail"].lower()
     assert client.post(f"{P}/reseller/members/{member}/unlock", headers=headers).status_code == 200
     assert client.post(f"{P}/reseller/members/{member}/disable", headers=headers).status_code == 200
@@ -384,7 +387,7 @@ def test_a_plain_admin_stays_untouched_even_while_resellers_exist(dashboard, tie
 
 def test_a_member_gets_no_news_and_the_resellers_branding(dashboard, tier):
     dashboard.put(f"{P}/reseller/settings", json={"brand_name": "Acme", "theme": "green"}, headers=auth("boss"))
-    body = dashboard.get(f"{PUBLIC}/", headers=auth("mine")).json()["data"]
+    body = dashboard.get("/r/boss/dashboard/", headers=auth("mine")).json()["data"]
     assert body["news"] == [] and "reseller" not in body
     assert body["branding"]["brand_name"] == "Acme" and body["branding"]["theme"] == "green"
     assert set(body) - PLAIN_KEYS == {"branding"}
@@ -406,7 +409,7 @@ def test_banners_are_404_for_members_only(dashboard, tier, tmp_path, monkeypatch
     banners.save_banner(1, png())
     assert dashboard.get(f"{PUBLIC}/banner/1", headers=auth("plain")).status_code == 200
     assert dashboard.get(f"{PUBLIC}/banner/1", headers=auth("boss")).status_code == 200
-    assert dashboard.get(f"{PUBLIC}/banner/1", headers=auth("mine")).status_code == 404
+    assert dashboard.get("/r/boss/dashboard/banner/1", headers=auth("mine")).status_code == 404
     import asyncio
 
     asyncio.run(reseller.detach(tier["boss"], tier["mine"]))

@@ -734,19 +734,18 @@ def test_an_unknown_setting_key_is_ignored(world):
     assert reseller.get_active(world["rita"])["bot_token"] == TOKEN
 
 
-def test_owner_turns_the_occasion_on_with_a_length_and_off(world):
+def test_owner_switches_the_inherited_occasions_on_and_off(world):
     bot = harness(world)
     run(bot.send(OWNER, texts.BTN_RB_OCCASION))
-    assert "خاموش" in bot.said(OWNER)[0]
-    run(bot.tap(OWNER, "rbo_t"))  # nothing to resume: asks for a length
-    run(bot.send(OWNER, "0"))
-    run(bot.send(OWNER, "30"))
-    state = reseller.branding_of(reseller.get_active(world["rita"]))["bf"]
-    assert state["enabled"] is True
+    first = bot.said(OWNER)[0]
+    assert "آیا می‌خواهید مناسبت‌های تخفیفی روی پنل شما هم اعمال شود؟" in first and "خاموش" in first
+    assert reseller.get_settings(world["rita"])["inherit_occasions"] is False
     run(bot.tap(OWNER, "rbo_t"))
-    assert reseller.branding_of(reseller.get_active(world["rita"]))["bf"]["enabled"] is False
-    run(bot.tap(OWNER, "rbo_t"))  # the end is still ahead: simply back on
-    assert reseller.branding_of(reseller.get_active(world["rita"]))["bf"]["enabled"] is True
+    assert reseller.get_settings(world["rita"])["inherit_occasions"] is True
+    run(bot.tap(OWNER, "rbo_t"))
+    assert reseller.get_settings(world["rita"])["inherit_occasions"] is False
+    # the old per-reseller length flow is gone: the one button is the switch
+    assert {data for _, data in bot.buttons(OWNER)} == {"rbo_t"}
 
 
 # ------------------------------------------------------------------ one bot's trouble stays its own
