@@ -87,6 +87,24 @@ do_install() {
     mkdir -p "$DATA"
     ok "Repository cloned."
 
+    configure_new
+
+    echo ""
+    separator
+    c "$BOLD" "  Pulling & Starting"
+    separator
+    inf "Pulling latest image from Docker Hub..."
+    docker compose pull >/dev/null 2>&1
+    ok "Image pulled."
+    inf "Starting container..."
+    docker compose up -d >/dev/null 2>&1
+    ok "Container started."
+
+    install_cli
+    show_done "$PORT" "$URLPATH"
+}
+
+configure_new() {
     echo ""
     separator
     c "$BOLD" "  Configuration"
@@ -124,20 +142,100 @@ do_install() {
         inf "Bot skipped. You can configure it later by editing .env"
     fi
 
-    echo ""
-    separator
-    c "$BOLD" "  Pulling & Starting"
-    separator
-    inf "Pulling latest image from Docker Hub..."
-    docker compose pull >/dev/null 2>&1
-    ok "Image pulled."
-    inf "Starting container..."
-    docker compose up -d >/dev/null 2>&1
-    ok "Container started."
-
-    install_cli
-    show_done "$PORT" "$URLPATH"
 }
+
+# Import is restricted to a new installation. Archive-supplied host commands,
+# Compose files and renewal hooks are retained for review and never executed.
+do_import() (
+    set -e
+    umask 077
+    if installed || [ -e "$INSTALL_DIR" ]; then
+        er "Import requires a fresh installation directory."
+        exit 1
+    fi
+    read -r -p "  Backup file (.age, .zip or .db): " archive </dev/tty
+    archive=$(realpath -e -- "$archive")
+    [ -f "$archive" ] || { er "Backup file not found."; exit 1; }
+    case "${archive##*.}" in
+        age|zip|db) ;;
+        *) er "Unsupported backup extension."; exit 1 ;;
+    esac
+    read -r -p "  Do you trust the source of this backup? [y/N]: " trusted </dev/tty
+    [[ "$trusted" =~ ^[yY]$ ]] || exit 1
+    command -v python3 >/dev/null || { er "Python 3 is required."; exit 1; }
+    command -v git >/dev/null || { er "Git is required."; exit 1; }
+    ensure_docker
+    temporary=$(mktemp -d /opt/.mit-panel-import.XXXXXXXX)
+    trap 'rm -rf -- "$temporary"' EXIT
+    git clone --quiet "https://github.com/liwyd/mit-panel.git" "$temporary/repo"
+    mkdir -m 700 "$temporary/stage"
+    if [[ "${archive##*.}" == age ]]; then
+        # Docker bind mount syntax uses commas as separators.
+        [[ "$archive" != *,* ]] || { er "Backup path cannot contain commas."; exit 1; }
+        read -r -s -p "  Backup passphrase: " passphrase </dev/tty
+        echo ""
+        [ -n "$passphrase" ] || { er "Passphrase is required."; exit 1; }
+        printf '%s' "$passphrase" > "$temporary/passphrase"
+        unset passphrase
+        docker pull liwyd/mit-panel:latest >/dev/null
+        docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --mount "type=bind,src=$temporary/repo,dst=/repo,readonly" \
+            --mount "type=bind,src=$archive,dst=/input/archive,readonly" \
+            --mount "type=bind,src=$temporary/passphrase,dst=/input/passphrase,readonly" \
+            --mount "type=bind,src=$temporary/stage,dst=/stage" \
+            --entrypoint /app/.venv/bin/python liwyd/mit-panel:latest \
+            /repo/scripts/recovery_install.py decrypt /input/archive /input/passphrase /stage/extracted
+        [ -f "$temporary/stage/extracted/panel/.env" ] || { er "Full recovery is missing .env."; exit 1; }
+    else
+        python3 "$temporary/repo/scripts/recovery_install.py" database "$archive" "$temporary/stage/extracted"
+    fi
+    python3 "$temporary/repo/scripts/recovery_install.py" prepare "$temporary/stage/extracted" "$temporary/repo"
+    cd "$temporary/repo"
+    if [ ! -f .env ]; then
+        configure_new
+    fi
+    if [[ "${archive##*.}" == age ]]; then
+        read -r -p "  Enable scheduled encrypted backups with this passphrase? [y/N]: " enable_backup </dev/tty
+        if [[ "$enable_backup" =~ ^[yY]$ ]]; then
+            python3 scripts/recovery_install.py schedule "$temporary/repo" enabled
+            install -m 600 "$temporary/passphrase" "$temporary/repo/recovery.passphrase"
+            cat > "$temporary/repo/docker-compose.override.yml" <<'COMPOSE'
+services:
+  mit-panel:
+    volumes:
+      - ./recovery.passphrase:/run/mit-panel-backup-secret:ro
+COMPOSE
+        else
+            python3 scripts/recovery_install.py schedule "$temporary/repo" disabled
+        fi
+        rm -f -- "$temporary/passphrase"
+    fi
+    docker compose config --quiet
+    docker compose pull >/dev/null
+    echo "  Backup validated. Application settings and data are ready."
+    read -r -p "  Install the restored panel? [y/N]: " proceed </dev/tty
+    [[ "$proceed" =~ ^[yY]$ ]] || exit 1
+    [ ! -e "$INSTALL_DIR" ] || { er "Installation directory already exists."; exit 1; }
+    python3 scripts/recovery_install.py install-tls "$temporary/repo" /opt/ssl
+    mv -T -- "$temporary/repo" "$INSTALL_DIR"
+    cd "$INSTALL_DIR"
+    install_cli
+    ok "Panel restored."
+    if [ -d "$INSTALL_DIR/recovery-review" ]; then
+        wn "Host configuration is in $INSTALL_DIR/recovery-review for review."
+        wn "Review Nginx and certificate renewal settings before enabling them."
+    fi
+    wn "Starting the panel can activate bots and scheduled jobs."
+    read -r -p "  Is the old panel stopped and are you ready to start this one? [y/N]: " start_panel </dev/tty
+    if [[ "$start_panel" =~ ^[yY]$ ]]; then
+        # Preserve the installed directory if startup fails.
+        docker compose up -d
+        ok "Panel started."
+    else
+        inf "Panel remains stopped. Run mit-panel start when ready."
+    fi
+)
 
 show_done() {
     local IP=$(get_ip)
@@ -216,12 +314,11 @@ case "${1:-}" in
         ;;
     update)
         echo "Pulling latest source code..."
-        git pull
-        echo "Stopping container..."
-        docker compose down 2>/dev/null || true
+        git pull --ff-only
+        docker compose config --quiet
         echo "Pulling latest image..."
-        docker compose pull
-        docker compose up -d
+        docker compose pull mit-panel
+        docker compose up -d --no-deps --pull never mit-panel
         echo "Update complete."
         ;;
     logs)
@@ -347,48 +444,16 @@ action_update() {
     echo ""
     header "Updating MIT Panel"
     inf "Pulling latest source code..."
-    if [ -d .git ]; then
-        git pull --quiet 2>/dev/null || {
-            er "git pull failed, re-cloning..."
-            cd /
-            rm -rf "$SRC"
-            git clone --quiet "https://github.com/liwyd/mit-panel.git" "$SRC"
-            cd "$SRC"
-        }
-    else
-        cd /
-        rm -rf "$SRC"
-        git clone --quiet "https://github.com/liwyd/mit-panel.git" "$SRC"
-        cd "$SRC"
-    fi
+    [ -d .git ] || { er "Git checkout required. Preserve your existing installation."; return 1; }
+    git pull --ff-only --quiet
     ok "Source code updated."
-
-    # Ensure new bot env vars exist for upgrades from older versions
-    if [ -f "$SRC/.env" ]; then
-        if ! grep -q "^BOT_TOKEN=" "$SRC/.env" && ! grep -q "^# BOT_TOKEN=" "$SRC/.env"; then
-            cat >> "$SRC/.env" << 'ENVEOF'
-
-### Telegram Top-up Bot (optional — leave BOT_TOKEN empty to disable)
-# BOT_TOKEN=
-# BOT_SUPERADMIN_IDS=
-# BOT_MEDIA_DIR=data/bot_media
-# BOT_MIN_GB=200
-# BOT_MAX_GB=10000
-ENVEOF
-            ok "New bot settings added to .env (commented out)."
-        fi
-    fi
-
-    inf "Stopping container..."
-    docker compose down >/dev/null 2>&1 || true
-    ok "Container stopped."
-
+    docker compose config --quiet
     inf "Pulling latest image..."
-    docker compose pull >/dev/null 2>&1
+    docker compose pull mit-panel
     ok "Image pulled."
 
     inf "Starting container..."
-    docker compose up -d >/dev/null 2>&1
+    docker compose up -d --no-deps --pull never mit-panel
     ok "Container started."
 
     # Self-update the CLI script from the freshly pulled repo
@@ -569,6 +634,7 @@ menu_fresh() {
         inf "MIT Panel is not installed yet."
         echo ""
         echo "  1.  Install"
+        echo "  2.  Install from backup"
         echo ""
         c "$DIM" "  0.  Exit"
         echo ""
@@ -576,6 +642,7 @@ menu_fresh() {
         c=${c:-0}
         case "$c" in
             1) do_install ;;
+            2) do_import ;;
             0) exit 0 ;;
         esac
     fi

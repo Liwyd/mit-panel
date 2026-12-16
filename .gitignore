@@ -1,5 +1,8 @@
 .codegpt
 .env
+/recovery.passphrase
+/recovery-review/
+/docker-compose.override.yml
 .venv
 __pycache__/
 *.pyc
