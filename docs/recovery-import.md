@@ -1,11 +1,11 @@
 # Fresh installation from a backup
 
 Run the normal installer on a new server and choose **Install from backup**.
-Provide the path to the encrypted `.age` recovery archive and its passphrase.
+Provide the path to the encrypted `.gpg` recovery archive and its passphrase.
 Keep the passphrase in a separate secure location so it remains available if
 the original server is lost.
 
-The installer decrypts and checks the archive in an isolated container. It
+The installer checks for GnuPG and decrypts the archive in an isolated container. It
 validates the SQLite database, restores the panel environment and data into a
 fresh checkout, and installs matching TLS pairs under `/opt/ssl` when that
 directory does not already contain conflicting files. The installer refuses to
@@ -60,7 +60,7 @@ contains private keys. The exporter collects the MIT Panel site file
 reviewed panel-specific export.
 
 The most recent encrypted recovery archive stays in
-`data/.recovery-backups/latest.age`, including when Telegram rejects it or
+`data/.recovery-backups/latest.gpg`, including when Telegram rejects it or
 the archive exceeds the upload limit. Status is displayed in panel
 settings. For independent recovery when Telegram is unavailable, copy
 the encrypted archive to a separately managed off-host destination.

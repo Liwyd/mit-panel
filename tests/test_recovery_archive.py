@@ -3,11 +3,10 @@ import sqlite3
 import zipfile
 
 import pytest
-from pyrage import passphrase
-
 from backend.utils.recovery_archive import (
     DATABASE_NAME,
     MANIFEST_NAME,
+    _gpg_transform,
     allowed_member,
     create_recovery_archive,
     extract_recovery_archive,
@@ -72,8 +71,8 @@ def test_reject_malicious_archive_before_publishing(tmp_path):
     with zipfile.ZipFile(payload, "w") as archive:
         archive.writestr(MANIFEST_NAME, json.dumps({"format": 1, "files": {}}))
         archive.writestr("../escape", "bad")
-    encrypted = tmp_path / "unsafe.age"
-    encrypted.write_bytes(passphrase.encrypt(payload.read_bytes(), PASSWORD))
+    encrypted = tmp_path / "unsafe.gpg"
+    _gpg_transform(payload, encrypted, PASSWORD, decrypt=False)
     with pytest.raises(ValueError, match="Unsupported recovery file path"):
         extract_recovery_archive(encrypted, PASSWORD, tmp_path / "restore")
     assert not (tmp_path / "restore").exists()
@@ -96,3 +95,21 @@ def test_create_rejects_symlink_and_short_password(tmp_path):
         assert not output.exists()
     finally:
         connection.close()
+
+
+def test_rejects_modified_encrypted_payload(tmp_path):
+    source = tmp_path / "source"
+    source.write_bytes(b"private recovery data" * 2000)
+    encrypted = tmp_path / "encrypted.gpg"
+    _gpg_transform(source, encrypted, PASSWORD, decrypt=False)
+    data = bytearray(encrypted.read_bytes())
+    data[-10] ^= 1
+    encrypted.write_bytes(data)
+    with pytest.raises(ValueError, match="decryption failed"):
+        _gpg_transform(encrypted, tmp_path / "decrypted", PASSWORD, decrypt=True)
+
+
+@pytest.mark.parametrize("password", ["long password\nextra", "long password\0extra"])
+def test_rejects_unsafe_passphrase(password, tmp_path):
+    with pytest.raises(ValueError, match="passphrase"):
+        _gpg_transform(tmp_path / "source", tmp_path / "target", password, decrypt=False)

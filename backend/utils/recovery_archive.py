@@ -1,6 +1,6 @@
 """Encrypted, portable panel recovery archives.
 
-Archives use the age passphrase format. Keep the passphrase separately from
+Archives use OpenPGP symmetric encryption. Keep the passphrase separately from
 the archive so it remains available after a server loss.
 """
 
@@ -12,13 +12,12 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import zipfile
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-
-from pyrage import passphrase
 
 DATABASE_NAME = "panel/data/mitpanel.db"
 MANIFEST_NAME = "manifest.json"
@@ -46,6 +45,62 @@ _PANEL_FILES = {
 _CERT_FILES = {"fullchain.pem", "privkey.pem"}
 _DOMAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
 _LE_DIRS = {"accounts", "archive", "live", "renewal", "renewal-hooks"}
+
+
+def _validate_password(password: str) -> bytes:
+    if not isinstance(password, str) or len(password) < 12 or any(c in password for c in "\r\n\0"):
+        raise ValueError("Recovery passphrase must contain at least 12 characters without line breaks")
+    encoded = password.encode("utf-8")
+    if len(encoded) > 1024:
+        raise ValueError("Recovery passphrase is too long")
+    return encoded + b"\n"
+
+
+def _gpg_transform(source: Path, target: Path, password: str, *, decrypt: bool) -> None:
+    """Stream through GnuPG with an isolated keyring and require integrity protection."""
+    secret = _validate_password(password)
+    with tempfile.TemporaryDirectory(prefix="mit-gpg-") as directory:
+        home = Path(directory) / "home"
+        home.mkdir(mode=0o700)
+        command = [
+            "gpg", "--no-options", "--homedir", str(home), "--no-tty", "--batch",
+            "--yes", "--no-symkey-cache", "--pinentry-mode", "loopback",
+            "--passphrase-fd", "0", "--status-fd", "1",
+        ]
+        if decrypt:
+            command += ["--max-output", str(MAX_ENCRYPTED_BYTES), "--decrypt"]
+        else:
+            command += [
+                "--s2k-mode", "3", "--s2k-digest-algo", "SHA256",
+                "--s2k-cipher-algo", "AES256", "--s2k-count", "65011712",
+                "--cipher-algo", "AES256", "--compress-algo", "none",
+                "--force-mdc", "--set-filename", "", "--symmetric",
+            ]
+        command += ["--output", str(target.resolve()), "--", str(source.resolve())]
+        try:
+            result = subprocess.run(
+                command, input=secret, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=180, check=False,
+            )
+            statuses = result.stdout.splitlines()
+            if result.returncode != 0:
+                raise ValueError("Recovery archive decryption failed" if decrypt else "Recovery encryption failed")
+            if decrypt:
+                if b"[GNUPG:] GOODMDC" not in statuses or b"[GNUPG:] DECRYPTION_OKAY" not in statuses:
+                    raise ValueError("Recovery archive failed integrity verification")
+                if not any(line.startswith(b"[GNUPG:] DECRYPTION_INFO 2 9 ") for line in statuses):
+                    raise ValueError("Recovery archive uses an unsupported cipher")
+            elif b"[GNUPG:] END_ENCRYPTION" not in statuses:
+                raise ValueError("Recovery encryption did not complete")
+        finally:
+            # GnuPG may start an agent for loopback passphrase handling.
+            try:
+                subprocess.run(
+                    ["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 def allowed_member(name: str) -> bool:
@@ -104,6 +159,7 @@ def _copy_and_hash(source, destination, limit: int) -> dict:
 def _database_schema(path: Path):
     uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("Recovery database failed integrity validation")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -124,8 +180,7 @@ def create_recovery_archive(
     """Create an encrypted archive atomically. Caller supplies approved regular files."""
     from backend.utils.backup import create_consistent_sqlite_backup
 
-    if not isinstance(password, str) or len(password) < 12:
-        raise ValueError("Recovery passphrase must contain at least 12 characters")
+    _validate_password(password)
     output = Path(output_path)
     if len(files) + 1 > MAX_FILES:
         raise ValueError("Too many recovery files")
@@ -167,8 +222,9 @@ def create_recovery_archive(
                 raise ValueError("Compressed recovery archive exceeds the encryption size limit")
             fd, temporary = tempfile.mkstemp(prefix=".mit-recovery-", dir=output.parent)
             try:
-                with os.fdopen(fd, "wb") as encrypted:
-                    encrypted.write(passphrase.encrypt(archive.read_bytes(), password))
+                os.close(fd)
+                _gpg_transform(archive, Path(temporary), password, decrypt=False)
+                with open(temporary, "rb") as encrypted:
                     encrypted.flush()
                     os.fsync(encrypted.fileno())
                 if os.stat(temporary).st_size > MAX_ENCRYPTED_BYTES:
@@ -189,8 +245,7 @@ def extract_recovery_archive(
     """Decrypt and validate into an empty staging directory. No live files are replaced."""
     archive_path = Path(archive_path)
     destination = Path(destination)
-    if not isinstance(password, str) or len(password) < 12:
-        raise ValueError("Recovery passphrase must contain at least 12 characters")
+    _validate_password(password)
     if archive_path.stat().st_size > MAX_ENCRYPTED_BYTES:
         raise ValueError("Encrypted recovery archive exceeds the size limit")
     if destination.is_symlink() or (destination.exists() and (
@@ -201,8 +256,8 @@ def extract_recovery_archive(
     with tempfile.TemporaryDirectory(prefix=".mit-recovery-", dir=destination.parent) as directory:
         staging = Path(directory)
         archive = staging / "recovery.zip"
-        # Authenticate the complete age payload before opening the ZIP.
-        archive.write_bytes(passphrase.decrypt(archive_path.read_bytes(), password))
+        # Authenticate the complete OpenPGP payload before opening the ZIP.
+        _gpg_transform(archive_path, archive, password, decrypt=True)
         if archive.stat().st_size > MAX_ARCHIVE_BYTES:
             raise ValueError("Decrypted recovery archive exceeds the size limit")
         tree = staging / "tree"

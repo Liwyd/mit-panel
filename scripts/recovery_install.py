@@ -20,7 +20,7 @@ MAX_DATABASE = 2 * 1024**3
 DATA_NAMES = {
     "settings.json", "topup_config.json", "logo", "bot_media", "banners",
     "reseller_logos", "mit-autopay.apk", "mit-autopay.json",
-    "mitseller-provision.crt",
+    "mitseller-provision.crt", "emoji-packs.json", "shared-admin-ids.json",
     "emoji-packs.json", "shared-admin-ids.json",
 }
 ENV_NAMES = {
@@ -261,6 +261,8 @@ def configure_scheduled_backups(repository: Path, enabled: bool) -> None:
 def main() -> None:
     command, *args = sys.argv[1:]
     if command == "decrypt" and len(args) == 3:
+        if not shutil.which("gpg"):
+            raise ValueError("GnuPG is required in the panel image to import recovery backups")
         # Loading the package normally initializes the application and opens
         # its logs. Recovery must work in a read-only, isolated container.
         import importlib.util

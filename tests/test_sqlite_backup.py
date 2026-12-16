@@ -164,12 +164,12 @@ def test_sender_requires_passphrase_and_does_not_upload_raw_db(tmp_path, monkeyp
     result = asyncio.run(telegram.send_backup_to_telegram(settings))
     assert not result[0]
     assert "passphrase" in result[1]
-    assert not (telegram._backup_dir() / "latest.age").exists()
+    assert not (telegram._backup_dir() / "latest.gpg").exists()
 
 
 def test_sender_preserves_encrypted_fallback_on_upload_failure(tmp_path, monkeypatch):
     settings = recovery_fixture(tmp_path, monkeypatch)
-    encrypted = b"age-encryption.org/v1\nexample"
+    encrypted = b"verified encrypted example"
     monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(encrypted))
 
     class FailingClient:
@@ -189,7 +189,7 @@ def test_sender_preserves_encrypted_fallback_on_upload_failure(tmp_path, monkeyp
     result = asyncio.run(telegram.send_backup_to_telegram(settings))
     assert not result[0]
     assert "saved on this server" in result[1]
-    assert (telegram._backup_dir() / "latest.age").read_bytes() == encrypted
+    assert (telegram._backup_dir() / "latest.gpg").read_bytes() == encrypted
     assert telegram.backup_status()["last_created_at"]
     assert not telegram.backup_status().get("last_sent_at")
 

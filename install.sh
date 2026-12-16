@@ -153,11 +153,11 @@ do_import() (
         er "Import requires a fresh installation directory."
         exit 1
     fi
-    read -r -p "  Backup file (.age, .zip or .db): " archive </dev/tty
+    read -r -p "  Backup file (.gpg, .zip or .db): " archive </dev/tty
     archive=$(realpath -e -- "$archive")
     [ -f "$archive" ] || { er "Backup file not found."; exit 1; }
     case "${archive##*.}" in
-        age|zip|db) ;;
+        gpg|zip|db) ;;
         *) er "Unsupported backup extension."; exit 1 ;;
     esac
     read -r -p "  Do you trust the source of this backup? [y/N]: " trusted </dev/tty
@@ -169,7 +169,7 @@ do_import() (
     trap 'rm -rf -- "$temporary"' EXIT
     git clone --quiet "https://github.com/liwyd/mit-panel.git" "$temporary/repo"
     mkdir -m 700 "$temporary/stage"
-    if [[ "${archive##*.}" == age ]]; then
+    if [[ "${archive##*.}" == gpg ]]; then
         # Docker bind mount syntax uses commas as separators.
         [[ "$archive" != *,* ]] || { er "Backup path cannot contain commas."; exit 1; }
         read -r -s -p "  Backup passphrase: " passphrase </dev/tty
@@ -178,8 +178,10 @@ do_import() (
         printf '%s' "$passphrase" > "$temporary/passphrase"
         unset passphrase
         docker pull liwyd/mit-panel:latest >/dev/null
+        mkdir -m 700 "$temporary/stage/gnupg"
         docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
+            --env HOME=/stage --env GNUPGHOME=/stage/gnupg --env TMPDIR=/stage \
             --mount "type=bind,src=$temporary/repo,dst=/repo,readonly" \
             --mount "type=bind,src=$archive,dst=/input/archive,readonly" \
             --mount "type=bind,src=$temporary/passphrase,dst=/input/passphrase,readonly" \
@@ -195,7 +197,7 @@ do_import() (
     if [ ! -f .env ]; then
         configure_new
     fi
-    if [[ "${archive##*.}" == age ]]; then
+    if [[ "${archive##*.}" == gpg ]]; then
         read -r -p "  Enable scheduled encrypted backups with this passphrase? [y/N]: " enable_backup </dev/tty
         if [[ "$enable_backup" =~ ^[yY]$ ]]; then
             python3 scripts/recovery_install.py schedule "$temporary/repo" enabled

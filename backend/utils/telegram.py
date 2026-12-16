@@ -115,7 +115,7 @@ async def _send_archive(token: str, chat_id: str, path: Path, stamp: str) -> tup
                 response = await client.post(
                     f"https://api.telegram.org/bot{token}/sendDocument",
                     data={"chat_id": chat_id, "caption": f"MIT Panel recovery backup — {stamp} UTC"},
-                    files={"document": (f"mitpanel-recovery-{stamp}.age", user_file, "application/octet-stream")},
+                    files={"document": (f"mitpanel-recovery-{stamp}.gpg", user_file, "application/octet-stream")},
                 )
         if response.status_code == 200 and response.json().get("ok") is True:
             return True, "Encrypted recovery backup sent to Telegram"
@@ -153,12 +153,12 @@ async def send_backup_to_telegram(settings: dict | None = None) -> tuple[bool, s
             state = backup_status()
             state.update(last_attempt_at=now.timestamp(), message="Backup in progress")
             _save_status(state)
-            final = directory / "latest.age"
+            final = directory / "latest.gpg"
             try:
                 if not RECOVERY_PASSPHRASE.is_file():
                     raise FileNotFoundError("recovery passphrase")
                 with tempfile.TemporaryDirectory(dir=directory) as tmp:
-                    pending = Path(tmp) / "recovery.age"
+                    pending = Path(tmp) / "recovery.gpg"
                     # Never block the application's event loop during compression or encryption.
                     await asyncio.to_thread(_create_archive, pending)
                     pending.chmod(0o600)

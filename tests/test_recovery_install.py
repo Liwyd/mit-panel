@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -9,7 +10,6 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from pyrage import passphrase
 
 from scripts.recovery_install import (
     check_environment, configure_scheduled_backups, prepare, stage_database,
@@ -104,6 +104,7 @@ def test_scheduled_backups_require_configured_destination(tmp_path):
     assert json.loads(settings.read_text())["backup_enabled"] is True
 
 
+@pytest.mark.skipif(shutil.which("gpg") is None, reason="GnuPG is required")
 def test_encrypted_import_does_not_initialize_the_panel(tmp_path):
     database = tmp_path / "backup.db"
     make_database(database)
@@ -118,10 +119,20 @@ def test_encrypted_import_does_not_initialize_the_panel(tmp_path):
         zipped.writestr(name, content)
         zipped.writestr("manifest.json", json.dumps(manifest))
     password = "a sufficiently long test passphrase"
-    archive = tmp_path / "backup.age"
-    archive.write_bytes(passphrase.encrypt(buffer.getvalue(), password))
+    archive = tmp_path / "backup.gpg"
+    plaintext = tmp_path / "backup.zip"
+    plaintext.write_bytes(buffer.getvalue())
     secret = tmp_path / "passphrase"
     secret.write_text(password)
+    home = tmp_path / "gnupg"
+    home.mkdir(mode=0o700)
+    environment = {**os.environ, "GNUPGHOME": str(home)}
+    subprocess.run(
+        ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback",
+         "--passphrase-file", str(secret), "--cipher-algo", "AES256",
+         "--output", str(archive), "--symmetric", str(plaintext)],
+        env=environment, check=True, capture_output=True,
+    )
 
     repository = tmp_path / "repo"
     (repository / "scripts").mkdir(parents=True)
@@ -133,6 +144,6 @@ def test_encrypted_import_does_not_initialize_the_panel(tmp_path):
     subprocess.run(
         [sys.executable, "-I", str(repository / "scripts/recovery_install.py"),
          "decrypt", str(archive), str(secret), str(tmp_path / "extracted")],
-        check=True,
+        env=environment, check=True,
     )
     assert (tmp_path / "extracted" / name).read_bytes() == content

@@ -5,6 +5,7 @@ from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 import os
 import re
+import threading
 import time
 
 from backend.schema.output import (
@@ -48,6 +49,7 @@ from backend.services.monitoring import commands as mon_commands, ingest as mon_
 
 router = APIRouter(prefix="/superadmin", tags=["superadmin"])
 SUPERADMIN_DB_PATH = "/app/data/mitpanel.db"
+_BACKUP_DOWNLOAD_SLOT = threading.Lock()
 
 
 def _remove_backup_file(path: str) -> None:
@@ -494,7 +496,12 @@ async def download_backup(admin: dict = Depends(get_current_superadmin), format:
             raise HTTPException(status_code=400, detail="Unknown backup format")
         compressed = format == "zip"
         create_snapshot = create_database_backup_zip if compressed else create_consistent_sqlite_backup
-        backup_path = await run_in_threadpool(create_snapshot, db_path)
+        if not _BACKUP_DOWNLOAD_SLOT.acquire(blocking=False):
+            raise HTTPException(status_code=429, detail="A database backup is already being generated")
+        try:
+            backup_path = await run_in_threadpool(create_snapshot, db_path)
+        finally:
+            _BACKUP_DOWNLOAD_SLOT.release()
         try:
             response = FileResponse(
                 path=backup_path,
