@@ -17,7 +17,7 @@ import {
     Bot,
     Server,
 } from 'lucide-react'
-import { superadminAPI, settingsAPI, getLogoUrl, type PanelSettings } from '@/lib/api'
+import { superadminAPI, settingsAPI, getLogoUrl, type PanelSettings, type BackupStatus } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -55,7 +55,6 @@ export function SettingsPage() {
     const [logs, setLogs] = useState<string[]>([])
     const [logsLoading, setLogsLoading] = useState(false)
     const [backupLoading, setBackupLoading] = useState(false)
-    const [restoreLoading, setRestoreLoading] = useState(false)
     const [showLogsModal, setShowLogsModal] = useState(false)
 
     // News state
@@ -75,6 +74,7 @@ export function SettingsPage() {
     const [savingSettings, setSavingSettings] = useState(false)
     const [uploadingLogo, setUploadingLogo] = useState(false)
     const [testingTelegram, setTestingTelegram] = useState(false)
+    const [backupStatus, setBackupStatus] = useState<BackupStatus>({})
     const [logoVersion, setLogoVersion] = useState(0)
 
     // Version
@@ -88,6 +88,10 @@ export function SettingsPage() {
         fetchNews()
         fetchSettings()
         fetchVersion()
+        const refresh = () => void settingsAPI.backupStatus().then(setBackupStatus).catch(() => {})
+        refresh()
+        const timer = window.setInterval(refresh, 30_000)
+        return () => window.clearInterval(timer)
     }, [])
 
     const fetchVersion = async () => {
@@ -183,6 +187,7 @@ export function SettingsPage() {
             toast.error(err?.message || 'Failed to send test backup')
         } finally {
             setTestingTelegram(false)
+            void settingsAPI.backupStatus().then(setBackupStatus).catch(() => {})
         }
     }
 
@@ -219,33 +224,16 @@ export function SettingsPage() {
             const url = window.URL.createObjectURL(blob)
             const a = document.createElement('a')
             a.href = url
-            a.download = `backup-${new Date().toISOString().split('T')[0]}.db`
+            a.download = `backup-${new Date().toISOString().split('T')[0]}.zip`
             document.body.appendChild(a)
             a.click()
-            window.URL.revokeObjectURL(url)
+            window.setTimeout(() => window.URL.revokeObjectURL(url), 30_000)
             document.body.removeChild(a)
         } catch (err: any) {
             console.error('Failed to download backup:', err)
             toast.error(err?.message || 'Failed to download backup')
         } finally {
             setBackupLoading(false)
-        }
-    }
-
-    const handleRestoreBackup = async (event: React.ChangeEvent<HTMLInputElement>) => {
-        const file = event.target.files?.[0]
-        if (!file) return
-
-        try {
-            setRestoreLoading(true)
-            const message = await superadminAPI.restoreBackup(file)
-            alert(message)
-        } catch (err: any) {
-            console.error('Failed to restore backup:', err)
-            toast.error(err?.message || 'Failed to restore backup')
-        } finally {
-            setRestoreLoading(false)
-            event.target.value = ''
         }
     }
 
@@ -352,26 +340,8 @@ export function SettingsPage() {
                     </CardHeader>
                     <CardContent>
                         <p className="text-sm text-muted-foreground mb-4">
-                            Restore database from a backup file.
+                            Import a recovery archive or database backup from the terminal installer before starting the panel.
                         </p>
-                        <div className="space-y-2">
-                            <Button
-                                onClick={() => document.getElementById('restore-file-input')?.click()}
-                                disabled={restoreLoading}
-                                className="w-full bg-primary hover:bg-primary/90 text-primary-foreground"
-                            >
-                                <Upload className="mr-2 h-4 w-4" />
-                                {restoreLoading ? 'Restoring...' : 'Select Backup File'}
-                            </Button>
-                            <Input
-                                id="restore-file-input"
-                                type="file"
-                                accept=".db"
-                                onChange={handleRestoreBackup}
-                                disabled={restoreLoading}
-                                className="hidden"
-                            />
-                        </div>
                     </CardContent>
                 </Card>
 
@@ -565,6 +535,12 @@ export function SettingsPage() {
                                     settings && setSettings({ ...settings, backup_interval_hours: Number(e.target.value) })
                                 }
                             />
+                        </div>
+                        <div role="status" className="text-sm text-muted-foreground">
+                            {backupStatus.last_sent_at
+                                ? `Last successful Telegram backup: ${new Date(backupStatus.last_sent_at * 1000).toLocaleString()}`
+                                : 'No successful encrypted Telegram backup recorded'}
+                            {backupStatus.message && <p>{backupStatus.message}</p>}
                         </div>
                         <Button
                             onClick={handleTestTelegram}

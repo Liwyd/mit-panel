@@ -121,33 +121,56 @@ def test_invalid_database_removes_partial_temporary_snapshot(tmp_path, monkeypat
     assert list(tmp_path.glob("mitpanel-backup-*.db")) == []
 
 
-def test_sender_does_not_upload_corrupt_database(tmp_path, monkeypatch):
-    db_path = tmp_path / "corrupt.db"
-    db_path.write_bytes(b"not a sqlite database")
-    monkeypatch.setattr(telegram, "DB_PATH", str(db_path))
+def test_zip_integrity_and_download_cleanup(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import zipfile
+    from backend.api.superadmin import routers
 
-    class NeverSend:
-        def __init__(self, *args, **kwargs):
-            pytest.fail("corrupt database must not be sent")
+    db_path = tmp_path / "live.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE example (id integer)")
+    monkeypatch.setattr(routers, "SUPERADMIN_DB_PATH", str(db_path))
+    response = asyncio.run(routers.download_backup({"role": "superadmin"}, "zip"))
+    try:
+        with zipfile.ZipFile(response.path) as archive:
+            assert sorted(archive.namelist()) == ["manifest.json", "mitpanel.db"]
+            manifest = json.loads(archive.read("manifest.json"))
+            raw = archive.read("mitpanel.db")
+        assert manifest["size"] == len(raw)
+        assert manifest["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert response.media_type == "application/zip"
+    finally:
+        asyncio.run(response.background())
+    assert not os.path.exists(response.path)
 
-    monkeypatch.setattr(telegram.httpx, "AsyncClient", NeverSend)
-    monkeypatch.setattr(backup.tempfile, "tempdir", str(tmp_path))
-    result = asyncio.run(telegram.send_backup_to_telegram({
-        "telegram_bot_token": "synthetic-token",
-        "telegram_chat_id": "synthetic-chat",
-    }))
 
-    assert result == (False, "Failed to create or send backup")
-    assert list(tmp_path.glob("mitpanel-backup-*.db")) == []
+def recovery_fixture(tmp_path, monkeypatch):
+    secret = tmp_path / "secret"
+    secret.write_text("test recovery passphrase")
+    monkeypatch.setattr(telegram, "DB_PATH", str(tmp_path / "live.db"))
+    monkeypatch.setattr(telegram, "RECOVERY_PASSPHRASE", secret)
+    return {"telegram_bot_token": "synthetic-token", "telegram_chat_id": "synthetic-chat"}
 
 
-def test_sender_removes_snapshot_when_upload_fails(tmp_path, monkeypatch):
-    live_path = tmp_path / "live.db"
-    live_path.touch()
-    snapshot = tmp_path / "mitpanel-backup-test.db"
-    snapshot.write_bytes(b"synthetic verified snapshot")
-    monkeypatch.setattr(telegram, "DB_PATH", str(live_path))
-    monkeypatch.setattr(telegram, "create_consistent_sqlite_backup", lambda _path: str(snapshot))
+def test_sender_requires_passphrase_and_does_not_upload_raw_db(tmp_path, monkeypatch):
+    settings = recovery_fixture(tmp_path, monkeypatch)
+    telegram.RECOVERY_PASSPHRASE.unlink()
+
+    async def never_send(*_):
+        pytest.fail("unencrypted recovery backup must not be sent")
+
+    monkeypatch.setattr(telegram, "_send_archive", never_send)
+    result = asyncio.run(telegram.send_backup_to_telegram(settings))
+    assert not result[0]
+    assert "passphrase" in result[1]
+    assert not (telegram._backup_dir() / "latest.age").exists()
+
+
+def test_sender_preserves_encrypted_fallback_on_upload_failure(tmp_path, monkeypatch):
+    settings = recovery_fixture(tmp_path, monkeypatch)
+    encrypted = b"age-encryption.org/v1\nexample"
+    monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(encrypted))
 
     class FailingClient:
         def __init__(self, *args, **kwargs):
@@ -160,13 +183,48 @@ def test_sender_removes_snapshot_when_upload_fails(tmp_path, monkeypatch):
             return False
 
         async def post(self, *args, **kwargs):
-            raise RuntimeError("synthetic network failure")
+            raise telegram.httpx.ConnectError("synthetic network failure")
 
     monkeypatch.setattr(telegram.httpx, "AsyncClient", FailingClient)
-    result = asyncio.run(telegram.send_backup_to_telegram({
-        "telegram_bot_token": "synthetic-token",
-        "telegram_chat_id": "synthetic-chat",
-    }))
+    result = asyncio.run(telegram.send_backup_to_telegram(settings))
+    assert not result[0]
+    assert "saved on this server" in result[1]
+    assert (telegram._backup_dir() / "latest.age").read_bytes() == encrypted
+    assert telegram.backup_status()["last_created_at"]
+    assert not telegram.backup_status().get("last_sent_at")
 
-    assert result == (False, "Failed to create or send backup")
-    assert not snapshot.exists()
+
+def test_sender_refuses_oversized_archive_before_upload(tmp_path, monkeypatch):
+    settings = recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(telegram, "UPLOAD_LIMIT", 8)
+    monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(b"oversized"))
+
+    class NeverSend:
+        def __init__(self, *args, **kwargs):
+            pytest.fail("oversized archive must not be uploaded")
+
+    monkeypatch.setattr(telegram.httpx, "AsyncClient", NeverSend)
+    alerts = []
+
+    async def notify(*_):
+        alerts.append("oversized")
+
+    monkeypatch.setattr(telegram, "_notify_oversized", notify)
+    result = asyncio.run(telegram.send_backup_to_telegram(settings))
+    assert not result[0]
+    assert "upload limit" in result[1]
+    asyncio.run(telegram.send_backup_to_telegram(settings))
+    assert alerts == ["oversized"]
+
+
+def test_scheduler_keeps_retry_and_success_history_across_restart():
+    from backend.services.backup_scheduler import backup_due
+
+    settings = {
+        "backup_enabled": True, "telegram_bot_token": "configured",
+        "telegram_chat_id": "configured", "backup_interval_hours": 1,
+    }
+    assert backup_due(settings, {}, 10_000)
+    assert not backup_due(settings, {"last_attempt_at": 9_900}, 10_000)
+    assert not backup_due(settings, {"last_sent_at": 9_000}, 10_000)
+    assert backup_due(settings, {"last_sent_at": 6_000}, 10_000)

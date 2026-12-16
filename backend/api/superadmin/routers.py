@@ -29,7 +29,7 @@ from backend.db.engin import get_db
 from backend.services import create_new_panel, update_a_panel
 from backend.services.marzban.api import APIService as MarzbanAPI
 from backend.utils.logger import logger, get_10_logs
-from backend.utils.backup import create_consistent_sqlite_backup, restore_database
+from backend.utils.backup import create_consistent_sqlite_backup, create_database_backup_zip
 from backend.auth.auth import get_current_superadmin
 from backend.utils.system import get_system_info
 from backend.utils.marzban_overview import PERIODS, build_marzban_overview
@@ -42,7 +42,7 @@ from backend.utils.settings_store import (
 )
 from backend.bot.consumption_ledger import BillingDeferred
 from backend.utils.banners import save_banner, delete_banner, get_banner_path
-from backend.utils.telegram import send_backup_to_telegram
+from backend.utils.telegram import backup_status, send_backup_to_telegram
 from backend.utils.servers import server_status
 from backend.services.monitoring import commands as mon_commands, ingest as mon_ingest, store as mon_store
 
@@ -477,7 +477,7 @@ async def get_panel_inbounds(
 
 
 @router.get("/backup", description="Download database backup")
-async def download_backup(admin: dict = Depends(get_current_superadmin)):
+async def download_backup(admin: dict = Depends(get_current_superadmin), format: str = "db"):
     """Download a consistent SQLite snapshot, never the live database file."""
     db_path = SUPERADMIN_DB_PATH
     if not os.path.isfile(db_path):
@@ -490,18 +490,25 @@ async def download_backup(admin: dict = Depends(get_current_superadmin)):
         )
 
     try:
-        backup_path = await run_in_threadpool(create_consistent_sqlite_backup, db_path)
+        if format not in ("db", "zip"):
+            raise HTTPException(status_code=400, detail="Unknown backup format")
+        compressed = format == "zip"
+        create_snapshot = create_database_backup_zip if compressed else create_consistent_sqlite_backup
+        backup_path = await run_in_threadpool(create_snapshot, db_path)
         try:
             response = FileResponse(
                 path=backup_path,
-                filename="mitpanel.db",
-                media_type="application/octet-stream",
+                filename="mitpanel-backup.zip" if compressed else "mitpanel.db",
+                media_type="application/zip" if compressed else "application/octet-stream",
+                headers={"Cache-Control": "no-store"},
                 background=BackgroundTask(_remove_backup_file, backup_path),
             )
         except Exception:
             _remove_backup_file(backup_path)
             raise
         return response
+    except HTTPException:
+        raise
     except FileNotFoundError:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -521,41 +528,12 @@ async def download_backup(admin: dict = Depends(get_current_superadmin)):
         )
 
 
-@router.post(
-    "/restore",
-    description="Restore database from uploaded file",
-    response_model=ResponseModel,
-)
-async def restore_backup(
-    file: UploadFile = File(...), admin: dict = Depends(get_current_superadmin)
-):
-    """Restore database from an uploaded backup file"""
-    if not file.filename.endswith(".db"):
-        return JSONResponse(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            content={
-                "success": False,
-                "message": "Only .db files are allowed",
-            },
-        )
-
-    db_path = "/app/data/mitpanel.db"
-    try:
-        restore_database(db_path, file)
-        return ResponseModel(
-            success=True,
-            message="Database restored successfully. Please restart the container to apply changes.",
-        )
-
-    except Exception as e:
-        logger.error(f"Restore failed: {str(e)}")
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={
-                "success": False,
-                "message": f"Failed to restore database: {str(e)}",
-            },
-        )
+@router.post("/restore", description="Direct live database replacement is disabled")
+async def restore_backup(admin: dict = Depends(get_current_superadmin)):
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={"success": False, "message": "Use the terminal recovery installer to import a backup before starting the panel"},
+    )
 
 
 @router.get("/logs", description="Get application logs")
@@ -1007,6 +985,11 @@ async def test_telegram_backup(admin: dict = Depends(get_current_superadmin)):
         status_code=status.HTTP_400_BAD_REQUEST,
         content={"success": False, "message": message},
     )
+
+
+@router.get("/settings/telegram/status", response_model=ResponseModel)
+async def telegram_backup_status(admin: dict = Depends(get_current_superadmin)):
+    return ResponseModel(success=True, message="Backup status", data=backup_status())
 
 
 @router.get("/settings/bot", description="Get top-up bot settings")

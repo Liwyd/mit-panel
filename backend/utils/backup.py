@@ -1,7 +1,11 @@
 import os
+import hashlib
+import json
 import sqlite3
 import shutil
 import tempfile
+import time
+import zipfile
 from pathlib import Path
 from fastapi import UploadFile, HTTPException
 from backend.utils.logger import logger
@@ -26,7 +30,13 @@ def create_consistent_sqlite_backup(db_path: str) -> str:
         source = sqlite3.connect(source_uri, uri=True, timeout=30)
         source.execute("PRAGMA query_only=ON")
         destination = sqlite3.connect(backup_path, timeout=30)
-        source.backup(destination, pages=256, sleep=0.01)
+        deadline = time.monotonic() + 120
+
+        def check_deadline(_status, _remaining, _total):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("SQLite snapshot took too long")
+
+        source.backup(destination, pages=256, sleep=0.01, progress=check_deadline)
         integrity = destination.execute("PRAGMA integrity_check").fetchone()
         if not integrity or integrity[0] != "ok":
             raise sqlite3.DatabaseError("SQLite backup integrity check failed")
@@ -46,6 +56,32 @@ def create_consistent_sqlite_backup(db_path: str) -> str:
         except FileNotFoundError:
             pass
         raise
+
+
+def create_database_backup_zip(db_path: str) -> str:
+    """Package the same verified snapshot for authenticated browser downloads."""
+    snapshot = Path(create_consistent_sqlite_backup(db_path))
+    archive: Path | None = None
+    try:
+        fd, path = tempfile.mkstemp(prefix="mitpanel-backup-", suffix=".zip")
+        os.close(fd)
+        archive = Path(path)
+        with snapshot.open("rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        manifest = {
+            "format": "mit-panel-db", "version": 1,
+            "sha256": checksum, "size": snapshot.stat().st_size,
+        }
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as out:
+            out.write(snapshot, "mitpanel.db")
+            out.writestr("manifest.json", json.dumps(manifest))
+        result = str(archive)
+        archive = None
+        return result
+    finally:
+        snapshot.unlink(missing_ok=True)
+        if archive is not None:
+            archive.unlink(missing_ok=True)
 
 
 def create_backup(db_path: str) -> str:

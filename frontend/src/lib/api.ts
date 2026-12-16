@@ -264,25 +264,9 @@ export const superadminAPI = {
     downloadBackup: async (): Promise<Blob> => {
         const response = await api.get(`/superadmin/backup`, {
             responseType: 'blob',
+            params: { format: 'zip' },
         })
         return response.data
-    },
-
-    restoreBackup: async (file: File): Promise<string> => {
-        const formData = new FormData()
-        formData.append('file', file)
-
-        const response = await api.post<ResponseModel<void>>(`/superadmin/restore`, formData, {
-            headers: {
-                'Content-Type': 'multipart/form-data',
-            },
-        })
-
-        if (!response.data.success) {
-            throw new Error(response.data.message || 'Failed to restore backup')
-        }
-
-        return response.data.message || 'Database restored successfully'
     },
 
     getLogs: async (): Promise<string[]> => {
@@ -487,6 +471,14 @@ export const pinAPI = {
 }
 
 // Settings API
+export interface BackupStatus {
+    last_attempt_at?: number
+    last_created_at?: number
+    last_sent_at?: number
+    message?: string
+    success?: boolean
+}
+
 export interface PanelSettings {
     login_title: string
     telegram_bot_token: string
@@ -533,6 +525,11 @@ export function getLogoUrl(bust = false): string {
 }
 
 export const settingsAPI = {
+    backupStatus: async (): Promise<BackupStatus> => {
+        const response = await api.get<ResponseModel<BackupStatus>>('/superadmin/settings/telegram/status')
+        return response.data.data ?? {}
+    },
+
     // `slug` is a reseller's login link; an unknown one answers with the
     // ordinary payload, so the caller tells the two apart by `brand_name`.
     getBranding: async (slug?: string): Promise<BrandingInfo> => {

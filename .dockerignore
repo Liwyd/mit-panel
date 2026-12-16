@@ -29,6 +29,11 @@ docker-compose*.yml
 .dockerignore
 
 # Data (will be mounted as volume)
+data/
+.env
+recovery-review/
+recovery.passphrase
+*.age
 *.db
 *.log
 
