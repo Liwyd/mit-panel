@@ -173,6 +173,7 @@ class NotifyIn(BaseModel):
 
 class RetentionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    verify_rollups_before_pruning: Optional[bool] = None
     raw_hours: Optional[int] = Field(default=None, ge=6, le=720)
     m1_days: Optional[int] = Field(default=None, ge=1, le=90)
     m5_days: Optional[int] = Field(default=None, ge=1, le=365)

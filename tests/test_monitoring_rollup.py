@@ -131,10 +131,14 @@ def test_prune_applies_each_tables_retention(mon):
             conn.execute("INSERT INTO mon_commands (server_id, type, requested_at, status) VALUES (1, 'reboot', ?, ?)",
                          (store.iso(old), status))
         conn.commit()
-        removed = rollup.prune(conn, T0, batch=2)
-    assert removed["mon_samples"] == 4 and len(rows("mon_samples")) == 2
-    assert removed["mon_rollup_60"] == 1 and removed["mon_rollup_300"] == 1 and removed["mon_rollup_3600"] == 1
-    assert [r["res"] for r in rows("mon_rollup")] == [60]
+        cfg = {**store.settings()["retention"], "verify_rollups_before_pruning": True}
+        removed = rollup.prune(conn, T0, cfg=cfg, batch=2)
+    # Without verified successor buckets, old samples and fine rollups stay.
+    assert removed["mon_samples"] == 0 and len(rows("mon_samples")) == 6
+    assert removed["mon_samples_blocked"] == 4
+    assert removed["mon_rollup_60"] == 0 and removed["mon_rollup_300"] == 0
+    assert removed["mon_rollup_3600"] == 1
+    assert sorted(r["res"] for r in rows("mon_rollup")) == [60, 60, 300]
     assert [p["name"] for p in rows("mon_proc_samples")] == ["new"]
     assert [e["resolved_at"] is None for e in rows("mon_events")] == [True]     # the open one stays
     assert [c["status"] for c in rows("mon_commands")] == ["pending"]
@@ -146,6 +150,38 @@ def test_retention_follows_the_settings(mon):
     settings_store.update_monitoring_settings({"retention": {"raw_hours": 6}})
     insert_samples(1, T0 - timedelta(hours=7), 3, cpu=1)
     insert_samples(1, T0 - timedelta(hours=1), 3, cpu=1)
+    roll(T0)
     with store.connect() as conn:
         rollup.prune(conn, T0)
     assert len(rows("mon_samples")) == 3
+
+
+def test_retention_preview_and_prune_preserve_uncovered_late_samples(mon):
+    old = T0 - timedelta(days=4)
+    insert_samples(1, old, 6, cpu=10, net_rx_bytes=20)
+    roll(T0)
+    # A late sample outside the rolling overlap has not been aggregated.
+    insert_samples(1, old + timedelta(seconds=55), 1, cpu=99, net_rx_bytes=30)
+    with store.connect() as conn:
+        preview = rollup.retention_report(conn, T0)
+        assert preview["0_to_60"]["blocked"] == 7
+        assert preview["0_to_60"]["deleted"] == 0
+        cfg = {**store.settings()["retention"], "verify_rollups_before_pruning": True}
+        result = rollup.prune(conn, T0, cfg=cfg)
+        assert result["mon_samples"] == 0
+    assert len(rows("mon_samples")) == 7
+
+
+def test_retention_preview_and_prune_remove_only_verified_buckets(mon):
+    old = T0 - timedelta(days=4)
+    insert_samples(1, old, 6, cpu=10, net_rx_bytes=20)
+    roll(T0)
+    with store.connect() as conn:
+        preview = rollup.retention_report(conn, T0)
+        assert preview["0_to_60"]["covered"] == 6
+        assert preview["0_to_60"]["deleted"] == 0
+        cfg = {**store.settings()["retention"], "verify_rollups_before_pruning": True}
+        result = rollup.prune(conn, T0, cfg=cfg)
+        assert result["mon_samples"] == 6
+    assert rows("mon_samples") == []
+    assert bucket(3600, old, "cpu")["n"] == 6

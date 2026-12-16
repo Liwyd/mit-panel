@@ -61,6 +61,7 @@ MONITORING_DEFAULTS = {
         "procs_days": 7,
         "events_days": 180,
         "commands_days": 180,
+        "verify_rollups_before_pruning": False,
     },
     # Alert rules (docs/monitoring.md section 3). *_min are minutes.
     "rules": {

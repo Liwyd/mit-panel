@@ -220,10 +220,14 @@ def test_delivered_traffic_invoice_without_an_exact_grant_source_fails_closed(
 
 
 def test_nontraffic_invoice_is_created_with_zero_volume_and_explicit_kind(
-    ledger, monkeypatch
+    ledger, monkeypatch, db_session
 ):
     monkeypatch.setattr(
         admin_settings, "settings", SimpleNamespace(superadmin_id_list=[999])
+    )
+    monkeypatch.setattr(
+        admin_settings, "sessionLocal",
+        sessionmaker(bind=db_session.get_bind(), autoflush=False),
     )
     state = State({"invoice_target": 111})
     asyncio.run(admin_settings.invoice_kind(Call("invoice_kind:nontraffic_service"), state))

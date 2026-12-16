@@ -24,8 +24,8 @@ from backend.db.model import Admins, AdminTrafficLog, AdminUsageHourly
 # now; tomorrow's forecast is the sales of the last TOMORROW_WINDOW_HOURS.
 SALES_WINDOW_DAYS = 7
 TOMORROW_WINDOW_HOURS = 24
-# History kept; older rows are pruned by the usage recorder loop.
-RETENTION_DAYS = 90
+# Keep over a year of usage and balance movements for month and year comparisons.
+RETENTION_DAYS = 400
 HOURS_SHOWN = 24
 DAYS_SHOWN = 7
 

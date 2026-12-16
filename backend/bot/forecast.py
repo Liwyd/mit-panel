@@ -29,8 +29,8 @@ logger = logging.getLogger(__name__)
 TEHRAN = ZoneInfo("Asia/Tehran")
 WINDOW_DAYS = 7
 RUN_HOUR = 10
-# Keep a little more than the window so a missed day doesn't empty the history.
-RETENTION_DAYS = 30
+# Preserve per-user daily usage history for multi-month investigation.
+RETENTION_DAYS = 180
 
 
 def today_stamp() -> str:
