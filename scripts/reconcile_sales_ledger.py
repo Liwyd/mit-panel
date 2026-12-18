@@ -141,6 +141,23 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _fetch_and_validate(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[str, Any]:
+    # Manual traffic invoices and their allocations are managed by the live
+    # ledger. Historical corrections assume a whole, unused grant and cannot
+    # safely rewrite either side of a partial allocation.
+    cid = item.get("correction_id", "<unknown>")
+    if "billing_kind" in _table_columns(conn, "invoices") and item.get("invoice_id") is not None:
+        invoice = conn.execute(
+            "SELECT billing_kind FROM invoices WHERE id=?", (item["invoice_id"],)
+        ).fetchone()
+        if invoice and invoice["billing_kind"] == "manual_traffic":
+            raise ReconciliationError(f"{cid}: manual traffic invoices cannot be historically corrected")
+    if _table_exists(conn, "manual_invoice_allocations"):
+        for sale_id in (item.get("sale_id"), item.get("grant_sale_id")):
+            if sale_id is not None and conn.execute(
+                "SELECT 1 FROM manual_invoice_allocations WHERE source_grant_sale_id=?",
+                (sale_id,),
+            ).fetchone():
+                raise ReconciliationError(f"{cid}: grant {sale_id} has manual invoice allocations")
     if item.get("kind") == "bf_gift_split":
         return _fetch_bf_and_validate(conn, item)
     if item.get("kind") == "invoice_service":
