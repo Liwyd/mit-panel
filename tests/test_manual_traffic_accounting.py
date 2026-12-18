@@ -146,3 +146,33 @@ def test_historical_reconciliation_refuses_manual_invoice_and_allocated_grant(da
             _fetch_and_validate(conn, {"kind": "invoice_from_grant", "grant_sale_id": grant_id})
         with pytest.raises(ReconciliationError, match="manual invoice allocations"):
             _fetch_and_validate(conn, {"kind": "bf_gift_split", "sale_id": grant_id})
+
+
+def test_fifo_grant_before_payment_and_cancelled_reservation(dated_ledger):
+    ledger, clock = dated_ledger
+    first = _invoice(ledger, 2000, 100_000)
+    second = _invoice(ledger, 3100, 200_000)
+    clock.day = 2
+    result = ledger.grant_admin_traffic(
+        username="panel", amount_gb=5100, source_type="manual_grant", source_id="fifo",
+        allocate_outstanding=True,
+    )
+    assert result["allocations"] == [
+        {"invoice_id": first, "gb": 2000}, {"invoice_id": second, "gb": 3100},
+    ]
+    assert len(_sales(ledger)) == 1
+    assert ledger.cancel_invoice(second)
+    # Cancelling a pending invoice releases its share for another invoice.
+    grant_id = _sales(ledger)[0]["id"]
+    assert ledger.list_unreclassified_grants("panel", sold_gb=5100) == []
+    replacement = _invoice(ledger, 3100, 210_000, [
+        {"source_grant_sale_id": grant_id, "gb": 3100},
+    ])
+    clock.day = 3
+    _pay(ledger, first, 100_000, "manual")
+    clock.day = 4
+    _pay(ledger, replacement, 210_000, "receipt")
+    rows = _sales(ledger)
+    assert sum(r["gb"] for r in rows) == 5100
+    assert sorted(r["gb"] for r in rows if r["method"] == "grant_reversal") == [-3100, -2000]
+    assert ledger.list_unreclassified_grants("panel") == []
