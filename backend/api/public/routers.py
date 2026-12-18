@@ -10,6 +10,7 @@ from backend.schema.output import AdminOutput, ResponseModel, PanelOutput
 from backend.services import get_all_users_from_panel
 from backend.utils.settings_store import (
     get_public_branding,
+    get_settings,
     get_logo_path,
     logo_media_type,
 )
@@ -174,6 +175,7 @@ async def get_branding(request: Request, b: str | None = Query(None, max_length=
                     "logo_url": branded["logo_url"],
                     "theme": branded["theme"],
                     "black_friday": {"active": branded["bf"]["enabled"], "ends_at": branded["bf"]["ends_at"]},
+                    "christmas_enabled": get_settings().get("christmas_enabled") is True,
                 },
             )
     return ResponseModel(

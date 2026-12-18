@@ -480,6 +480,7 @@ export interface BackupStatus {
 }
 
 export interface PanelSettings {
+    christmas_enabled: boolean
     login_title: string
     telegram_bot_token: string
     telegram_chat_id: string
@@ -510,6 +511,7 @@ export interface BlackFridayState {
 }
 
 export interface BrandingInfo {
+    christmas_enabled?: boolean
     login_title: string
     has_logo: boolean
     black_friday?: BlackFridayState

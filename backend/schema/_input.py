@@ -162,6 +162,7 @@ class BotCreateAdminInput(BaseModel):
 
 
 class SettingsInput(BaseModel):
+    christmas_enabled: Optional[bool] = None
     login_title: Optional[str] = None
     telegram_bot_token: Optional[str] = None
     telegram_chat_id: Optional[str] = None

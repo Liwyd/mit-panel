@@ -3,6 +3,8 @@ import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-d
 import { ProtectedRoute } from '@/components/ProtectedRoute'
 import { Sidebar } from '@/components/Sidebar'
 import { BlackFridayDust } from '@/components/BlackFridayDust'
+import { ChristmasDecor } from '@/components/ChristmasDecor'
+import { useChristmas, useChristmasSettings } from '@/lib/christmas'
 import { DecorBoundary } from '@/components/DecorBoundary'
 import { BrandHeader, BrandName } from '@/components/BrandMark'
 import { ResellerRoute } from '@/components/ResellerRoute'
@@ -36,6 +38,7 @@ import { AppToaster } from '@/components/AppToaster'
 const ROUTER_BASENAME = APP_BASE || '/'
 
 function App() {
+    useChristmasSettings()
     return (
         <Router basename={ROUTER_BASENAME}>
             <AppToaster />
@@ -208,11 +211,13 @@ function App() {
 
 function Layout({ children }: { children: React.ReactNode }) {
     const [sidebarOpen, setSidebarOpen] = useState(false)
+    const christmas = useChristmas()
 
     return (
         <div className="isolate flex h-dvh w-screen bg-background overflow-hidden">
             <DecorBoundary>
                 <BlackFridayDust variant="panel" />
+                {christmas && <ChristmasDecor variant="panel" />}
             </DecorBoundary>
             {/* Mobile Sidebar Overlay */}
             {sidebarOpen && (

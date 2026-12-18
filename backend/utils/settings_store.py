@@ -121,6 +121,7 @@ MONITORING_DEFAULTS = {
 }
 
 DEFAULTS = {
+    "christmas_enabled": False,
     "bot_maintenance_eur": "1.00",
     "login_title": "MIT Panel",
     "telegram_bot_token": "",
@@ -343,6 +344,7 @@ def get_public_branding() -> dict:
         "login_title": data.get("login_title") or "MIT Panel",
         "has_logo": os.path.exists(LOGO_PATH),
         "black_friday": black_friday_state(data),
+        "christmas_enabled": data.get("christmas_enabled") is True,
     }
 
 

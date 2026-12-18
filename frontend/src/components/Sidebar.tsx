@@ -33,7 +33,6 @@ interface SidebarProps {
     onItemClick?: () => void
 }
 
-const TOPUP_BOT_URL = 'https://t.me/mitvpnpanelbot'
 const SUPPORT_URL = 'https://t.me/MITsupports'
 
 interface NavItem {
@@ -174,7 +173,7 @@ export function Sidebar({ onItemClick }: SidebarProps) {
     const botLocked = useBotLocked(userRole)
     const { reseller, member } = useBrand()
     // A reseller's own admins deal with their reseller, never with MIT: no
-    // MIT finance bot or MIT support for them.
+    // MIT support for them.
     const underReseller = member || (PATH_SLUG !== null && !reseller)
     const [version, setVersion] = useState('')
 
@@ -223,21 +222,7 @@ export function Sidebar({ onItemClick }: SidebarProps) {
             <div className="border-t p-4 space-y-2">
                 <ThemeToggleButton />
 
-                {/* Straight to the bot rather than a dialog explaining there is
-                    one — topping up is the only thing this ever led to. */}
                 {!underReseller && (
-                    <>
-                <a
-                    href={TOPUP_BOT_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={onItemClick}
-                    className={cn(buttonVariants({ variant: 'ghost' }), 'w-full justify-start gap-3')}
-                >
-                    <Zap className="h-4 w-4" />
-                    <span>Finance</span>
-                </a>
-
                 <a
                     href={SUPPORT_URL}
                     target="_blank"
@@ -248,8 +233,6 @@ export function Sidebar({ onItemClick }: SidebarProps) {
                     <LifeBuoy className="h-4 w-4" />
                     <span>Support</span>
                 </a>
-
-                    </>
                 )}
 
                 <Button

@@ -18,6 +18,7 @@ import {
     Server,
 } from 'lucide-react'
 import { superadminAPI, settingsAPI, getLogoUrl, type PanelSettings, type BackupStatus } from '@/lib/api'
+import { refreshChristmas } from '@/lib/christmas'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -117,6 +118,7 @@ export function SettingsPage() {
         try {
             setSavingSettings(true)
             const data = await settingsAPI.updateSettings({
+                christmas_enabled: settings.christmas_enabled,
                 login_title: settings.login_title,
                 telegram_bot_token: settings.telegram_bot_token,
                 telegram_chat_id: settings.telegram_chat_id,
@@ -128,6 +130,7 @@ export function SettingsPage() {
                 mitseller_server_cert: settings.mitseller_server_cert?.trim() ?? '',
             })
             setSettings(data)
+            void refreshChristmas()
             toast.success('Settings saved successfully')
         } catch (err: any) {
             toast.error(err?.message || 'Failed to save settings')
@@ -424,6 +427,16 @@ export function SettingsPage() {
                         </CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-4">
+                        <label className="flex items-center gap-2 text-sm font-medium">
+                            <input
+                                type="checkbox"
+                                className="h-4 w-4"
+                                checked={!!settings?.christmas_enabled}
+                                disabled={!settings}
+                                onChange={(e) => settings && setSettings({ ...settings, christmas_enabled: e.target.checked })}
+                            />
+                            Christmas theme
+                        </label>
                         <div className="space-y-2">
                             <label className="text-sm font-medium">Login page title</label>
                             <Input
