@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import hashlib
+import threading
 import time
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -17,15 +18,23 @@ from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from backend.bot import db, maintenance
+from backend.bot.sales import to_jalali
 from backend.utils.logger import logger
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 CURRENCIES = ("TOMAN", "USD", "EUR")
 _retry_after: dict[str, float] = {}
+_estimate_retry_after: dict[str, float] = {}
+_estimate_warm_lock = threading.Lock()
+ESTIMATE_MAX_AGE = timedelta(days=7)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def today(now: datetime | None = None) -> date:
-    return (now or datetime.now(timezone.utc)).astimezone(TEHRAN).date()
+    return (now or utcnow()).astimezone(TEHRAN).date()
 
 
 def identity(token: str) -> str:
@@ -155,6 +164,70 @@ async def fetch_quote(currency: str, now: datetime):
     return await maintenance.fetch_quote(now, currency)
 
 
+def _estimate_rates(conn, now: datetime) -> dict:
+    rates = {}
+    for row in conn.execute("SELECT * FROM server_renewal_estimate_rates"):
+        fetched = datetime.fromisoformat(row["fetched_at"])
+        if timedelta(0) <= now - fetched <= ESTIMATE_MAX_AGE:
+            rates[row["currency"]] = dict(row)
+    return rates
+
+
+def _live_configs(conn) -> list:
+    has_servers = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'servers'"
+    ).fetchone()
+    if not has_servers:
+        return []
+    return [
+        row for row in conn.execute(
+            """SELECT c.*, s.name, s.token FROM server_renewal_config c
+               JOIN servers s ON s.id = c.server_id"""
+        ) if identity(row["token"]) == row["server_identity"]
+    ]
+
+
+def _save_estimate(currency: str, quote, fetched_at: datetime) -> None:
+    with closing(db._connect()) as conn, conn:
+        conn.execute(
+            """INSERT INTO server_renewal_estimate_rates
+               (currency, rate_irr, quote_at, fetched_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT(currency) DO UPDATE SET rate_irr = excluded.rate_irr,
+               quote_at = excluded.quote_at, fetched_at = excluded.fetched_at
+               WHERE excluded.fetched_at > server_renewal_estimate_rates.fetched_at""",
+            (currency, str(quote.rate_irr), quote.time.isoformat(), fetched_at.isoformat()),
+        )
+
+
+def _estimate_work() -> list[str]:
+    with closing(db._connect()) as conn:
+        currencies = {row["currency"] for row in _live_configs(conn)} - {"TOMAN"}
+        valid = _estimate_rates(conn, utcnow())
+    return sorted(currencies - valid.keys())
+
+
+async def warm_estimates(currency: str | None = None) -> None:
+    """Refresh estimate quotes separately from dated, actual renewal quotes."""
+    if not _estimate_warm_lock.acquire(blocking=False):
+        return
+    try:
+        work = await asyncio.to_thread(_estimate_work)
+        if currency is not None:
+            work = [c for c in work if c == currency]
+        for code in work:
+            if time.monotonic() < _estimate_retry_after.get(code, 0):
+                continue
+            try:
+                quote = await fetch_quote(code, utcnow())
+                await asyncio.to_thread(_save_estimate, code, quote, utcnow())
+                _estimate_retry_after.pop(code, None)
+            except Exception:
+                _estimate_retry_after[code] = time.monotonic() + 300
+                logger.exception("Could not refresh %s server renewal estimate", code)
+    finally:
+        _estimate_warm_lock.release()
+
+
 def save_quote(currency: str, quote, fetched_at: datetime, on: date) -> None:
     # Only a quote actually fetched on that Tehran day can price that day.
     if currency not in ("USD", "EUR") or today(fetched_at) != on:
@@ -210,9 +283,16 @@ async def run_loop() -> None:
         await asyncio.sleep(30)
 
 
+async def run_estimate_loop() -> None:
+    while True:
+        await warm_estimates()
+        await asyncio.sleep(30)
+
+
 def monthly_costs(start: date, end: date, on: date | None = None) -> dict:
-    """Booked expenses in [start, end), with unresolved amounts explicit."""
+    """Booked expenses and current-month estimates in [start, end)."""
     on = on or today()
+    current_month = to_jalali(on.year, on.month, on.day)[:2]
     with closing(db._connect()) as conn:
         rows = conn.execute(
             """SELECT server_id, server_identity, server_name, renewal_date, amount, currency,
@@ -221,13 +301,8 @@ def monthly_costs(start: date, end: date, on: date | None = None) -> dict:
                ORDER BY renewal_date DESC, server_name""",
             (start.isoformat(), end.isoformat()),
         ).fetchall()
-        has_servers = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'servers'"
-        ).fetchone()
-        configs = conn.execute(
-            """SELECT c.*, s.name, s.token FROM server_renewal_config c
-               JOIN servers s ON s.id = c.server_id"""
-        ).fetchall() if has_servers else []
+        configs = _live_configs(conn)
+        estimate_rates = _estimate_rates(conn, utcnow())
     items = []
     booked = {(r["server_identity"], r["renewal_date"]) for r in rows}
     for row in rows:
@@ -237,18 +312,31 @@ def monthly_costs(start: date, end: date, on: date | None = None) -> dict:
         item["rate_toman"] = float(item["rate_toman"]) if item["rate_toman"] else None
         items.append(item)
     for config in configs:
-        if identity(config["token"]) != config["server_identity"]:
-            continue
         due = next_date(max(on, start, date.fromisoformat(config["next_due"])), config["day"])
         while due < end:
             if (config["server_identity"], due.isoformat()) not in booked:
-                items.append({
+                item = {
                     "server_id": config["server_id"], "server_name": config["name"],
                     "renewal_date": due.isoformat(), "amount": float(config["amount"]),
                     "currency": config["currency"], "rate_toman": None, "cost_toman": None,
                     "quote_at": None, "quote_fetched_at": None, "status": "scheduled",
-                })
+                    "estimated_cost_toman": None, "estimate_rate_toman": None,
+                    "estimate_quote_at": None, "estimate_fetched_at": None,
+                }
+                if to_jalali(due.year, due.month, due.day)[:2] == current_month:
+                    quote = estimate_rates.get(config["currency"])
+                    rate = Decimal(1) if config["currency"] == "TOMAN" else (
+                        Decimal(quote["rate_irr"]) / 10 if quote else None
+                    )
+                    if rate is not None:
+                        item["estimated_cost_toman"] = _cost(config["amount"], rate)
+                        item["estimate_rate_toman"] = float(rate)
+                        if quote:
+                            item["estimate_quote_at"] = quote["quote_at"]
+                            item["estimate_fetched_at"] = quote["fetched_at"]
+                items.append(item)
             due = next_date(due + timedelta(days=1), config["day"])
     items.sort(key=lambda r: (r["renewal_date"], r["server_name"]), reverse=True)
     return {"total_toman": sum(r["cost_toman"] or 0 for r in items),
+            "estimated_total_toman": sum(r.get("estimated_cost_toman") or 0 for r in items),
             "pending_count": sum(r["status"] == "pending" for r in items), "items": items}

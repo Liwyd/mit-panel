@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+import asyncio
 
 import pytest
 
@@ -100,7 +101,7 @@ def test_invalid_configuration(servers, amount, currency, day):
 
 def test_bot_only_database_without_server_table(ledger):
     assert r.monthly_costs(date(2026, 1, 1), date(2026, 2, 1)) == {
-        "total_toman": 0, "pending_count": 0, "items": []
+        "total_toman": 0, "estimated_total_toman": 0, "pending_count": 0, "items": []
     }
 
 
@@ -117,3 +118,61 @@ def test_renewal_endpoints(api, server, clock):
     assert api.put(url, json={"amount": 1, "day": 32}).status_code == 422
     assert api.put(url, json={"amount": 1}).status_code == 422
     assert api.put(url, json={"amount": None, "day": None}).json()["status"] == "disabled"
+
+
+def test_estimates_are_current_month_only_and_never_book_actuals(servers, monkeypatch):
+    now = datetime(2026, 12, 15, 8, tzinfo=timezone.utc)
+    monkeypatch.setattr(r, "utcnow", lambda: now)
+    on = now.date()
+    r.configure(1, "secret", "alpha", Decimal("12.5"), "USD", 18, on)
+    quote = SimpleNamespace(rate_irr=Decimal("9500000"), time=now - timedelta(hours=12))
+    r._save_estimate("USD", quote, now)
+    costs = r.monthly_costs(date(2026, 12, 1), date(2027, 1, 21), on)
+    current = next(i for i in costs["items"] if i["renewal_date"] == "2026-12-18")
+    future = next(i for i in costs["items"] if i["renewal_date"] == "2027-01-18")
+    assert current["cost_toman"] is None
+    assert current["estimated_cost_toman"] == 11875000
+    assert current["estimate_rate_toman"] == 950000
+    assert current["estimate_fetched_at"] == now.isoformat()
+    assert future["estimated_cost_toman"] is None
+    assert costs["total_toman"] == 0
+    assert costs["estimated_total_toman"] == 11875000
+    r.materialize(date(2026, 12, 18))
+    r.settle_quotes()
+    costs = r.monthly_costs(date(2026, 12, 1), date(2027, 1, 21), date(2026, 12, 18))
+    booked = next(i for i in costs["items"] if i["renewal_date"] == "2026-12-18")
+    assert booked["status"] == "pending" and booked["cost_toman"] is None
+    assert costs["total_toman"] == costs["estimated_total_toman"] == 0
+
+
+def test_estimate_cache_expiration_and_warm(servers, monkeypatch):
+    now = datetime(2026, 12, 15, 8, tzinfo=timezone.utc)
+    monkeypatch.setattr(r, "utcnow", lambda: now)
+    r.configure(1, "secret", "alpha", Decimal(5), "EUR", 18, now.date())
+    calls = []
+
+    async def fetch(currency, at):
+        calls.append(currency)
+        return SimpleNamespace(rate_irr=Decimal("12000000"), time=at)
+
+    monkeypatch.setattr(r, "fetch_quote", fetch)
+    asyncio.run(r.warm_estimates())
+    asyncio.run(r.warm_estimates())
+    assert calls == ["EUR"]
+    now += timedelta(days=7, seconds=1)
+    costs = r.monthly_costs(date(2026, 12, 1), date(2027, 1, 1), date(2026, 12, 16))
+    assert costs["estimated_total_toman"] == 0
+    asyncio.run(r.warm_estimates("EUR"))
+    assert calls == ["EUR", "EUR"]
+    costs = r.monthly_costs(date(2026, 12, 1), date(2027, 1, 1), date(2026, 12, 16))
+    assert costs["estimated_total_toman"] == 6000000
+
+
+def test_toman_estimate_needs_no_quote(servers):
+    on = date(2026, 12, 15)
+    r.configure(1, "secret", "alpha", Decimal(12345), "TOMAN", 18, on)
+    costs = r.monthly_costs(date(2026, 12, 1), date(2026, 12, 22), on)
+    assert costs["estimated_total_toman"] == 12345
+    assert costs["items"][0]["estimate_rate_toman"] == 1
+    assert costs["items"][0]["estimate_fetched_at"] is None
+    assert costs["total_toman"] == 0

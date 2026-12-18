@@ -1000,6 +1000,12 @@ def init_db() -> None:
                 fetched_at TEXT NOT NULL,
                 PRIMARY KEY(currency, renewal_date)
             );
+            CREATE TABLE IF NOT EXISTS server_renewal_estimate_rates (
+                currency TEXT PRIMARY KEY,
+                rate_irr TEXT NOT NULL,
+                quote_at TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
             """
         )
 

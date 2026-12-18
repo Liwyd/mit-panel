@@ -10,7 +10,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -109,11 +109,15 @@ def get_renewal(server_id: int, db: Session = Depends(get_db)):
 
 
 @router.put("/servers/{server_id}/renewal", description="Set or disable a server's monthly renewal")
-def put_renewal(server_id: int, body: RenewalIn, db: Session = Depends(get_db)):
+def put_renewal(server_id: int, body: RenewalIn, background_tasks: BackgroundTasks,
+                db: Session = Depends(get_db)):
     server = _server_or_404(db, server_id)
     try:
-        return renewals.configure(server.id, server.token, server.name, body.amount, body.currency,
-                                  body.day, renewals.today(store.now()))
+        result = renewals.configure(server.id, server.token, server.name, body.amount, body.currency,
+                                    body.day, renewals.today(store.now()))
+        if body.amount is not None and body.currency != "TOMAN":
+            background_tasks.add_task(renewals.warm_estimates, body.currency)
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
