@@ -71,7 +71,7 @@ function Tree() {
                 </filter>
             </defs>
             <ellipse cx="213" cy="555" rx="195" ry="25" fill="#183d35" opacity=".19" filter="url(#xm-tree-shadow)" />
-            <g transform="translate(207 0) rotate(-9 0 505)">
+            <g transform="translate(207 0) rotate(-14 0 505)">
                 <path d="M-11 429 L-14 528 Q0 537 15 527 L10 429Z" fill="#694329" />
                 {tiers.map(({ y, w, h }, tier) => (
                     <g key={y}>
@@ -143,8 +143,8 @@ function Tree() {
                 </g>
             </g>
             <g mask="url(#xm-tree-snow-mask)">
-            <path d="M0 538 Q24 527 56 531 Q82 516 113 522 Q145 509 176 525 Q216 514 242 530 Q282 518 310 532 Q351 521 380 537 Q404 531 430 540 V600 H0Z" fill="url(#xm-frost)" />
-            <path d="M0 550 Q40 536 83 543 T166 541 T252 545 T339 542 T430 550" stroke="#fff" strokeWidth="3" opacity=".65" />
+            <path d="M0 533 Q24 522 56 526 Q82 511 113 517 Q145 504 176 516 Q216 503 242 521 Q282 511 310 526 Q351 515 380 533 Q404 527 430 536 V600 H0Z" fill="url(#xm-frost)" />
+            <path d="M0 546 Q40 531 83 538 T166 532 T252 539 T339 537 T430 546" stroke="#fff" strokeWidth="3" opacity=".65" />
             {Array.from({ length: 95 }, (_, i) => <circle key={i} cx={noise(i + 900) * 430}
                 cy={557 + noise(i + 1200) * 40} r={.5 + noise(i + 1300) * 1.5} fill={i % 3 ? '#fff' : '#a9c5bb'} opacity=".65" />)}
             </g>

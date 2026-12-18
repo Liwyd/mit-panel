@@ -8,9 +8,9 @@
 }
 .xmas-scene .xmas-tree {
     position: absolute;
-    left: max(-36px, calc((100vw - 1600px) / 2));
+    left: max(2.5vw, calc((100vw - 1600px) / 2));
     bottom: -2px;
-    width: min(32vw, 430px);
+    width: min(28vw, 400px);
     height: auto;
     max-height: 76vh;
     overflow: visible;
@@ -33,14 +33,14 @@
 }
 @media (max-width: 760px) {
     .xmas-scene .xmas-tree {
-        width: min(31vw, 170px);
-        left: -26px;
-        max-height: 27vh;
+        width: min(20vw, 120px);
+        left: 8px;
+        max-height: 17vh;
     }
     .xmas-scene .xmas-sleigh {
-        width: min(32vw, 165px);
-        right: -14px;
-        max-height: 18vh;
+        width: min(25vw, 145px);
+        right: 8px;
+        max-height: 16vh;
     }
 }
 @media (prefers-reduced-motion: reduce) {
