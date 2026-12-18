@@ -175,7 +175,7 @@ async def get_branding(request: Request, b: str | None = Query(None, max_length=
                     "logo_url": branded["logo_url"],
                     "theme": branded["theme"],
                     "black_friday": {"active": branded["bf"]["enabled"], "ends_at": branded["bf"]["ends_at"]},
-                    "christmas_enabled": get_settings().get("christmas_enabled") is True,
+                    **({"christmas_enabled": True} if get_settings().get("christmas_enabled") is True else {}),
                 },
             )
     return ResponseModel(

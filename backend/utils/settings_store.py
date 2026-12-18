@@ -344,7 +344,7 @@ def get_public_branding() -> dict:
         "login_title": data.get("login_title") or "MIT Panel",
         "has_logo": os.path.exists(LOGO_PATH),
         "black_friday": black_friday_state(data),
-        "christmas_enabled": data.get("christmas_enabled") is True,
+        **({"christmas_enabled": True} if data.get("christmas_enabled") is True else {}),
     }
 
 

@@ -23,8 +23,8 @@ def test_christmas_is_global_and_only_changes_cosmetics(tmp_path, monkeypatch):
         public = f"{prefix}/dashboard/branding"
         settings = f"{prefix}/superadmin/settings"
         before = settings_store.get_settings()
-        assert client.get(public).json()["data"]["christmas_enabled"] is False
-        assert client.get(public, params={"b": "example"}).json()["data"]["christmas_enabled"] is False
+        assert client.get(public).json()["data"].get("christmas_enabled", False) is False
+        assert client.get(public, params={"b": "example"}).json()["data"].get("christmas_enabled", False) is False
 
         assert client.put(settings, json={"christmas_enabled": True}).status_code == 200
         assert client.get(public).json()["data"]["christmas_enabled"] is True
@@ -35,7 +35,7 @@ def test_christmas_is_global_and_only_changes_cosmetics(tmp_path, monkeypatch):
         }
 
         assert client.put(settings, json={"christmas_enabled": False}).status_code == 200
-        assert client.get(public).json()["data"]["christmas_enabled"] is False
-        assert client.get(public, params={"b": "example"}).json()["data"]["christmas_enabled"] is False
+        assert client.get(public).json()["data"].get("christmas_enabled", False) is False
+        assert client.get(public, params={"b": "example"}).json()["data"].get("christmas_enabled", False) is False
     finally:
         app.dependency_overrides.pop(get_current_superadmin, None)
