@@ -301,9 +301,11 @@ async def _start_background_tasks():
     # Infrastructure monitoring: rollups + retention, and the fleet checks
     # (offline agents, certificates, Marzban nodes, alert delivery).
     from backend.services.monitoring.runner import run_fleet_loop, run_rollup_loop
+    from backend.services.monitoring.renewals import run_loop as run_renewals_loop
 
     asyncio.create_task(_supervised("monitoring_rollup", run_rollup_loop))
     asyncio.create_task(_supervised("monitoring_fleet", run_fleet_loop))
+    asyncio.create_task(_supervised("server_renewals", run_renewals_loop))
 
     # Start top-up bot if BOT_TOKEN is configured
     from backend.bot.service import start_bot

@@ -13,7 +13,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from backend.services.monitoring import rollup, store
+from backend.services.monitoring import renewals, rollup, store
 
 MAX_SERIES = 8
 MAX_POINTS = 2000
@@ -154,6 +154,7 @@ def fleet(conn: sqlite3.Connection, servers: list[dict], at: datetime) -> dict:
         out.append({
             "id": sid,
             "name": srv["name"],
+            "renewal": renewals.state(conn, sid, srv.get("token", ""), renewals.today(at)),
             "role": cfg.get("role") or "",
             "location": cfg.get("location") or "",
             "status": status,
@@ -222,6 +223,7 @@ def server_detail(conn: sqlite3.Connection, server: dict, at: datetime) -> dict:
     return {
         "id": sid,
         "name": server["name"],
+        "renewal": renewals.state(conn, sid, server.get("token", ""), renewals.today(at)),
         "status": status,
         "severity": severity,
         "last_seen_at": store.iso(last_beat) if last_beat else None,

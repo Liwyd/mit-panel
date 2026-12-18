@@ -7,6 +7,9 @@ contract's shapes as they are (no success/message wrapper).
 
 from __future__ import annotations
 
+from decimal import Decimal
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -15,7 +18,7 @@ from backend.auth.auth import get_current_superadmin
 from backend.db import crud
 from backend.db.engin import get_db
 from backend.services.monitoring import admin as mon_admin
-from backend.services.monitoring import alerts, commands, insights, store, views
+from backend.services.monitoring import alerts, commands, insights, renewals, store, views
 from backend.utils.logger import logger
 
 router = APIRouter(
@@ -58,7 +61,14 @@ def _server_or_404(db: Session, server_id: int):
 
 def _server_dict(s) -> dict:
     return {"id": s.id, "name": s.name, "created_at": s.created_at, "last_seen_at": s.last_seen_at,
-            "cpu_cores": s.cpu_cores}
+            "cpu_cores": s.cpu_cores, "token": s.token}
+
+
+class RenewalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    amount: Decimal | None = None
+    currency: Literal["TOMAN", "USD", "EUR"] = "TOMAN"
+    day: int | None = Field(default=None, ge=1, le=31, strict=True)
 
 
 def _ids(raw: str | None, limit: int = views.MAX_SERIES) -> list[int]:
@@ -77,6 +87,35 @@ def _ids(raw: str | None, limit: int = views.MAX_SERIES) -> list[int]:
 
 
 # --------------------------------------------------------------------- fleet
+
+
+@router.get("/renewals", description="Upcoming configured server renewals")
+def get_renewals(db: Session = Depends(get_db)):
+    on = renewals.today(store.now())
+    with store.connect() as conn:
+        items = []
+        for server in crud.get_all_servers(db):
+            entry = renewals.state(conn, server.id, server.token, on)
+            if entry["day"] is not None:
+                items.append({"server_id": server.id, "server_name": server.name, **entry})
+    return {"items": sorted(items, key=lambda item: (item["next_renewal_date"], item["server_name"]))}
+
+
+@router.get("/servers/{server_id}/renewal", description="Server renewal settings")
+def get_renewal(server_id: int, db: Session = Depends(get_db)):
+    server = _server_or_404(db, server_id)
+    with store.connect() as conn:
+        return renewals.state(conn, server.id, server.token, renewals.today(store.now()))
+
+
+@router.put("/servers/{server_id}/renewal", description="Set or disable a server's monthly renewal")
+def put_renewal(server_id: int, body: RenewalIn, db: Session = Depends(get_db)):
+    server = _server_or_404(db, server_id)
+    try:
+        return renewals.configure(server.id, server.token, server.name, body.amount, body.currency,
+                                  body.day, renewals.today(store.now()))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/fleet", description="Every server with its latest numbers, status and alerts")
