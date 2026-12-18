@@ -1,238 +1,153 @@
 import './ChristmasScene.css'
 
-// Seeded details keep the painted needles and snow identical across renders.
-function noise(n: number) {
-    const x = Math.sin(n * 127.1 + 311.7) * 43758.5453
-    return x - Math.floor(x)
-}
-
-const tiers = [
-    { y: 87, w: 42, h: 63 },
-    { y: 119, w: 65, h: 72 },
-    { y: 157, w: 87, h: 79 },
-    { y: 200, w: 110, h: 84 },
-    { y: 246, w: 133, h: 92 },
-    { y: 295, w: 153, h: 96 },
-    { y: 345, w: 172, h: 104 },
-    { y: 398, w: 188, h: 107 },
-]
-
-const baubles = [
-    [-23, 137, 8, 0], [36, 166, 9, 1], [-58, 206, 11, 1],
-    [13, 218, 10, 0], [73, 247, 12, 0], [-83, 280, 11, 0],
-    [-24, 289, 13, 1], [49, 317, 12, 1], [-113, 344, 13, 1],
-    [10, 359, 12, 0], [101, 385, 14, 0], [-70, 398, 14, 0],
-    [-139, 441, 12, 0], [-18, 445, 15, 1], [62, 457, 12, 1],
-]
-
-const strings = [
-    'M-43 150 Q-4 171 50 155',
-    'M-72 190 Q-13 218 75 199',
-    'M-101 239 Q-16 273 103 246',
-    'M-124 290 Q-28 331 127 299',
-    'M-146 345 Q-38 391 151 352',
-    'M-168 401 Q-42 452 170 412',
-    'M-180 454 Q-32 503 184 466',
-]
-
-function Tree() {
-    return (
-        <svg className="xmas-tree" viewBox="0 0 430 600" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-                <linearGradient id="xm-fir" x1="0" y1="0" x2="1" y2="1">
-                    <stop stopColor="#51846c" /><stop offset=".32" stopColor="#255b47" />
-                    <stop offset=".72" stopColor="#12392e" /><stop offset="1" stopColor="#09291f" />
-                </linearGradient>
-                <linearGradient id="xm-gold" x1="0" y1="0" x2="1" y2=".8">
-                    <stop stopColor="#fff5c3" /><stop offset=".28" stopColor="#e9b65a" />
-                    <stop offset=".52" stopColor="#a26324" /><stop offset=".76" stopColor="#f4cb70" /><stop offset="1" stopColor="#87511c" />
-                </linearGradient>
-                <radialGradient id="xm-red" cx=".28" cy=".2" r=".85">
-                    <stop stopColor="#ffd5aa" /><stop offset=".17" stopColor="#ef6750" />
-                    <stop offset=".42" stopColor="#bd272b" /><stop offset=".78" stopColor="#78151f" /><stop offset="1" stopColor="#4a1018" />
-                </radialGradient>
-                <radialGradient id="xm-bauble" cx=".28" cy=".2" r=".85">
-                    <stop stopColor="#fffbd3" /><stop offset=".22" stopColor="#f0c469" />
-                    <stop offset=".62" stopColor="#bd7e2c" /><stop offset="1" stopColor="#6d4119" />
-                </radialGradient>
-                <radialGradient id="xm-bulb">
-                    <stop stopColor="#fffde1" /><stop offset=".23" stopColor="#ffdc84" stopOpacity=".95" />
-                    <stop offset=".55" stopColor="#ffb238" stopOpacity=".38" /><stop offset="1" stopColor="#ff9a20" stopOpacity="0" />
-                </radialGradient>
-                <linearGradient id="xm-frost" x1="0" y1="0" x2="0" y2="1">
-                    <stop stopColor="#fffef5" /><stop offset=".45" stopColor="#e4eee6" /><stop offset="1" stopColor="#9cbab0" stopOpacity=".38" />
-                </linearGradient>
-                <linearGradient id="xm-tree-snow-fade" gradientUnits="userSpaceOnUse" x1="0" x2="430">
-                    <stop stopColor="white" stopOpacity="0" /><stop offset=".14" stopColor="white" />
-                    <stop offset=".76" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
-                </linearGradient>
-                <mask id="xm-tree-snow-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="430" height="600">
-                    <rect width="430" height="600" fill="url(#xm-tree-snow-fade)" />
-                </mask>
-                <filter id="xm-tree-shadow" x="-35%" y="-20%" width="180%" height="150%">
-                    <feGaussianBlur stdDeviation="9" />
-                </filter>
-            </defs>
-            <ellipse cx="213" cy="555" rx="195" ry="25" fill="#183d35" opacity=".19" filter="url(#xm-tree-shadow)" />
-            <g transform="translate(207 0) rotate(-14 0 505)">
-                <path d="M-11 429 L-14 528 Q0 537 15 527 L10 429Z" fill="#694329" />
-                {tiers.map(({ y, w, h }, tier) => (
-                    <g key={y}>
-                        <path d={`M0 ${y - 18} Q${w * .27} ${y + h * .30} ${w} ${y + h * .79}
-                            Q${w * .95} ${y + h * .98} ${w * .69} ${y + h * .89}
-                            L${w * .59} ${y + h * 1.02} L${w * .36} ${y + h * .94}
-                            Q0 ${y + h * 1.13} ${-w * .4} ${y + h * .94}
-                            L${-w * .65} ${y + h * 1.02} L${-w * .72} ${y + h * .9}
-                            Q${-w * .97} ${y + h * .99} ${-w} ${y + h * .78}
-                            Q${-w * .29} ${y + h * .3} 0 ${y - 18}Z`} fill="url(#xm-fir)" />
-                        {Array.from({ length: 19 }, (_, j) => {
-                            const side = j < 9 ? -1 : 1
-                            const t = (j < 9 ? 9 - j : j - 9) / 9
-                            const endX = side * w * (0.13 + .85 * t)
-                            const endY = y + h * (.99 - .19 * t) + noise(tier * 70 + j) * 5
-                            const startX = endX * .38
-                            const startY = y + h * .38
-                            return <g key={j}>
-                                <path d={`M${startX} ${startY} Q${endX * .85} ${endY - 15} ${endX} ${endY}`}
-                                    stroke="#548064" strokeWidth="1.5" opacity=".68" />
-                                {Array.from({ length: 9 }, (_, k) => {
-                                    const p = (k + 1) / 10
-                                    const x = startX + (endX - startX) * p
-                                    const yy = startY + (endY - startY) * p
-                                    const len = (5 + noise(tier * 300 + j * 13 + k) * 8) * (w / 150 + .45)
-                                    return <path key={k} d={`M${x} ${yy} q${side * len * .5} ${-len * .55} ${side * len} ${-len * .55}
-                                        q${-side * len * .45} ${len * .25} ${-side * len} ${len * .55}
-                                        M${x} ${yy} q${side * len * .55} ${len * .08} ${side * len * .72} ${len * .67}
-                                        q${-side * len * .36} ${-len * .37} ${-side * len * .72} ${-len * .67}`}
-                                        fill={['#629275', '#39775a', '#7b9970', '#174c37'][(j + k + tier) % 4]} opacity=".86" />
-                                })}
-                            </g>
-                        })}
-                        <path d={`M${-w * .91} ${y + h * .75} Q${-w * .67} ${y + h * .72} ${-w * .43} ${y + h * .48}
-                            Q${-w * .16} ${y + h * .30} 0 ${y + h * .09}
-                            Q${w * .24} ${y + h * .42} ${w * .54} ${y + h * .58}
-                            Q${w * .29} ${y + h * .55} ${w * .13} ${y + h * .47}
-                            Q${-w * .06} ${y + h * .58} ${-w * .24} ${y + h * .58}
-                            Q${-w * .48} ${y + h * .8} ${-w * .65} ${y + h * .77}
-                            Q${-w * .79} ${y + h * .85} ${-w * .91} ${y + h * .75}Z`}
-                            fill="url(#xm-frost)" opacity={.36 + tier * .018} />
-                    </g>
-                ))}
-                {strings.map((d, row) => <g key={d}>
-                    <path d={d} stroke="#96672d" strokeWidth="2.1" />
-                    {Array.from({ length: 7 + row * 2 }, (_, n) => {
-                        const count = 7 + row * 2
-                        const t = (n + .5) / count
-                        const w = [47, 74, 102, 126, 149, 169, 182][row]
-                        const y = [152, 195, 243, 294, 348, 405, 460][row] + Math.sin(t * Math.PI) * [11, 14, 17, 21, 24, 26, 28][row]
-                        const x = -w + t * w * 2
-                        return <g key={n} className="xmas-light" style={{ animationDelay: `${-noise(row * 20 + n) * 4}s` }}>
-                            <circle cx={x} cy={y + 3} r="11" fill="url(#xm-bulb)" />
-                            <ellipse cx={x} cy={y + 3} rx="2.3" ry="3.3" fill="#fff3bc" />
-                        </g>
-                    })}
+// Miniature enamel and gilded ornaments, drawn in their own small display spaces.
+function MiniTree() {
+    const lights = [
+        [67, 55], [87, 67], [56, 81], [77, 89], [101, 96],
+        [44, 108], [65, 117], [90, 119], [114, 125],
+        [34, 137], [54, 147], [78, 149], [103, 151], [125, 146],
+    ]
+    return <svg className="xmas-tree" viewBox="0 0 160 200" fill="none">
+        <defs>
+            <radialGradient id="mini-fir" cx=".28" cy=".22" r=".92">
+                <stop stopColor="#a1c49b" /><stop offset=".24" stopColor="#4d9066" />
+                <stop offset=".53" stopColor="#226343" /><stop offset=".79" stopColor="#12432e" /><stop offset="1" stopColor="#082c22" />
+            </radialGradient>
+            <linearGradient id="mini-gold" x1="0" y1="0" x2="1" y2="1">
+                <stop stopColor="#fff4c4" /><stop offset=".24" stopColor="#efc66c" />
+                <stop offset=".5" stopColor="#ad7024" /><stop offset=".72" stopColor="#f9d681" /><stop offset="1" stopColor="#82501c" />
+            </linearGradient>
+            <radialGradient id="mini-red" cx=".28" cy=".2" r=".85">
+                <stop stopColor="#ffe1b6" /><stop offset=".18" stopColor="#f96a54" /><stop offset=".48" stopColor="#c72931" />
+                <stop offset=".8" stopColor="#801924" /><stop offset="1" stopColor="#4c1220" />
+            </radialGradient>
+            <radialGradient id="mini-pearl" cx=".27" cy=".18" r=".85">
+                <stop stopColor="#fffce1" /><stop offset=".25" stopColor="#f9d27f" /><stop offset=".64" stopColor="#bd8034" /><stop offset="1" stopColor="#70431d" />
+            </radialGradient>
+            <radialGradient id="mini-glow">
+                <stop stopColor="#fffbe0" /><stop offset=".2" stopColor="#ffe6a1" stopOpacity=".9" />
+                <stop offset=".55" stopColor="#ffba45" stopOpacity=".3" /><stop offset="1" stopColor="#ffac33" stopOpacity="0" />
+            </radialGradient>
+            <radialGradient id="mini-snow" cx=".4" cy=".2" r=".8">
+                <stop stopColor="#fffef5" /><stop offset=".45" stopColor="#e9f1ed" /><stop offset=".8" stopColor="#aabfbd" /><stop offset="1" stopColor="#728f90" stopOpacity="0" />
+            </radialGradient>
+            <radialGradient id="mini-shadow">
+                <stop stopColor="#102d25" stopOpacity=".45" /><stop offset="1" stopColor="#102d25" stopOpacity="0" />
+            </radialGradient>
+        </defs>
+        <ellipse cx="81" cy="188" rx="72" ry="11" fill="url(#mini-shadow)" />
+        <path d="M12 184 Q22 174 40 177 Q53 169 71 174 Q92 168 111 176 Q136 174 150 186 Q132 195 82 195 Q29 195 12 184" fill="url(#mini-snow)" />
+        <g transform="rotate(-9 80 175)">
+            <path d="M73 151 L71 180 Q80 185 88 179 L85 150Z" fill="#79502b" />
+            {[
+                'M80 91 Q68 124 25 153 Q15 161 23 166 Q45 176 77 166 Q99 176 134 165 Q143 160 133 153 Q101 132 80 91Z',
+                'M80 66 Q69 92 36 122 Q26 132 35 136 Q53 144 77 134 Q96 143 122 135 Q132 131 122 122 Q93 100 80 66Z',
+                'M80 44 Q70 68 47 91 Q39 100 47 104 Q62 111 78 102 Q96 110 112 104 Q121 100 112 91 Q91 69 80 44Z',
+                'M80 29 Q72 47 58 64 Q52 72 59 75 Q70 81 80 73 Q93 80 101 75 Q107 71 100 63 Q87 48 80 29Z',
+            ].map((d, i) => <g key={d}>
+                <path d={d} transform="translate(0 2.5)" fill="#0c3528" opacity=".8" />
+                <path d={d} fill="url(#mini-fir)" />
+                <path d={[
+                    'M29 155 Q57 134 75 110 M42 162 Q60 149 70 130 M92 133 Q105 153 126 158',
+                    'M41 126 Q63 104 74 84 M91 102 Q102 119 117 127',
+                    'M52 94 Q69 76 76 57 M90 70 Q98 88 108 95',
+                    'M63 66 Q74 50 79 38',
+                ][i]} stroke="#a3c893" strokeWidth="2" strokeLinecap="round" opacity=".53" />
+                <path d={[
+                    'M24 161 Q46 170 76 160 Q105 171 136 160',
+                    'M35 131 Q54 138 77 128 Q99 139 124 130',
+                    'M47 100 Q64 106 79 97 Q97 107 113 99',
+                    'M59 72 Q70 76 80 69 Q92 77 101 71',
+                ][i]} stroke="#184c35" strokeWidth="2" opacity=".7" />
+            </g>)}
+            <path d="M58 78 Q77 88 101 79 M43 104 Q72 119 116 105 M28 135 Q72 154 131 136 M24 158 Q68 173 135 157"
+                stroke="#d3a553" strokeWidth="1.7" strokeLinecap="round" />
+            {lights.map(([x, y], i) => <g key={i} className="mini-light" style={{ animationDelay: `${-(i % 7) * .43}s` }}>
+                <circle cx={x} cy={y} r="7" fill="url(#mini-glow)" />
+                <circle cx={x} cy={y} r="1.7" fill="#fff3bc" />
+            </g>)}
+            {[[65, 69, 4], [91, 87, 4.7], [53, 105, 5], [80, 112, 5.7], [107, 120, 5],
+                [39, 136, 5.5], [66, 143, 6], [99, 145, 6], [121, 152, 4.7]].map(([x, y, r], i) =>
+                <g key={i}>
+                    <rect x={x - 1.5} y={y - r - 2} width="3" height="3" rx=".7" fill="url(#mini-gold)" />
+                    <circle cx={x} cy={y + 1} r={r + .5} fill="#0b3025" opacity=".45" />
+                    <circle cx={x} cy={y} r={r} fill={i % 3 ? 'url(#mini-red)' : 'url(#mini-pearl)'} />
                 </g>)}
-                {baubles.map(([x, y, r, color], i) => <g key={i}>
-                    <path d={`M${x} ${y - r - 9} v7`} stroke="#d6b66e" strokeWidth="1" />
-                    <rect x={x - r * .26} y={y - r - 3} width={r * .52} height="5" rx="1.2" fill="url(#xm-gold)" />
-                    <circle cx={x} cy={y + 1} r={r + 1} fill="#071d15" opacity=".25" />
-                    <circle cx={x} cy={y} r={r} fill={color ? 'url(#xm-bauble)' : 'url(#xm-red)'} />
-                    <path d={`M${x - r * .65} ${y - r * .2} q1 -5 5 -6`} stroke="#fff9dc" strokeWidth="1.6" strokeLinecap="round" opacity=".7" />
-                </g>)}
-                <g transform="translate(0 60)">
-                    <path d="M0 -34 L8 -11 L32 -10 L13 5 L20 28 L0 14 L-20 28 L-13 5 L-32 -10 L-8 -11Z" fill="url(#xm-gold)" stroke="#f8d77f" strokeWidth="1.5" />
-                    <path d="M0 -34 V0 L8 -11 M32 -10 L0 0 L13 5 M20 28 L0 0 L0 14 M-20 28 L0 0 L-13 5 M-32 -10 L0 0 L-8 -11" stroke="#fff0b0" strokeWidth="1" opacity=".8" />
-                    <circle r="3" fill="#fff2b0" />
-                </g>
+            <g className="mini-star">
+                <path d="M80 9 L83.5 18 L93 18.5 L85.5 25 L88 34 L80 29 L72 34 L74.5 25 L67 18.5 L76.5 18Z"
+                    fill="url(#mini-gold)" stroke="#ffdf91" strokeWidth="1" strokeLinejoin="round" />
+                <path d="M80 9 V23 L83.5 18 M93 18.5 L80 23 L85.5 25 M88 34 L80 23 V29 M72 34 L80 23 L74.5 25"
+                    stroke="#fff0b0" strokeWidth=".8" />
             </g>
-            <g mask="url(#xm-tree-snow-mask)">
-            <path d="M0 533 Q24 522 56 526 Q82 511 113 517 Q145 504 176 516 Q216 503 242 521 Q282 511 310 526 Q351 515 380 533 Q404 527 430 536 V600 H0Z" fill="url(#xm-frost)" />
-            <path d="M0 546 Q40 531 83 538 T166 532 T252 539 T339 537 T430 546" stroke="#fff" strokeWidth="3" opacity=".65" />
-            {Array.from({ length: 95 }, (_, i) => <circle key={i} cx={noise(i + 900) * 430}
-                cy={557 + noise(i + 1200) * 40} r={.5 + noise(i + 1300) * 1.5} fill={i % 3 ? '#fff' : '#a9c5bb'} opacity=".65" />)}
-            </g>
-        </svg>
-    )
+        </g>
+        <path d="M15 185 Q31 180 47 184 Q67 174 86 180 Q106 177 126 185 Q138 182 148 187 Q108 194 64 191 Q32 192 15 185"
+            fill="url(#mini-snow)" />
+        <path d="M31 184 Q44 181 58 184 M89 183 Q104 181 117 184" stroke="#fff" strokeWidth="1.7" strokeLinecap="round" opacity=".8" />
+    </svg>
 }
 
-function Sleigh() {
-    return (
-        <svg className="xmas-sleigh" viewBox="0 0 400 255" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-                <linearGradient id="xm-sleigh-red" x1="0" y1="0" x2=".2" y2="1">
-                    <stop stopColor="#f27555" /><stop offset=".26" stopColor="#c93935" />
-                    <stop offset=".62" stopColor="#922329" /><stop offset="1" stopColor="#551722" />
-                </linearGradient>
-                <linearGradient id="xm-sleigh-gold" x1="0" y1="0" x2="1" y2="1">
-                    <stop stopColor="#fff3b7" /><stop offset=".24" stopColor="#e6b458" />
-                    <stop offset=".5" stopColor="#a46a27" /><stop offset=".74" stopColor="#f7cf71" /><stop offset="1" stopColor="#946024" />
-                </linearGradient>
-                <linearGradient id="xm-sleigh-snow" x1="0" y1="0" x2="0" y2="1">
-                    <stop stopColor="#fffef7" /><stop offset="1" stopColor="#b5cec4" />
-                </linearGradient>
-                <linearGradient id="xm-sleigh-snow-fade" gradientUnits="userSpaceOnUse" x1="0" x2="400">
-                    <stop stopColor="white" stopOpacity="0" /><stop offset=".15" stopColor="white" />
-                    <stop offset=".85" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
-                </linearGradient>
-                <mask id="xm-sleigh-snow-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="400" height="255">
-                    <rect width="400" height="255" fill="url(#xm-sleigh-snow-fade)" />
-                </mask>
-                <filter id="xm-sleigh-shadow" x="-40%" y="-80%" width="180%" height="260%">
-                    <feGaussianBlur stdDeviation="7" />
-                </filter>
-            </defs>
-            <ellipse cx="214" cy="226" rx="153" ry="14" fill="#17392e" opacity=".2" filter="url(#xm-sleigh-shadow)" />
-            <g transform="rotate(12 205 145)">
-                <path d="M92 179 L108 212 M250 171 L267 206 M69 215 Q52 207 59 194 Q63 188 70 191 Q76 196 70 200
-                    M65 213 Q88 232 122 223 L281 200 Q320 194 327 171"
-                    stroke="#855323" strokeWidth="7" strokeLinecap="round" />
-                <path d="M69 215 Q91 227 122 220 L281 197 Q316 191 325 173" stroke="url(#xm-sleigh-gold)" strokeWidth="4" strokeLinecap="round" />
-                <path d="M98 183 L112 210 M252 176 L267 204" stroke="url(#xm-sleigh-gold)" strokeWidth="5" />
-                <g transform="rotate(-13 146 99)">
-                    <rect x="101" y="58" width="50" height="48" rx="2" fill="#416e60" />
-                    <path d="M101 63 L151 63 M110 58 V106 M143 58 V106" stroke="#799589" strokeWidth="1" opacity=".6" />
-                    <path d="M123 58 H131 V106 H123Z M101 71 H151 V78 H101Z" fill="url(#xm-sleigh-gold)" />
-                    <path d="M127 58 Q103 58 110 49 Q118 43 127 58 Q135 42 143 49 Q149 56 127 58" stroke="#eac679" strokeWidth="3" />
-                </g>
-                <g transform="rotate(9 189 89)">
-                    <rect x="157" y="48" width="64" height="60" rx="2" fill="url(#xm-sleigh-red)" />
-                    <path d="M185 48 H194 V108 H185Z M157 66 H221 V74 H157Z" fill="url(#xm-sleigh-gold)" />
-                    <path d="M190 48 Q165 45 172 37 Q179 31 190 48 Q204 28 212 36 Q218 43 190 48" stroke="#eac679" strokeWidth="3" />
-                </g>
-                <g transform="rotate(16 238 102)">
-                    <rect x="218" y="74" width="42" height="43" rx="2" fill="#ddad5c" />
-                    <path d="M237 74 H243 V117 H237Z M218 85 H260 V91 H218Z" fill="#9d2829" />
-                    <path d="M240 74 Q222 70 227 64 Q233 60 240 74 Q251 60 256 65 Q261 71 240 74" stroke="#a72c2b" strokeWidth="3" />
-                </g>
-                <path d="M57 89 Q44 75 50 60 Q55 46 69 49 Q79 52 75 62 Q71 70 63 65
-                    Q63 95 104 112 Q175 141 251 108 Q285 95 299 71
-                    Q305 58 317 59 Q329 61 327 74 Q325 83 317 82
-                    Q307 153 261 177 Q220 197 132 190 Q77 186 63 144Z" fill="url(#xm-sleigh-red)" stroke="#74201e" strokeWidth="1.5" />
-                <path d="M56 89 Q72 112 108 122 Q179 149 253 118 Q294 102 311 81" stroke="url(#xm-sleigh-gold)" strokeWidth="5" strokeLinecap="round" />
-                <path d="M69 139 Q84 177 134 181 Q219 193 259 169 Q297 148 311 93" stroke="url(#xm-sleigh-gold)" strokeWidth="3" />
-                <path d="M87 145 Q100 162 122 164 Q143 167 141 153 Q139 141 129 145 Q121 149 128 155
-                    M143 165 Q162 174 180 158 Q194 143 204 151 Q214 159 203 164 Q194 167 192 159
-                    M211 166 Q238 166 251 146 Q260 129 270 134 Q278 141 268 146"
-                    stroke="url(#xm-sleigh-gold)" strokeWidth="2.8" strokeLinecap="round" />
-                <path d="M63 65 Q59 92 83 106 M317 82 Q309 117 297 133" stroke="#ffd889" strokeWidth="3" strokeLinecap="round" />
-                <path d="M80 106 Q96 110 110 116 Q125 120 135 118 Q147 118 155 124 Q166 127 179 124
-                    Q193 122 208 125 Q220 126 237 118 Q249 115 256 115 Q238 131 212 134
-                    Q144 145 99 122Z" fill="url(#xm-sleigh-snow)" />
-                <circle cx="64" cy="56" r="4" fill="url(#xm-sleigh-gold)" />
-                <circle cx="317" cy="68" r="4" fill="url(#xm-sleigh-gold)" />
+function MiniSleigh() {
+    return <svg className="xmas-sleigh" viewBox="0 0 170 115" fill="none">
+        <defs>
+            <linearGradient id="mini-sleigh-body" x1="0" y1="0" x2=".2" y2="1">
+                <stop stopColor="#ff9971" /><stop offset=".22" stopColor="#e74a42" /><stop offset=".53" stopColor="#b22730" />
+                <stop offset=".8" stopColor="#781925" /><stop offset="1" stopColor="#4e1220" />
+            </linearGradient>
+            <linearGradient id="mini-sleigh-gold" x1="0" y1="0" x2="1" y2="1">
+                <stop stopColor="#fff5c3" /><stop offset=".26" stopColor="#edc574" /><stop offset=".52" stopColor="#ad7129" />
+                <stop offset=".73" stopColor="#f8d67f" /><stop offset="1" stopColor="#85501d" />
+            </linearGradient>
+            <linearGradient id="mini-box-green" x1="0" y1="0" x2="1" y2="1">
+                <stop stopColor="#8aba99" /><stop offset=".5" stopColor="#39795b" /><stop offset="1" stopColor="#154936" />
+            </linearGradient>
+        </defs>
+        <ellipse cx="85" cy="103" rx="78" ry="10" fill="url(#mini-shadow)" />
+        <path d="M7 101 Q23 92 44 96 Q66 89 92 95 Q122 90 142 96 Q157 95 166 102 Q143 111 88 110 Q31 112 7 101"
+            fill="url(#mini-snow)" />
+        <g transform="rotate(8 85 77)">
+            <path d="M40 77 L46 94 M114 73 L123 93 M26 93 Q21 88 25 85 Q29 82 32 86
+                M26 93 Q35 101 51 98 L132 91 Q149 90 153 79" stroke="#88521f" strokeWidth="5" strokeLinecap="round" />
+            <path d="M40 77 L47 93 M114 73 L123 91 M27 93 Q35 99 51 96 L132 89 Q148 88 152 79"
+                stroke="url(#mini-sleigh-gold)" strokeWidth="3" strokeLinecap="round" />
+            <g className="mini-gift">
+                <path d="M48 30 L66 26 L78 32 L61 37Z" fill="#a3c6a4" />
+                <path d="M48 30 L61 37 V54 L48 47Z" fill="#4a8d69" />
+                <path d="M61 37 L78 32 V49 L61 54Z" fill="url(#mini-box-green)" />
+                <path d="M54 33 L58 35 V52 L54 50Z M65 36 L69 35 V51 L65 52Z M52 29 L56 28 L69 34 L65 35Z"
+                    fill="url(#mini-sleigh-gold)" />
+                <path d="M60 29 Q47 28 51 24 Q55 21 60 29 Q66 19 70 23 Q73 27 60 29"
+                    stroke="url(#mini-sleigh-gold)" strokeWidth="2" strokeLinecap="round" />
             </g>
-            <g mask="url(#xm-sleigh-snow-mask)">
-            <path d="M18 224 Q47 216 75 224 Q95 216 123 223 Q157 215 186 224 Q221 215 250 221
-                Q280 214 307 221 Q338 213 360 223 Q377 218 400 226 V255 H0 V235Z" fill="url(#xm-sleigh-snow)" />
-            <path d="M4 237 Q42 225 78 232 T154 230 T230 230 T309 229 T398 237" stroke="#fff" strokeWidth="2.5" opacity=".7" />
-            {Array.from({ length: 55 }, (_, i) => <circle key={i} cx={noise(i + 1800) * 400} cy={234 + noise(i + 1900) * 20}
-                r={.5 + noise(i + 2000) * 1.3} fill={i % 3 ? '#fff' : '#a6c1b6'} opacity=".7" />)}
+            <g>
+                <path d="M73 20 L91 16 L106 22 L88 28Z" fill="#ff9875" />
+                <path d="M73 20 L88 28 V48 L73 41Z" fill="#d9423b" />
+                <path d="M88 28 L106 22 V42 L88 48Z" fill="url(#mini-sleigh-body)" />
+                <path d="M79 23 L83 25 V45 L79 43Z M94 26 L98 25 V45 L94 46Z M78 19 L82 18 L99 24 L95 26Z"
+                    fill="url(#mini-sleigh-gold)" />
+                <path d="M89 18 Q75 17 79 12 Q84 9 89 18 Q95 8 100 12 Q103 16 89 18"
+                    stroke="url(#mini-sleigh-gold)" strokeWidth="2" strokeLinecap="round" />
             </g>
-        </svg>
-    )
+            <path d="M20 38 Q13 32 16 25 Q19 20 24 22 Q29 24 26 29 Q24 32 21 29
+                Q23 43 43 49 Q84 64 120 44 Q137 37 143 27 Q147 21 151 25 Q156 29 151 34
+                Q146 62 130 74 Q113 87 62 82 Q34 81 26 64Z"
+                fill="url(#mini-sleigh-body)" stroke="#8b2928" strokeWidth="1" />
+            <path d="M20 35 Q28 47 46 51 Q86 64 122 46 Q139 38 146 29"
+                stroke="url(#mini-sleigh-gold)" strokeWidth="3.2" strokeLinecap="round" />
+            <path d="M30 62 Q38 77 65 78 Q110 84 128 71 Q142 58 147 36"
+                stroke="url(#mini-sleigh-gold)" strokeWidth="1.8" strokeLinecap="round" />
+            <path d="M40 62 Q50 75 62 70 Q68 66 64 62 Q60 59 57 64 M68 71 Q79 77 90 67 Q98 60 102 65 Q105 70 98 72
+                M107 71 Q121 70 127 59 Q132 52 135 56"
+                stroke="url(#mini-sleigh-gold)" strokeWidth="1.9" strokeLinecap="round" />
+            <path d="M35 45 Q46 47 55 51 Q65 53 73 52 Q84 51 94 55 Q106 55 119 48 Q109 58 91 60 Q58 61 35 45"
+                fill="url(#mini-snow)" />
+            <circle cx="21" cy="25" r="2.8" fill="url(#mini-sleigh-gold)" />
+            <circle cx="149" cy="28" r="2.8" fill="url(#mini-sleigh-gold)" />
+            <path className="mini-glint" d="M119 49 l1 -4 1 4 4 1 -4 1 -1 4 -1 -4 -4 -1Z" fill="#fff4cc" />
+        </g>
+    </svg>
 }
 
-/** Decorative artwork anchored to the viewport edges. */
+/** Small decorative ornaments at the lower corners of the login screen. */
 export function ChristmasScene() {
-    return <div className="xmas-scene" aria-hidden="true"><Tree /><Sleigh /></div>
+    return <div className="xmas-scene" aria-hidden="true"><MiniTree /><MiniSleigh /></div>
 }

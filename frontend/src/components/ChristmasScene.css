@@ -6,43 +6,55 @@
     pointer-events: none;
     user-select: none;
 }
-.xmas-scene .xmas-tree {
-    position: absolute;
-    left: max(2.5vw, calc((100vw - 1600px) / 2));
-    bottom: -2px;
-    width: min(28vw, 400px);
-    height: auto;
-    max-height: 76vh;
-    overflow: visible;
-}
+.xmas-scene .xmas-tree,
 .xmas-scene .xmas-sleigh {
     position: absolute;
-    right: max(-16px, calc((100vw - 1600px) / 2));
-    bottom: -2px;
-    width: min(29vw, 385px);
+    bottom: 1px;
     height: auto;
-    max-height: 38vh;
+    overflow: visible;
 }
-.xmas-light {
-    animation: xmas-twinkle 3.8s ease-in-out infinite;
+.xmas-scene .xmas-tree {
+    left: max(2.5vw, calc((100vw - 1600px) / 2));
+    width: 130px;
 }
-@keyframes xmas-twinkle {
+.xmas-scene .xmas-sleigh {
+    right: max(2.5vw, calc((100vw - 1600px) / 2));
+    width: 122px;
+}
+.mini-light { animation: mini-twinkle 3s ease-in-out infinite; }
+.mini-star {
+    transform-origin: 80px 31px;
+    animation: mini-star-sway 4.8s ease-in-out infinite;
+}
+.mini-gift {
+    transform-origin: 62px 52px;
+    animation: mini-gift-bob 5s ease-in-out infinite;
+}
+.mini-glint { animation: mini-glint 4.2s ease-in-out infinite; }
+@keyframes mini-twinkle {
     0%, 100% { opacity: 1; }
-    48% { opacity: .48; }
-    70% { opacity: .85; }
+    48% { opacity: .46; }
+    72% { opacity: .82; }
+}
+@keyframes mini-star-sway {
+    0%, 100% { transform: rotate(-3deg); }
+    50% { transform: rotate(4deg); }
+}
+@keyframes mini-gift-bob {
+    0%, 82%, 100% { transform: rotate(0); }
+    88% { transform: rotate(-3deg); }
+    94% { transform: rotate(2deg); }
+}
+@keyframes mini-glint {
+    0%, 65%, 100% { opacity: 0; }
+    76% { opacity: 1; }
+    86% { opacity: 0; }
 }
 @media (max-width: 760px) {
-    .xmas-scene .xmas-tree {
-        width: min(20vw, 120px);
-        left: 8px;
-        max-height: 17vh;
-    }
-    .xmas-scene .xmas-sleigh {
-        width: min(25vw, 145px);
-        right: 8px;
-        max-height: 16vh;
-    }
+    .xmas-scene .xmas-tree { width: 65px; left: 8px; }
+    .xmas-scene .xmas-sleigh { width: 70px; right: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .xmas-light { animation: none; }
+    .mini-light, .mini-star, .mini-gift, .mini-glint { animation: none; }
+    .mini-glint { opacity: 0; }
 }
