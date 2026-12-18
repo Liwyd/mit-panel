@@ -8,10 +8,9 @@ import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { fa, faFactor, parseNumber } from './format'
 
-type EditableKey = 'cost_per_gb' | 'traffic_multiplier' | 'fixed_monthly_cost' | 'monthly_revenue_target'
+type EditableKey = 'traffic_multiplier' | 'fixed_monthly_cost' | 'monthly_revenue_target'
 
 const FIELDS: { key: EditableKey; label: string; hint: string; min: number; max: number; decimal?: boolean }[] = [
-    { key: 'cost_per_gb', label: 'هزینه هر گیگ', hint: 'تومان؛ بهای تمام‌شده‌ی هر گیگ ترافیک واقعی', min: 0, max: 1_000_000 },
     {
         key: 'traffic_multiplier',
         label: 'ضریب ترافیک',
@@ -20,7 +19,7 @@ const FIELDS: { key: EditableKey; label: string; hint: string; min: number; max:
         max: 10,
         decimal: true,
     },
-    { key: 'fixed_monthly_cost', label: 'هزینه‌های ثابت ماهانه', hint: 'تومان؛ سرور، زیرساخت و حقوق در هر ماه', min: 0, max: 1_000_000_000_000 },
+    { key: 'fixed_monthly_cost', label: 'هزینه ثابت دستی ماهانه', hint: 'تومان؛ حقوق و سایر هزینه‌ها. هزینه سرورها جداگانه اضافه می‌شود.', min: 0, max: 1_000_000_000_000 },
     { key: 'monthly_revenue_target', label: 'هدف فروش ماهانه', hint: 'تومان؛ صفر یعنی بدون هدف', min: 0, max: 1_000_000_000_000 },
 ]
 
@@ -37,7 +36,7 @@ export function SettingsDialog({
 }) {
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
-            <DialogContent dir="rtl" lang="fa" className="profit-page max-w-md">
+            <DialogContent dir="rtl" lang="fa" className="profit-page max-h-[90vh] max-w-md overflow-y-auto">
                 {/* Remounted on every open so the fields always start from what is saved. */}
                 {open && <Form settings={settings} onClose={() => onOpenChange(false)} onSaved={onSaved} />}
             </DialogContent>
@@ -47,7 +46,6 @@ export function SettingsDialog({
 
 function Form({ settings, onClose, onSaved }: { settings: ProfitSettings; onClose: () => void; onSaved: () => void }) {
     const [values, setValues] = useState<Record<EditableKey, string>>({
-        cost_per_gb: fa(settings.cost_per_gb).replace(/٬/g, ''),
         traffic_multiplier: faFactor(settings.traffic_multiplier || 1),
         fixed_monthly_cost: fa(settings.fixed_monthly_cost).replace(/٬/g, ''),
         monthly_revenue_target: fa(settings.monthly_revenue_target).replace(/٬/g, ''),

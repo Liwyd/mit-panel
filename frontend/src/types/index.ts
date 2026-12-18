@@ -520,6 +520,7 @@ export interface MonFleetServer {
     services_bad: number
     /** Days until the nearest certificate expires; null when none is known. */
     certs_min_days: number | null
+    renewal?: import('@/lib/api').ServerRenewal
 }
 
 /** An incident that belongs to no monitored server (a Marzban node not mapped to one). */
@@ -791,6 +792,7 @@ export interface MonServerDetailWire {
     certs: MonCert[]
     config: MonServerConfig
     events: MonEvent[]
+    renewal?: import('@/lib/api').ServerRenewal
 }
 
 /** The server page's model: the wire shape flattened for the tabs. */
@@ -818,6 +820,7 @@ export interface MonServerDetail {
     config: MonServerConfig
     /** Active (unresolved) events. */
     events: MonEvent[]
+    renewal?: import('@/lib/api').ServerRenewal
 }
 
 /** [timestamp, avg, min, max]; the timestamp is an ISO string (or epoch seconds). */

@@ -1,5 +1,5 @@
-import { useMemo } from 'react'
-import { ArrowRight, RefreshCw } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { ArrowRight, RefreshCw, Wallet } from 'lucide-react'
 import { monitoringAPI } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import type { MonRange } from '@/types'
@@ -20,6 +20,8 @@ import { ProcessesTab } from './tabs/ProcessesTab'
 import { SettingsTab } from './tabs/SettingsTab'
 import { SystemTab } from './tabs/SystemTab'
 import type { TabProps } from './tabTypes'
+import { RenewalDialog } from './RenewalDialog'
+import { renewalStatusLabel } from '@/lib/renewal-format'
 
 export type ServerTab =
     | 'overview'
@@ -85,6 +87,7 @@ export function ServerDetail({
     onBack: () => void
 }) {
     const now = useNow()
+    const [renewalOpen, setRenewalOpen] = useState(false)
     const detail = useAsync(() => monitoringAPI.server(serverId), `server:${serverId}`, {
         intervalMs: range === 'live' ? LIVE_POLL_MS : SLOW_POLL_MS,
     })
@@ -147,10 +150,16 @@ export function ServerDetail({
                         </p>
                     </div>
                 </div>
-                <Button variant="outline" size="sm" onClick={detail.reload} className="gap-2" aria-label="به‌روزرسانی">
-                    <RefreshCw className={`h-4 w-4 ${detail.refreshing ? 'animate-spin' : ''}`} />
-                    به‌روزرسانی
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" onClick={() => setRenewalOpen(true)} className="gap-2">
+                        <Wallet className="h-4 w-4" /> هزینه و تمدید
+                        {data.renewal && data.renewal.status !== 'disabled' && <> · {renewalStatusLabel[data.renewal.status]}</>}
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={detail.reload} className="gap-2" aria-label="به‌روزرسانی">
+                        <RefreshCw className={`h-4 w-4 ${detail.refreshing ? 'animate-spin' : ''}`} />
+                        به‌روزرسانی
+                    </Button>
+                </div>
             </div>
 
             <StaleBanner status={data.status} lastSeen={data.last_seen_at} minutes={minutesSince(data.last_seen_at, now)} />
@@ -160,6 +169,7 @@ export function ServerDetail({
             <div role="tabpanel" id={`mon-panel-${tab}`} aria-labelledby={`mon-tab-${tab}`}>
                 <View detail={data} range={range} events={events.data} servers={servers} onChanged={detail.reload} />
             </div>
+            <RenewalDialog server={renewalOpen ? { id: data.id, name: data.name } : null} onClose={() => setRenewalOpen(false)} onSaved={detail.reload} />
         </div>
     )
 }

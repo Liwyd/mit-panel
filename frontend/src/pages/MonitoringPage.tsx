@@ -15,6 +15,7 @@ import { EventsPanel } from './monitoring/EventsPanel'
 import { FleetSummary, matchesFilter, type FleetFilter } from './monitoring/FleetSummary'
 import { GlobalSettingsDialog } from './monitoring/GlobalSettingsDialog'
 import { ServerCards, type CardSpark } from './monitoring/ServerCards'
+import { UpcomingRenewalsCard } from './monitoring/UpcomingRenewalsCard'
 import { isServerTab, ServerDetail, type ServerTab } from './monitoring/ServerDetail'
 import { clockTimeSeconds, fnum } from './monitoring/format'
 import { useAsync, useHistory } from './monitoring/hooks'
@@ -182,6 +183,7 @@ export function MonitoringPage() {
                 ) : (
                     <div className={`space-y-5 transition-opacity duration-150 md:space-y-6 ${fleet.stale ? 'opacity-60' : ''}`}>
                         <FleetSummary summary={data.summary} filter={filter} onFilter={setFilter} />
+                        <UpcomingRenewalsCard servers={servers} onSaved={fleet.reload} />
 
                         {(data.node_alerts ?? []).length > 0 && (
                             <SectionCard title="هشدارهای بدون سرور" subtitle="نودهای مرزبان که به هیچ سرور پایش‌شده‌ای وصل نشده‌اند؛ در تب «تنظیمات» یک سرور می‌توانید آن‌ها را وصل کنید">

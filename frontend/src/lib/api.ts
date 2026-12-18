@@ -626,6 +626,16 @@ export const analyticsAPI = {
 
 // Server API
 export const serverAPI = {
+    renewal: async (id: number): Promise<ServerRenewal> => {
+        return monGet<ServerRenewal>(`/superadmin/monitoring/servers/${id}/renewal`, 'دریافت تمدید')
+    },
+    updateRenewal: async (id: number, data: Pick<ServerRenewal, 'amount' | 'currency' | 'day'>): Promise<ServerRenewal> => {
+        return monWrite<ServerRenewal>('put', `/superadmin/monitoring/servers/${id}/renewal`, 'ذخیره تمدید', data)
+    },
+    renewals: async (): Promise<UpcomingRenewal[]> => {
+        const result = await monGet<{ items: UpcomingRenewal[] }>('/superadmin/monitoring/renewals', 'دریافت تمدیدها')
+        return result.items
+    },
     getServers: async (): Promise<ServerOutput[]> => {
         const response = await api.get<ResponseModel<ServerOutput[]>>(`/superadmin/servers`)
         if (!response.data.success) {
@@ -788,6 +798,7 @@ function normalizeDetail(raw: MonServerDetailWire): MonServerDetail {
         certs: raw.certs ?? [],
         config: raw.config,
         events: raw.events ?? [],
+        renewal: raw.renewal,
     }
 }
 
@@ -979,6 +990,12 @@ export interface ProfitFigures {
     gb_free_granted: number
     gb_free_reclassified: number
     fixed_cost: number
+    server_cost: number
+    server_actual_cost: number
+    server_estimated_cost: number
+    actual_net_profit: number
+    manual_fixed_cost: number
+    server_costs: ServerMonthlyCosts
     net_profit: number
 }
 
@@ -998,6 +1015,12 @@ export interface ProfitDay {
     /** The part of the day's takings that was sold on credit (weekly purchases, not yet paid). */
     credit_revenue: number
     gb_sold: number
+    cost: number
+    profit: number
+    server_actual_cost: number
+    server_estimated_cost: number
+    manual_fixed_cost: number
+    net_profit: number
     future: boolean
 }
 
@@ -1097,7 +1120,64 @@ export interface ProfitSettings {
     /** cost_per_gb / traffic_multiplier: what one GB of credit sold really costs. */
     cost_per_credit_gb: number
     fixed_monthly_cost: number
+    server_monthly_cost: number
+    total_fixed_monthly_cost: number
+    cost_per_gb_history: CostHistoryEntry[]
     monthly_revenue_target: number
+}
+
+export interface CostHistoryEntry {
+    start_date: string
+    cost_per_gb: number
+}
+
+export interface CostHistory {
+    history: CostHistoryEntry[]
+    baseline_cost_per_gb: number
+}
+
+export type BillingCurrency = 'TOMAN' | 'USD' | 'EUR'
+export type RenewalStatus = 'scheduled' | 'recorded' | 'pending' | 'disabled'
+
+export interface ServerRenewal {
+    amount: number | null
+    currency: BillingCurrency
+    day: number | null
+    next_renewal_date: string | null
+    days_until: number | null
+    due_soon: boolean
+    rate_toman?: number | null
+    cost_toman?: number | null
+    quote_at?: string | null
+    quote_fetched_at?: string | null
+    status: RenewalStatus
+}
+
+export interface UpcomingRenewal extends ServerRenewal {
+    server_id: number
+    server_name: string
+}
+
+export interface ServerMonthlyCosts {
+    total_toman: number
+    estimated_total_toman: number
+    pending_count: number
+    items: {
+        server_id: number
+        server_name: string
+        renewal_date: string
+        currency: BillingCurrency
+        amount: number
+        rate_toman: number | null
+        cost_toman: number | null
+        quote_at: string | null
+        quote_fetched_at: string | null
+        estimated_cost_toman: number | null
+        estimate_rate_toman: number | null
+        estimate_quote_at: string | null
+        estimate_fetched_at: string | null
+        status: RenewalStatus
+    }[]
 }
 
 /** Every section may be null: the server returns null for one that failed. */
@@ -1110,6 +1190,16 @@ export interface ProfitOverview {
 }
 
 export const profitAPI = {
+    costHistory: async (): Promise<CostHistory> => {
+        const response = await api.get<ResponseModel<CostHistory>>('/superadmin/profit/cost-history')
+        if (!response.data.success || !response.data.data) throw new Error(response.data.message || 'خطا در دریافت تاریخچه')
+        return response.data.data
+    },
+    updateCostHistory: async (history: CostHistoryEntry[]): Promise<CostHistoryEntry[]> => {
+        const response = await api.put<ResponseModel<{ history: CostHistoryEntry[] }>>('/superadmin/profit/cost-history', { history })
+        if (!response.data.success || !response.data.data) throw new Error(response.data.message || 'خطا در ذخیره تاریخچه')
+        return response.data.data.history
+    },
     overview: async (months = 12, month?: string | null): Promise<ProfitOverview> => {
         const response = await api.get<ResponseModel<ProfitOverview>>(`/superadmin/profit/overview`, {
             params: { months, ...(month ? { month } : {}) },

@@ -79,6 +79,12 @@ export function DailyChart({ days, monthKey }: { days: ProfitDay[]; monthKey: st
                                     {fa(d.day)} {month}
                                 </TipTitle>
                                 <TipRow label="درآمد فروش" value={<Money value={d.revenue} />} />
+                                <TipRow label="هزینه گیگ‌ها" value={<Money value={d.cost} />} />
+                                <TipRow label="سود ناخالص" value={<Money value={d.profit} />} />
+                                <TipRow label="هزینه ثبت‌شده سرورها" value={<Money value={d.server_actual_cost} />} />
+                                <TipRow label="برآورد سرورها" value={<Money value={d.server_estimated_cost} />} />
+                                <TipRow label="هزینه ثابت دستی" value={<Money value={d.manual_fixed_cost} />} />
+                                <TipRow label="سود خالص با برآورد" value={<Money value={d.net_profit} />} />
                                 <TipRow color={CREDIT_COLOR} label="فروش اعتباری" value={<Money value={d.credit_revenue} />} />
                                 <TipRow color={CASH_COLOR} label="فروش نقدی/کیف پول" value={<Money value={d.revenue - d.credit_revenue} />} />
                                 <TipRow label="حجم فروخته‌شده" value={<Gb value={d.gb_sold} />} />

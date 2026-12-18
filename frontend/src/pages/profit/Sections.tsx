@@ -7,7 +7,7 @@ import type {
 } from '@/lib/api'
 import { Card } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
-import { fa, faFactor, faPercent, versus } from './format'
+import { fa, faPercent, versus } from './format'
 import { Gb, Money, Num, Quiet, SectionCard, Stat } from './parts'
 import { RankedBars, type RankedRow } from './RankedBars'
 import { DEFAULT_PANEL_RANKING_METRIC, rankPanels, type PanelRankingMetric } from './panelRanking'
@@ -462,7 +462,7 @@ export function ReceivablesCard({ r }: { r: ProfitReceivables | null }) {
 
 /* -------------------------------------------------------- unit economics */
 
-export function UnitEconomicsCard({ s, settings }: { s: ProfitSelected; settings: ProfitSettings }) {
+export function UnitEconomicsCard({ s }: { s: ProfitSelected; settings: ProfitSettings }) {
     const be = s.break_even_gb
     const progress = be && be > 0 ? Math.min(1, s.gb_sold / be) : be === 0 ? 1 : 0
     const consumption = s.consumption
@@ -484,9 +484,9 @@ export function UnitEconomicsCard({ s, settings }: { s: ProfitSelected; settings
         <SectionCard title="بهره‌وری هر گیگ" subtitle="سر‌به‌سر و مصرف واقعی کاربران">
             <div>
                 <h3 className="pf-body mb-2 font-bold tracking-normal">نقطه‌ی سر‌به‌سر</h3>
-                {settings.fixed_monthly_cost <= 0 ? (
+                {s.fixed_cost <= 0 ? (
                     <p className="pf-body text-muted-foreground">
-                        برای محاسبه‌ی نقطه‌ی سر‌به‌سر، هزینه‌های ثابت ماهانه را در «تنظیمات محاسبه» وارد کنید.
+                        برای محاسبه نقطه سر‌به‌سر، هزینه ثابت دستی یا هزینه تمدید سرورها لازم است.
                     </p>
                 ) : be === null ? (
                     <p className="pf-body text-muted-foreground">
@@ -529,12 +529,10 @@ export function UnitEconomicsCard({ s, settings }: { s: ProfitSelected; settings
                     )}
                 </Stat>
                 <Stat label="هزینه‌ی هر گیگ فروخته‌شده">
-                    <Money value={settings.cost_per_credit_gb ?? settings.cost_per_gb} unitClassName="pf-caption font-normal" />
-                    {settings.traffic_multiplier && settings.traffic_multiplier !== 1 && (
-                        <p className="pf-caption mt-0.5 font-normal text-muted-foreground">
-                            <Num>{fa(settings.cost_per_gb)}</Num> ÷ ضریب <Num>{faFactor(settings.traffic_multiplier)}</Num>
-                        </p>
-                    )}
+                    {s.gb_sold + s.gb_free > 0 ? (
+                        <Money value={s.cost / (s.gb_sold + s.gb_free)} unitClassName="pf-caption font-normal" />
+                    ) : '—'}
+                    <p className="pf-caption mt-0.5 font-normal text-muted-foreground">میانگین وزنی در ماه انتخاب‌شده</p>
                 </Stat>
             </dl>
 

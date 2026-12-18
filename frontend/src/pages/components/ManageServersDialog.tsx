@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Plus, Edit2, Trash2, Check, Copy, Loader2, AlertCircle, X, ChevronUp, ChevronDown } from 'lucide-react'
+import { Plus, Edit2, Trash2, Check, Copy, Loader2, AlertCircle, X, ChevronUp, ChevronDown, Wallet } from 'lucide-react'
 import { serverAPI, settingsAPI } from '@/lib/api'
 import { getApiClient } from '@/lib/api-client'
 import { ServerOutput, ServerCreatedOutput } from '@/types'
+import { RenewalDialog } from '../monitoring/RenewalDialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -77,6 +78,7 @@ export function ManageServersDialog({ isOpen, onClose, onChanged }: ManageServer
 
     const [deletingId, setDeletingId] = useState<number | null>(null)
     const [agentBaseUrl, setAgentBaseUrl] = useState('')
+    const [renewalServer, setRenewalServer] = useState<ServerOutput | null>(null)
 
     const load = async () => {
         try {
@@ -172,7 +174,7 @@ export function ManageServersDialog({ isOpen, onClose, onChanged }: ManageServer
     return (
         <>
             <Dialog open={isOpen} onOpenChange={onClose}>
-                <DialogContent className="sm:max-w-lg">
+                <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
                     <DialogHeader>
                         <DialogTitle>Manage Servers</DialogTitle>
                         <DialogDescription>
@@ -260,6 +262,9 @@ export function ManageServersDialog({ isOpen, onClose, onChanged }: ManageServer
                                             <span className="flex-1 min-w-0 truncate text-sm font-medium">
                                                 {server.name}
                                             </span>
+                                            <Button size="sm" variant="ghost" onClick={() => setRenewalServer(server)} title="هزینه و تمدید ماهانه" aria-label={`هزینه و تمدید ${server.name}`}>
+                                                <Wallet className="h-4 w-4" />
+                                            </Button>
                                             <Button size="sm" variant="ghost" onClick={() => startRename(server)}>
                                                 <Edit2 className="h-4 w-4" />
                                             </Button>
@@ -278,6 +283,8 @@ export function ManageServersDialog({ isOpen, onClose, onChanged }: ManageServer
                     </div>
                 </DialogContent>
             </Dialog>
+
+            <RenewalDialog server={renewalServer} onClose={() => setRenewalServer(null)} onSaved={() => { load(); onChanged() }} />
 
             <AlertDialog open={!!deletingId} onOpenChange={() => deletingId && setDeletingId(null)}>
                 <AlertDialogContent>

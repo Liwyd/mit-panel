@@ -11,6 +11,8 @@ import { MainChart } from './profit/MainChart'
 import { DailyChart } from './profit/DailyChart'
 import { PanelTable } from './profit/PanelTable'
 import { SettingsDialog } from './profit/SettingsDialog'
+import { CostHistoryDialog } from './profit/CostHistoryDialog'
+import { ServerCostsCard } from './profit/ServerCostsCard'
 import { Num, Quiet, SectionCard, SkeletonCard } from './profit/parts'
 import {
     BlackFridayCard,
@@ -156,6 +158,7 @@ export function ProfitPage() {
                             <SlidersHorizontal className="h-4 w-4" />
                             تنظیمات محاسبه
                         </Button>
+                        <CostHistoryDialog onSaved={refresh} />
                     </div>
                 </div>
 
@@ -169,6 +172,7 @@ export function ProfitPage() {
                                 <>
                                     <KpiTiles s={selected} />
                                     <FinancialFlowCard s={selected} />
+                                    <ServerCostsCard selected={selected} onEdit={() => setSettingsOpen(true)} />
                                 </>
                             ) : (
                                 <SectionCard title="شاخص‌های ماه">
@@ -184,7 +188,7 @@ export function ProfitPage() {
                             {/* 3. Monthly trend */}
                             <SectionCard
                                 title="روند ماهانه"
-                                subtitle={`درآمد، هزینه و سود خالص در ${fa(rangeMonths)} ماه اخیر`}
+                                subtitle={`درآمد، هزینه و سود خالص در ${fa(rangeMonths)} ماه اخیر؛ ماه جاری شامل برآورد تمدیدهای آینده است`}
                                 action={
                                     months && (
                                         <Button
