@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="88" viewBox="0 0 1440 88" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="snow" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".43" stop-color="#e6f4f6"/>
+      <stop offset="1" stop-color="#aecbd1"/>
+    </linearGradient>
+    <filter id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency=".65" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <clipPath id="shape">
+      <path d="M0 13 Q13 6 29 10 Q47 1 65 8 Q88 5 102 14 Q124 11 146 20 Q165 15 182 24 Q201 22 218 30 Q243 23 264 31 Q281 29 306 38 Q330 34 352 40 Q378 37 397 43 Q421 41 445 47 Q478 43 500 50 Q523 46 549 52 Q576 48 601 54 Q627 50 653 55 Q687 50 715 54 Q740 51 768 55 Q791 51 821 54 Q850 49 876 53 Q904 48 930 51 Q954 46 976 49 Q1005 43 1026 46 Q1051 40 1077 42 Q1100 35 1125 39 Q1148 31 1170 34 Q1194 24 1217 29 Q1239 20 1261 24 Q1283 15 1303 19 Q1324 9 1342 13 Q1360 5 1377 10 Q1395 1 1412 8 Q1428 5 1440 10 V88 H0Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#shape)">
+    <path fill="url(#snow)" d="M0 0h1440v88H0z"/>
+    <path d="M0 35 Q35 18 70 33 T143 42 T230 49 M1120 53 Q1170 34 1220 40 T1310 29 T1440 28" stroke="#fff" stroke-width="8" fill="none" opacity=".48"/>
+    <path fill="#fff" opacity=".16" filter="url(#grain)" d="M0 0h1440v88H0z"/>
+  </g>
+</svg>

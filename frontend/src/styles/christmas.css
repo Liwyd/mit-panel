@@ -1,0 +1,103 @@
+/* Keep the panel's own red or reseller brand colours. Winter light adds
+   a soft tint to the existing white and charcoal surfaces. */
+html.christmas:not(.bf) #root > .isolate {
+    background: radial-gradient(ellipse at 92% 0%, hsl(var(--brand-blue) / .09), transparent 38%),
+                linear-gradient(160deg, hsl(var(--background)), #f0f1f2);
+}
+html.christmas.dark:not(.bf) #root > .isolate {
+    background: radial-gradient(ellipse at 92% 0%, hsl(var(--brand-blue) / .12), transparent 38%),
+                linear-gradient(160deg, hsl(var(--background)), #171819);
+}
+
+/* The snow lives inside the isolated page stack, beneath its cards and controls. */
+.christmas-decor {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    user-select: none;
+}
+.christmas-decor--panel { z-index: -1; }
+.christmas-decor--login { position: absolute; z-index: 0; }
+.christmas-snowfall { position: absolute; inset: 0; width: 100%; height: 100%; }
+.christmas-snowbank {
+    position: absolute;
+    bottom: -1px;
+    inset-inline: 0;
+    height: clamp(14px, 3.2vh, 36px);
+    background: url('../assets/christmas/snowbank.svg') center bottom / 100% 100% no-repeat;
+    opacity: .9;
+    filter: drop-shadow(0 -2px 3px rgba(95,115,130,.16));
+}
+.christmas-decor--login .christmas-snowbank {
+    height: clamp(28px, 6vh, 62px);
+}
+
+/* Snow settles on the upper edge of raised cards. The transparent SVG carries
+   the uneven edge, a soft highlight and fine grain. */
+:where(html.christmas .nx-surface, html.christmas .nx-card) { position: relative; }
+html.christmas .nx-surface::after,
+html.christmas .nx-card::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 2%;
+    width: 96%;
+    height: 19px;
+    background: url('../assets/christmas/snow-cap.svg') center / 100% 100% no-repeat;
+    pointer-events: none;
+    z-index: 1;
+    filter: drop-shadow(0 1px 2px rgba(44,55,64,.22));
+}
+html.christmas .nx-surface:nth-child(3n)::after {
+    left: 6%;
+    width: 88%;
+    transform: scaleX(-1);
+}
+
+html.christmas:not(.bf) .nx-login-root {
+    background: radial-gradient(ellipse at 50% 0%, hsl(var(--brand-blue) / .10), transparent 55%),
+                linear-gradient(150deg, #f8f9fa, #e8ebee);
+}
+html.christmas.dark:not(.bf) .nx-login-root {
+    background: radial-gradient(ellipse at 50% 0%, hsl(var(--brand-blue) / .13), transparent 55%),
+                linear-gradient(150deg, #252628, #111214);
+}
+html.christmas .nx-login-root .nx-aurora-1 {
+    background: radial-gradient(circle, hsl(var(--brand-blue) / .18), transparent 70%);
+}
+html.christmas .nx-login-root .nx-aurora-2 {
+    background: radial-gradient(circle, hsl(var(--primary) / .14), transparent 70%);
+}
+html.christmas .nx-login-root .nx-aurora-3 {
+    background: radial-gradient(circle, hsl(var(--brand-blue) / .10), transparent 70%);
+}
+html.christmas .nx-card {
+    border-color: hsl(var(--border));
+}
+
+@media (max-width: 640px) {
+    .christmas-decor--panel .christmas-snowbank { height: 14px; opacity: .72; }
+    html.christmas .nx-surface::after { height: 14px; }
+}
+html.christmas .nx-login-root .nx-aurora { z-index: 0; }
+html.christmas .nx-login-root .christmas-decor--login { z-index: 1; }
+html.christmas .nx-login-root .xmas-scene { z-index: 2; }
+html.christmas .nx-login-root .nx-card { z-index: 3; }
+
+/* The MIT animation is supplied on white. A small frosted backing keeps
+   its original red and black artwork legible in the dark palette. */
+html.christmas.dark .nx-login-root .nx-logo:not(:has(.nx-brandlogo)) {
+    min-height: 152px;
+    align-items: center;
+}
+html.christmas.dark .nx-login-root .nx-logo img:not(.nx-brandlogo),
+html.christmas.dark .nx-login-root .nx-logo video {
+    width: 124px;
+    height: 124px;
+    padding: 4px;
+    border-radius: 20px;
+    background: #fff;
+    mix-blend-mode: normal;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.2), 0 8px 26px rgba(0,0,0,.24);
+}

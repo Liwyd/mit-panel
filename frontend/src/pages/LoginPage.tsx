@@ -7,6 +7,10 @@ import { authAPI, settingsAPI } from '@/lib/api'
 import { setToken, getDecodedToken, isTokenValid, takeLoginNotice } from '@/lib/auth'
 import { RESELLER_LINK_MESSAGE } from '@/lib/errors'
 import { LoginLogo } from '@/components/LoginLogo'
+import { ChristmasDecor } from '@/components/ChristmasDecor'
+import { ChristmasScene } from '@/components/ChristmasScene'
+import { useChristmas } from '@/lib/christmas'
+import { DecorBoundary } from '@/components/DecorBoundary'
 import { brandingOnce, useBlackFriday } from '@/lib/black-friday'
 import {
     applyDashboardBrand,
@@ -104,6 +108,7 @@ function BrandLoginLogo({ brand }: { brand: Branding }) {
 export function LoginPage() {
     const navigate = useNavigate()
     const blackFriday = useBlackFriday()
+    const christmas = useChristmas()
     // A reseller's login link (their own address /r/<slug>/, the older
     // `?b=<slug>`, or the one this browser remembers): their logo, name and
     // colour replace MIT's until the server says the link is not one (then MIT's
@@ -151,17 +156,23 @@ export function LoginPage() {
         }
     }, [slug])
 
-    // Light only, whatever the saved theme is. index.html skips the class on a
-    // direct hit; this covers arriving here from inside the app (logging out),
-    // and hands the theme back on the way out.
+    // The usual login uses the light palette. During Christmas, retain the
+    // visitor's saved colour scheme so the winter scene works by day and night.
     useEffect(() => {
         const root = document.documentElement
         const wasDark = root.classList.contains('dark')
-        root.classList.remove('dark')
-        return () => {
-            if (wasDark) root.classList.add('dark')
+        let dark = false
+        if (christmas) {
+            try {
+                const saved = localStorage.getItem('theme')
+                dark = saved === 'dark' || (saved !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+            } catch {
+                dark = wasDark
+            }
         }
-    }, [])
+        root.classList.toggle('dark', dark)
+        return () => { root.classList.toggle('dark', wasDark) }
+    }, [christmas])
 
     useEffect(() => {
         if (isTokenValid()) {
@@ -205,7 +216,7 @@ export function LoginPage() {
 
     const title = brand ? brand.brand_name : branding.login_title
 
-    if (blackFriday.active && blackFriday.endsAt) {
+    if (!christmas && blackFriday.active && blackFriday.endsAt) {
         return (
             <BlackFridayLogin
                 title={title}
@@ -223,6 +234,12 @@ export function LoginPage() {
     return (
         <div className="nx-login-root">
             <style>{styles}</style>
+            {christmas && (
+                <DecorBoundary>
+                    <ChristmasDecor variant="login" />
+                    <ChristmasScene />
+                </DecorBoundary>
+            )}
             <div className="nx-aurora nx-aurora-1" aria-hidden="true" />
             <div className="nx-aurora nx-aurora-2" aria-hidden="true" />
             <div className="nx-aurora nx-aurora-3" aria-hidden="true" />
