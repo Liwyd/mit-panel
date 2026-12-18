@@ -62,6 +62,10 @@ function Tree() {
                 <linearGradient id="xm-frost" x1="0" y1="0" x2="0" y2="1">
                     <stop stopColor="#fffef5" /><stop offset=".45" stopColor="#e4eee6" /><stop offset="1" stopColor="#9cbab0" stopOpacity=".38" />
                 </linearGradient>
+                <linearGradient id="xm-tree-snow-fade">
+                    <stop stopColor="white" /><stop offset=".76" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
+                </linearGradient>
+                <mask id="xm-tree-snow-mask"><rect width="430" height="600" fill="url(#xm-tree-snow-fade)" /></mask>
                 <filter id="xm-tree-shadow" x="-35%" y="-20%" width="180%" height="150%">
                     <feGaussianBlur stdDeviation="9" />
                 </filter>
@@ -93,9 +97,11 @@ function Tree() {
                                     const x = startX + (endX - startX) * p
                                     const yy = startY + (endY - startY) * p
                                     const len = (5 + noise(tier * 300 + j * 13 + k) * 8) * (w / 150 + .45)
-                                    return <path key={k} d={`M${x} ${yy} l${side * len} ${-len * .55} M${x} ${yy} l${side * len * .6} ${len * .65}`}
-                                        stroke={['#629275', '#39775a', '#8eaa80', '#174c37'][(j + k + tier) % 4]}
-                                        strokeWidth={1 + noise(j * 9 + k) * .8} strokeLinecap="round" opacity=".8" />
+                                    return <path key={k} d={`M${x} ${yy} q${side * len * .5} ${-len * .55} ${side * len} ${-len * .55}
+                                        q${-side * len * .45} ${len * .25} ${-side * len} ${len * .55}
+                                        M${x} ${yy} q${side * len * .55} ${len * .08} ${side * len * .72} ${len * .67}
+                                        q${-side * len * .36} ${-len * .37} ${-side * len * .72} ${-len * .67}`}
+                                        fill={['#629275', '#39775a', '#7b9970', '#174c37'][(j + k + tier) % 4]} opacity=".86" />
                                 })}
                             </g>
                         })}
@@ -106,7 +112,7 @@ function Tree() {
                             Q${-w * .06} ${y + h * .58} ${-w * .24} ${y + h * .58}
                             Q${-w * .48} ${y + h * .8} ${-w * .65} ${y + h * .77}
                             Q${-w * .79} ${y + h * .85} ${-w * .91} ${y + h * .75}Z`}
-                            fill="url(#xm-frost)" opacity={.55 + tier * .025} />
+                            fill="url(#xm-frost)" opacity={.36 + tier * .018} />
                     </g>
                 ))}
                 {strings.map((d, row) => <g key={d}>
@@ -136,10 +142,12 @@ function Tree() {
                     <circle r="3" fill="#fff2b0" />
                 </g>
             </g>
-            <path d="M0 548 Q24 536 56 541 Q82 526 113 532 Q145 520 176 535 Q216 524 242 540 Q282 528 310 542 Q351 531 380 547 Q404 541 430 550 V600 H0Z" fill="url(#xm-frost)" />
-            <path d="M0 559 Q40 546 83 553 T166 551 T252 555 T339 552 T430 560" stroke="#fff" strokeWidth="3" opacity=".65" />
+            <g mask="url(#xm-tree-snow-mask)">
+            <path d="M0 538 Q24 527 56 531 Q82 516 113 522 Q145 509 176 525 Q216 514 242 530 Q282 518 310 532 Q351 521 380 537 Q404 531 430 540 V600 H0Z" fill="url(#xm-frost)" />
+            <path d="M0 550 Q40 536 83 543 T166 541 T252 545 T339 542 T430 550" stroke="#fff" strokeWidth="3" opacity=".65" />
             {Array.from({ length: 95 }, (_, i) => <circle key={i} cx={noise(i + 900) * 430}
                 cy={557 + noise(i + 1200) * 40} r={.5 + noise(i + 1300) * 1.5} fill={i % 3 ? '#fff' : '#a9c5bb'} opacity=".65" />)}
+            </g>
         </svg>
     )
 }
@@ -159,6 +167,11 @@ function Sleigh() {
                 <linearGradient id="xm-sleigh-snow" x1="0" y1="0" x2="0" y2="1">
                     <stop stopColor="#fffef7" /><stop offset="1" stopColor="#b5cec4" />
                 </linearGradient>
+                <linearGradient id="xm-sleigh-snow-fade">
+                    <stop stopColor="white" stopOpacity="0" /><stop offset=".15" stopColor="white" />
+                    <stop offset=".85" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
+                </linearGradient>
+                <mask id="xm-sleigh-snow-mask"><rect width="400" height="255" fill="url(#xm-sleigh-snow-fade)" /></mask>
                 <filter id="xm-sleigh-shadow" x="-40%" y="-80%" width="180%" height="260%">
                     <feGaussianBlur stdDeviation="7" />
                 </filter>
@@ -203,11 +216,13 @@ function Sleigh() {
                 <circle cx="64" cy="56" r="4" fill="url(#xm-sleigh-gold)" />
                 <circle cx="317" cy="68" r="4" fill="url(#xm-sleigh-gold)" />
             </g>
+            <g mask="url(#xm-sleigh-snow-mask)">
             <path d="M18 224 Q47 216 75 224 Q95 216 123 223 Q157 215 186 224 Q221 215 250 221
                 Q280 214 307 221 Q338 213 360 223 Q377 218 400 226 V255 H0 V235Z" fill="url(#xm-sleigh-snow)" />
             <path d="M4 237 Q42 225 78 232 T154 230 T230 230 T309 229 T398 237" stroke="#fff" strokeWidth="2.5" opacity=".7" />
             {Array.from({ length: 55 }, (_, i) => <circle key={i} cx={noise(i + 1800) * 400} cy={234 + noise(i + 1900) * 20}
                 r={.5 + noise(i + 2000) * 1.3} fill={i % 3 ? '#fff' : '#a6c1b6'} opacity=".7" />)}
+            </g>
         </svg>
     )
 }
