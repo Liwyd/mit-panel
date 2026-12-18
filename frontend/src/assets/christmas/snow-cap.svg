@@ -2,29 +2,35 @@
   <defs>
     <linearGradient id="snow" x2="0" y2="1">
       <stop stop-color="#fff"/>
-      <stop offset=".48" stop-color="#f0fafb"/>
-      <stop offset="1" stop-color="#aac9cf"/>
+      <stop offset=".5" stop-color="#eaf3f6"/>
+      <stop offset="1" stop-color="#a8bdc7"/>
     </linearGradient>
     <filter id="grain" x="0" y="0" width="100%" height="100%">
       <feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="3" stitchTiles="stitch"/>
       <feColorMatrix type="saturate" values="0"/>
     </filter>
     <clipPath id="shape">
-      <path d="M0 7 Q12 2 28 4 Q43 0 62 3 Q80 1 101 4
-        Q123 2 143 5 Q164 1 181 4 Q202 3 222 5 Q248 3 270 5
-        Q298 4 321 5 Q345 3 364 5 Q386 2 408 4 Q432 1 455 4
-        Q477 2 498 4 Q519 0 540 3 Q559 1 579 4 Q594 3 600 7
-        L600 9 Q592 8 583 12 Q574 17 559 15 Q548 13 540 18
-        Q530 22 517 17 Q506 12 494 15 Q478 19 465 13
-        Q451 9 435 11 Q422 13 407 10 Q393 8 380 10
-        Q359 12 343 9 Q325 8 311 10 Q295 12 277 9
-        Q261 8 244 11 Q231 13 218 10 Q203 8 189 12
-        Q176 18 164 16 Q150 13 141 17 Q129 22 114 17
-        Q102 12 90 15 Q74 19 60 14 Q46 10 34 13 Q20 15 0 9Z"/>
+      <path d="M4 13 Q13 12 23 10 Q34 8 45 9 Q58 5 70 7 Q78 6 91 8
+        Q105 7 115 10 Q128 10 136 12 Q147 12 159 14
+        Q149 15 137 15 Q126 17 111 15 Q100 18 88 16
+        Q73 19 61 16 Q48 17 36 15 Q23 16 15 14Z"/>
+      <path d="M218 13 Q228 11 238 11 Q247 8 256 10 Q265 8 272 11
+        Q282 11 291 14 Q275 15 265 15 Q253 17 243 15 Q230 16 218 13Z"/>
+      <path d="M386 14 Q399 12 413 10 Q426 8 440 10 Q454 6 467 8
+        Q480 5 492 8 Q506 6 519 9 Q532 8 545 10 Q557 9 569 12
+        Q581 12 597 14 Q581 15 568 15 Q554 17 542 15
+        Q529 18 514 16 Q499 19 488 17 Q475 19 461 16
+        Q446 18 431 15 Q417 17 406 15 Q396 16 386 14Z"/>
     </clipPath>
   </defs>
   <g clip-path="url(#shape)">
     <path fill="url(#snow)" d="M0 0h600v22H0z"/>
-    <path fill="#fff" opacity=".19" filter="url(#grain)" d="M0 0h600v22H0z"/>
+    <path fill="#fff" opacity=".14" filter="url(#grain)" d="M0 0h600v22H0z"/>
+  </g>
+  <g fill="#f3fbff" opacity=".8">
+    <circle cx="18" cy="8" r="1.1"/><circle cx="95" cy="5" r=".9"/>
+    <circle cx="168" cy="13" r="1.2"/><circle cx="205" cy="12" r=".8"/>
+    <circle cx="280" cy="8" r="1"/><circle cx="373" cy="13" r="1.2"/>
+    <circle cx="412" cy="8" r=".8"/><circle cx="541" cy="6" r="1"/>
   </g>
 </svg>
