@@ -534,6 +534,16 @@ def init_db() -> None:
             "created_at TEXT NOT NULL)"
         )
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS manual_invoice_allocations ("
+            "invoice_id INTEGER NOT NULL, source_grant_sale_id INTEGER NOT NULL, "
+            "gb REAL NOT NULL, created_at TEXT NOT NULL, applied_at TEXT, "
+            "PRIMARY KEY (source_grant_sale_id, invoice_id))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS invoice_creation_keys ("
+            "creation_key TEXT PRIMARY KEY, payload TEXT NOT NULL, invoice_id INTEGER NOT NULL)"
+        )
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS sales_source_keys ("
             "source_type TEXT NOT NULL, source_id TEXT NOT NULL, sale_id INTEGER NOT NULL, "
             "PRIMARY KEY (source_type, source_id))"
@@ -1296,7 +1306,7 @@ def approve_invoice_receipt(request_id: int, reviewer_id: int) -> dict | None:
         if grants:
             gb = float(invoice["traffic_gb"])
             revenue_class = "traffic"
-        elif billing_kind == "delivered_traffic":
+        elif billing_kind in ("delivered_traffic", "manual_traffic"):
             gb, revenue_class = float(invoice["sold_gb"]), "traffic"
         elif billing_kind == "nontraffic_service":
             gb, revenue_class = 0.0, "service"
@@ -1549,7 +1559,7 @@ def pay_invoice_from_wallet(
             )
             new_traffic = int(admin["traffic"] or 0) + bytes_to_grant
             gb = float(invoice["traffic_gb"])
-        elif invoice["billing_kind"] == "delivered_traffic":
+        elif invoice["billing_kind"] in ("delivered_traffic", "manual_traffic"):
             gb = float(invoice["sold_gb"])
         elif invoice["billing_kind"] == "nontraffic_service":
             gb = 0.0
@@ -1836,6 +1846,14 @@ def mark_observer_admin(
                 (admin_username,),
             )
         invoices_cancelled = cur.rowcount
+        conn.execute(
+            "DELETE FROM invoice_grant_reservations WHERE invoice_id IN "
+            "(SELECT id FROM invoices WHERE status='cancelled')"
+        )
+        conn.execute(
+            "DELETE FROM manual_invoice_allocations WHERE applied_at IS NULL AND invoice_id IN "
+            "(SELECT id FROM invoices WHERE status='cancelled')"
+        )
         row = conn.execute(
             "SELECT amount FROM debts WHERE username = ?", (admin_username,)
         ).fetchone()
@@ -2293,13 +2311,17 @@ def create_invoice(
     sold_gb: float = 0.0,
     billing_kind: str = "legacy_unknown",
     source_grant_sale_id: int | None = None,
+    manual_grant_allocations: list[dict] | None = None,
+    creation_key: str | None = None,
 ) -> int:
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         return insert_invoice(
             conn, telegram_id=telegram_id, amount=amount, description=description,
             due_at=due_at, admin_username=admin_username, traffic_gb=traffic_gb,
             week_stamp=week_stamp, usage_gb=usage_gb, sold_gb=sold_gb,
             billing_kind=billing_kind, source_grant_sale_id=source_grant_sale_id,
+            manual_grant_allocations=manual_grant_allocations, creation_key=creation_key,
         )
 
 
@@ -2317,8 +2339,12 @@ def insert_invoice(
     sold_gb: float = 0.0,
     billing_kind: str = "legacy_unknown",
     source_grant_sale_id: int | None = None,
+    manual_grant_allocations: list[dict] | None = None,
+    creation_key: str | None = None,
 ) -> int:
-    if billing_kind not in ("legacy_unknown", "delivered_traffic", "nontraffic_service", "usage_traffic"):
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    if billing_kind not in ("legacy_unknown", "delivered_traffic", "nontraffic_service", "usage_traffic", "manual_traffic"):
         raise ValueError("unsupported invoice billing kind")
     for value in (traffic_gb, usage_gb, sold_gb):
         if not math.isfinite(float(value)) or float(value) < 0:
@@ -2335,7 +2361,49 @@ def insert_invoice(
         raise ValueError("usage invoice cannot claim a delivered-traffic grant source")
     if billing_kind == "legacy_unknown" and (sold_gb != 0 or source_grant_sale_id is not None):
         raise ValueError("legacy-unknown invoice cannot declare sold traffic")
+    allocations = []
+    seen = set()
+    for item in manual_grant_allocations or []:
+        grant_id, quantity = item["source_grant_sale_id"], float(item["gb"])
+        if (isinstance(grant_id, bool) or not isinstance(grant_id, int) or grant_id <= 0
+                or grant_id in seen or not math.isfinite(quantity) or quantity <= 0):
+            raise ValueError("invalid or duplicate manual grant allocation")
+        seen.add(grant_id)
+        allocations.append({"source_grant_sale_id": grant_id, "gb": quantity})
+    allocations.sort(key=lambda item: item["source_grant_sale_id"])
+    if billing_kind != "manual_traffic" and allocations:
+        raise ValueError("only manual traffic invoices accept allocations")
+    if billing_kind == "manual_traffic" and (
+        not admin_username or sold_gb <= 0 or traffic_gb != 0 or usage_gb != 0
+        or source_grant_sale_id is not None or sum(a["gb"] for a in allocations) > sold_gb + 1e-9
+        or isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0
+        or sold_gb > (2**63 - 1) / 1024**3
+    ):
+        raise ValueError("invalid manual traffic invoice")
+    payload = _operation_payload({
+        "telegram_id": telegram_id, "amount": amount, "description": description,
+        "due_at": due_at, "admin_username": admin_username, "traffic_gb": traffic_gb,
+        "week_stamp": week_stamp, "usage_gb": usage_gb, "sold_gb": sold_gb,
+        "billing_kind": billing_kind, "source_grant_sale_id": source_grant_sale_id,
+        "manual_grant_allocations": allocations,
+    })
+    if creation_key is not None:
+        if not isinstance(creation_key, str) or not creation_key.strip():
+            raise ValueError("invoice creation requires a nonempty key")
+        existing = conn.execute(
+            "SELECT payload, invoice_id FROM invoice_creation_keys WHERE creation_key = ?",
+            (creation_key,),
+        ).fetchone()
+        if existing:
+            if existing["payload"] != payload:
+                raise ValueError("conflicting invoice creation intent")
+            return int(existing["invoice_id"])
     now = datetime.now(timezone.utc).isoformat()
+    if billing_kind == "manual_traffic":
+        _require_invoice_panel_owner(conn, admin_username, telegram_id)
+        for allocation in allocations:
+            _validate_manual_grant(conn, allocation["source_grant_sale_id"], admin_username,
+                                   telegram_id, allocation["gb"])
     if billing_kind == "delivered_traffic":
         grant = conn.execute(
             "SELECT id, telegram_id, username, gb, method FROM sales WHERE id = ?",
@@ -2356,6 +2424,11 @@ def insert_invoice(
             (source_grant_sale_id,),
         ).fetchone():
             raise ValueError("selected grant was already reclassified")
+        if conn.execute(
+            "SELECT 1 FROM manual_invoice_allocations WHERE source_grant_sale_id = ?",
+            (source_grant_sale_id,),
+        ).fetchone():
+            raise ValueError("selected grant has manual invoice allocations")
     cur = conn.execute(
         """
         INSERT INTO invoices
@@ -2373,7 +2446,80 @@ def insert_invoice(
             "VALUES (?, ?, ?)",
             (source_grant_sale_id, cur.lastrowid, now),
         )
+    for allocation in allocations:
+        conn.execute(
+            "INSERT INTO manual_invoice_allocations "
+            "(invoice_id, source_grant_sale_id, gb, created_at) VALUES (?, ?, ?, ?)",
+            (cur.lastrowid, allocation["source_grant_sale_id"], allocation["gb"], now),
+        )
+    if creation_key is not None:
+        conn.execute(
+            "INSERT INTO invoice_creation_keys (creation_key, payload, invoice_id) VALUES (?, ?, ?)",
+            (creation_key, payload, cur.lastrowid),
+        )
     return cur.lastrowid
+
+
+def _require_invoice_panel_owner(conn: sqlite3.Connection, username: str | None, telegram_id: int) -> None:
+    owner = conn.execute(
+        "SELECT telegram_id FROM admins WHERE username = ?", (username,)
+    ).fetchone()
+    if not owner or owner["telegram_id"] is None or int(owner["telegram_id"]) != int(telegram_id):
+        raise ValueError("panel is not currently owned by this invoice recipient")
+
+
+def _manual_grant_available(conn: sqlite3.Connection, grant_id: int) -> float:
+    row = conn.execute(
+        "SELECT s.gb, "
+        "EXISTS(SELECT 1 FROM invoice_grant_reclassifications r WHERE r.source_grant_sale_id=s.id) "
+        "OR EXISTS(SELECT 1 FROM invoice_grant_reservations q WHERE q.source_grant_sale_id=s.id) AS legacy_used, "
+        "COALESCE((SELECT SUM(a.gb) FROM manual_invoice_allocations a "
+        "JOIN invoices i ON i.id=a.invoice_id WHERE a.source_grant_sale_id=s.id "
+        "AND i.status IN ('pending','paid')),0) AS allocated "
+        "FROM sales s WHERE s.id=?", (grant_id,),
+    ).fetchone()
+    return max(0.0, float(row["gb"]) - float(row["allocated"])) if row and not row["legacy_used"] else 0.0
+
+
+def _validate_manual_grant(conn: sqlite3.Connection, grant_id: int, username: str,
+                           telegram_id: int, gb: float, *, reserved: bool = False) -> None:
+    grant = conn.execute(
+        "SELECT telegram_id, username, gb, method FROM sales WHERE id=?", (grant_id,)
+    ).fetchone()
+    if (not grant or grant["method"] != GRANT_METHOD or grant["username"] != username
+            or grant["telegram_id"] is None or int(grant["telegram_id"]) != int(telegram_id)):
+        raise ValueError("selected grant does not belong to this panel and account")
+    available = _manual_grant_available(conn, grant_id)
+    if reserved:
+        used = conn.execute(
+            "SELECT COALESCE(SUM(a.gb),0) AS gb FROM manual_invoice_allocations a "
+            "JOIN invoices i ON i.id=a.invoice_id WHERE a.source_grant_sale_id=? "
+            "AND i.status IN ('pending','paid')", (grant_id,),
+        ).fetchone()["gb"]
+        legacy = conn.execute(
+            "SELECT 1 FROM invoice_grant_reclassifications WHERE source_grant_sale_id=? "
+            "UNION ALL SELECT 1 FROM invoice_grant_reservations WHERE source_grant_sale_id=?",
+            (grant_id, grant_id),
+        ).fetchone()
+        if float(grant["gb"]) <= 0 or float(used) > float(grant["gb"]) + 1e-9 or legacy:
+            raise ValueError("invalid reserved grant")
+    elif gb > available + 1e-9:
+        raise ValueError("selected grant has insufficient unallocated traffic")
+
+
+def _apply_manual_allocation(conn: sqlite3.Connection, *, invoice_id: int, grant_id: int,
+                             gb: float, username: str, telegram_id: int, stamp: str) -> None:
+    _record_sale_conn(
+        conn, telegram_id=telegram_id, username=username, gb=-gb, amount=0,
+        method=GRANT_REVERSAL_METHOD, source_type="manual_invoice_grant_reversal",
+        source_id=f"{invoice_id}:{grant_id}", parent_sale_id=grant_id,
+        created_at=stamp, source_event_at=stamp, revenue_class="adjustment",
+    )
+    conn.execute(
+        "UPDATE manual_invoice_allocations SET applied_at=? "
+        "WHERE invoice_id=? AND source_grant_sale_id=? AND applied_at IS NULL",
+        (stamp, invoice_id, grant_id),
+    )
 
 
 def invoice_ledger_fields(invoice: "Invoice | None", grants_gb: bool) -> tuple[str | None, float]:
@@ -2390,7 +2536,7 @@ def invoice_ledger_fields(invoice: "Invoice | None", grants_gb: bool) -> tuple[s
         return None, 0.0
     if grants_gb:
         gb = invoice.traffic_gb
-    elif invoice.billing_kind == "delivered_traffic":
+    elif invoice.billing_kind in ("delivered_traffic", "manual_traffic"):
         gb = invoice.sold_gb
     elif invoice.billing_kind == "nontraffic_service":
         gb = 0.0
@@ -2404,7 +2550,7 @@ def invoice_revenue_class(invoice: "Invoice | None", grants_gb: bool) -> str:
         return "legacy_unknown"
     if invoice.billing_kind == "nontraffic_service":
         return "service"
-    if grants_gb or invoice.billing_kind in ("delivered_traffic", "usage_traffic"):
+    if grants_gb or invoice.billing_kind in ("delivered_traffic", "usage_traffic", "manual_traffic"):
         return "traffic"
     if invoice.usage_gb > 0:
         return "traffic"
@@ -2412,19 +2558,17 @@ def invoice_revenue_class(invoice: "Invoice | None", grants_gb: bool) -> str:
 
 
 def list_unreclassified_grants(
-    username: str, *, sold_gb: float | None = None, limit: int = 50,
+    username: str, *, sold_gb: float | None = None, limit: int | None = None,
 ) -> list[dict]:
-    """Eligible existing free grants for exact manual invoice reclassification."""
-    limit = max(1, min(int(limit), 50))
+    """Eligible existing grants, including their unallocated quantity."""
+    if limit is not None:
+        limit = max(1, int(limit))
     with _connect() as conn:
         query = (
             "SELECT s.id, s.username, s.gb, s.source_type, s.source_id, s.created_at "
-            "FROM sales s LEFT JOIN invoice_grant_reclassifications r "
-            "ON r.source_grant_sale_id = s.id "
-            "LEFT JOIN invoice_grant_reservations q ON q.source_grant_sale_id = s.id "
+            "FROM sales s "
             "JOIN admins a ON a.username = s.username AND a.telegram_id = s.telegram_id "
             "WHERE s.username = ? AND s.method = ? AND s.gb > 0 "
-            "AND r.source_grant_sale_id IS NULL AND q.source_grant_sale_id IS NULL "
         )
         params: list = [username, GRANT_METHOD]
         if sold_gb is not None:
@@ -2432,9 +2576,36 @@ def list_unreclassified_grants(
                 return []
             query += "AND ABS(s.gb - ?) <= 0.00001 "
             params.append(float(sold_gb))
-        query += "ORDER BY julianday(s.created_at) DESC, s.id DESC LIMIT ?"
-        params.append(limit)
+        query += "ORDER BY julianday(s.created_at), s.id"
         rows = conn.execute(query, params).fetchall()
+        result = []
+        for row in rows:
+            available = _manual_grant_available(conn, row["id"])
+            if available <= 1e-9:
+                continue
+            # The legacy exact-match path can only take an untouched grant.
+            if sold_gb is not None and abs(available - float(row["gb"])) > 1e-9:
+                continue
+            result.append({**dict(row), "available_gb": available})
+            if limit is not None and len(result) >= limit:
+                break
+    return result
+
+
+def list_outstanding_manual_traffic(username: str) -> list[dict]:
+    """Pending or paid manual invoices awaiting explicit traffic delivery, oldest first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT i.id, i.telegram_id, i.sold_gb, i.status, i.created_at, "
+            "i.sold_gb - COALESCE(SUM(a.gb),0) AS outstanding_gb "
+            "FROM invoices i JOIN admins owner ON owner.username=i.admin_username "
+            "AND owner.telegram_id=i.telegram_id "
+            "LEFT JOIN manual_invoice_allocations a ON a.invoice_id=i.id "
+            "WHERE i.admin_username=? AND i.billing_kind='manual_traffic' "
+            "AND i.status IN ('pending','paid') GROUP BY i.id "
+            "HAVING outstanding_gb > 0.000000001 ORDER BY julianday(i.created_at), i.id",
+            (username,),
+        ).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -2444,6 +2615,28 @@ def _book_invoice_sale_conn(
     source_type: str, source_id: str | int, revenue_class: str,
 ) -> int:
     parent_sale_id = None
+    if invoice["billing_kind"] == "manual_traffic":
+        if telegram_id is None or int(telegram_id) != int(invoice["telegram_id"]):
+            raise ValueError("invoice belongs to another account")
+        username = invoice["admin_username"]
+        _require_invoice_panel_owner(conn, username, invoice["telegram_id"])
+        gb, revenue_class = float(invoice["sold_gb"]), "traffic"
+        allocations = conn.execute(
+            "SELECT * FROM manual_invoice_allocations WHERE invoice_id=?", (invoice["id"],)
+        ).fetchall()
+        if sum(float(a["gb"]) for a in allocations) > gb + 1e-9:
+            raise ValueError("manual invoice is overallocated")
+        for allocation in allocations:
+            if allocation["applied_at"] is not None:
+                raise ValueError("manual invoice allocation already applied")
+            _validate_manual_grant(conn, allocation["source_grant_sale_id"], username,
+                                   invoice["telegram_id"], allocation["gb"], reserved=True)
+            _apply_manual_allocation(
+                conn, invoice_id=invoice["id"], grant_id=allocation["source_grant_sale_id"],
+                gb=allocation["gb"], username=username, telegram_id=telegram_id, stamp=created_at,
+            )
+        if len(allocations) == 1:
+            parent_sale_id = int(allocations[0]["source_grant_sale_id"])
     if invoice["billing_kind"] == "delivered_traffic":
         grant_id = invoice["source_grant_sale_id"]
         reservation = conn.execute(
@@ -2489,7 +2682,7 @@ def _book_invoice_sale_conn(
         "SELECT sale_id FROM sales_source_keys WHERE source_type = ? AND source_id = ?",
         (source_type, str(source_id)),
     ).fetchone()
-    if parent_sale_id is not None:
+    if invoice["billing_kind"] == "delivered_traffic" and parent_sale_id is not None:
         conn.execute(
             "INSERT INTO invoice_grant_reclassifications "
             "(invoice_id, source_grant_sale_id, grant_reversal_sale_id, invoice_sale_id, applied_at) "
@@ -2546,7 +2739,7 @@ def revert_invoice_to_pending(invoice_id: int) -> bool:
     with _connect() as conn:
         cur = conn.execute(
             "UPDATE invoices SET status = 'pending', paid_at = NULL "
-            "WHERE id = ? AND status = 'paid'",
+            "WHERE id = ? AND status = 'paid' AND billing_kind != 'manual_traffic'",
             (invoice_id,),
         )
         return cur.rowcount == 1
@@ -2556,10 +2749,22 @@ def mark_invoice_paid(invoice_id: int) -> bool:
     """Atomically settle a pending invoice; False if it was already handled."""
     now = datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        invoice = conn.execute("SELECT * FROM invoices WHERE id=? AND status='pending'",
+                               (invoice_id,)).fetchone()
+        if not invoice:
+            return False
         cur = conn.execute(
             "UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status = 'pending'",
             (now, invoice_id),
         )
+        if cur.rowcount == 1 and invoice["billing_kind"] == "manual_traffic":
+            _book_invoice_sale_conn(
+                conn, invoice=invoice, telegram_id=invoice["telegram_id"],
+                username=invoice["admin_username"], gb=invoice["sold_gb"], amount=invoice["amount"],
+                source_type="invoice", source_id=str(invoice_id), created_at=now,
+                revenue_class="traffic",
+            )
         return cur.rowcount == 1
 
 
@@ -2605,6 +2810,8 @@ def cancel_invoice(invoice_id: int) -> bool:
         )
         if cur.rowcount == 1:
             conn.execute("DELETE FROM invoice_grant_reservations WHERE invoice_id = ?", (invoice_id,))
+            conn.execute("DELETE FROM manual_invoice_allocations WHERE invoice_id = ? AND applied_at IS NULL",
+                         (invoice_id,))
         return cur.rowcount == 1
 
 
@@ -3754,6 +3961,8 @@ def complete_topup_purchase(
 def grant_admin_traffic(
     *, username: str, amount_gb: float, source_type: str, source_id: str | int,
     actor_telegram_id: int | None = None,
+    allocate_invoice_id: int | None = None, allocate_outstanding: bool = False,
+    expected_telegram_id: int | None = None, expected_outstanding: list[dict] | None = None,
 ) -> dict:
     """Grant manual traffic and record its free-volume ledger row atomically."""
     try:
@@ -3762,14 +3971,30 @@ def grant_admin_traffic(
         raise ValueError("traffic quantity must be numeric") from None
     if not math.isfinite(amount_gb) or amount_gb <= 0:
         raise ValueError("traffic quantity must be finite and positive")
+    if amount_gb > (2**63 - 1) / 1024**3:
+        raise ValueError("traffic quantity exceeds the supported integer range")
     if not username or not source_type or source_id is None or not str(source_id).strip():
         raise ValueError("panel username and stable grant identity are required")
     source_id = str(source_id)
     bytes_to_grant = int(amount_gb * 1024**3)
     if bytes_to_grant <= 0 or bytes_to_grant > 2**63 - 1:
         raise ValueError("traffic quantity exceeds the supported integer range")
-    payload = _operation_payload({"username": username, "amount_gb": amount_gb,
-                                  "actor_telegram_id": actor_telegram_id})
+    if allocate_invoice_id is not None and allocate_outstanding:
+        raise ValueError("choose one invoice or FIFO allocation")
+    if (allocate_invoice_id is not None or allocate_outstanding) and source_type != "manual_grant":
+        raise ValueError("only manual grants can allocate invoice traffic")
+    intent = {"username": username, "amount_gb": amount_gb,
+              "actor_telegram_id": actor_telegram_id}
+    if allocate_invoice_id is not None or allocate_outstanding:
+        intent.update(allocate_invoice_id=allocate_invoice_id, allocate_outstanding=allocate_outstanding)
+    if expected_telegram_id is not None:
+        intent["expected_telegram_id"] = expected_telegram_id
+    if expected_outstanding is not None:
+        intent["expected_outstanding"] = [
+            {"id": int(row["id"]), "outstanding_gb": float(row["outstanding_gb"])}
+            for row in expected_outstanding
+        ]
+    payload = _operation_payload(intent)
     now = datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -3790,6 +4015,8 @@ def grant_admin_traffic(
         ).fetchone()
         if not admin:
             raise ValueError("panel does not exist")
+        if expected_telegram_id is not None and admin["telegram_id"] != expected_telegram_id:
+            raise ValueError("panel owner changed since grant confirmation")
         if int(admin["traffic"] or 0) + bytes_to_grant > 2**63 - 1:
             raise ValueError("traffic quantity exceeds the supported integer range")
         conn.execute(
@@ -3803,9 +4030,60 @@ def grant_admin_traffic(
             source_id=source_id, created_at=now, source_event_at=now,
             revenue_class="adjustment",
         )
+        allocations = []
+        if allocate_invoice_id is not None or allocate_outstanding:
+            if admin["telegram_id"] is None:
+                raise ValueError("panel has no owner")
+            rows = conn.execute(
+                "SELECT i.id, i.status, i.sold_gb, COALESCE(SUM(a.gb),0) AS allocated "
+                "FROM invoices i LEFT JOIN manual_invoice_allocations a ON a.invoice_id=i.id "
+                "WHERE i.admin_username=? AND i.telegram_id=? AND i.billing_kind='manual_traffic' "
+                "AND i.status IN ('pending','paid') AND (? IS NULL OR i.id=?) "
+                "GROUP BY i.id ORDER BY julianday(i.created_at), i.id",
+                (username, admin["telegram_id"], allocate_invoice_id, allocate_invoice_id),
+            ).fetchall()
+            if expected_outstanding is not None:
+                actual = [
+                    {"id": int(row["id"]),
+                     "outstanding_gb": max(0.0, float(row["sold_gb"]) - float(row["allocated"]))}
+                    for row in rows
+                    if float(row["sold_gb"]) - float(row["allocated"]) > 1e-9
+                ]
+                if actual != intent["expected_outstanding"]:
+                    raise ValueError("outstanding invoices changed since grant confirmation")
+            if allocate_invoice_id is not None and not rows:
+                raise ValueError("invoice is not eligible for this panel")
+            grant_id = conn.execute(
+                "SELECT sale_id FROM sales_source_keys WHERE source_type=? AND source_id=?",
+                (source_type, source_id),
+            ).fetchone()["sale_id"]
+            remaining = amount_gb
+            for row in rows:
+                outstanding = max(0.0, float(row["sold_gb"]) - float(row["allocated"]))
+                quantity = min(remaining, outstanding)
+                if quantity <= 1e-9:
+                    continue
+                conn.execute(
+                    "INSERT INTO manual_invoice_allocations "
+                    "(invoice_id,source_grant_sale_id,gb,created_at) VALUES (?,?,?,?)",
+                    (row["id"], grant_id, quantity, now),
+                )
+                if row["status"] == "paid":
+                    _apply_manual_allocation(
+                        conn, invoice_id=row["id"], grant_id=grant_id, gb=quantity,
+                        username=username, telegram_id=admin["telegram_id"], stamp=now,
+                    )
+                allocations.append({"invoice_id": row["id"], "gb": quantity})
+                remaining -= quantity
+                if remaining <= 1e-9:
+                    break
+            if not allocations:
+                raise ValueError("no outstanding manual invoice traffic")
         result = {"new_traffic_bytes": int(admin["traffic"] or 0) + bytes_to_grant,
                   "telegram_id": admin["telegram_id"],
                   "replayed": False}
+        if allocations:
+            result["allocations"] = allocations
         conn.execute(
             "INSERT INTO financial_operations "
             "(source_type, source_id, status, payload, result, created_at, updated_at) "
