@@ -965,6 +965,44 @@ def init_db() -> None:
         # Older periods keep their original unrounded amounts and a NULL rate.
         _ensure_column(conn, "maintenance_periods", "rate_toman", "INTEGER")
 
+        # Server renewals retain their original price and exchange quote even
+        # when the monitored server is removed or its price changes.
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS server_renewal_config (
+                server_id INTEGER PRIMARY KEY,
+                server_identity TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                next_due TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS server_renewals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_id INTEGER NOT NULL,
+                server_identity TEXT NOT NULL,
+                server_name TEXT NOT NULL,
+                renewal_date TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                rate_toman TEXT,
+                cost_toman INTEGER,
+                quote_at TEXT,
+                quote_fetched_at TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                UNIQUE(server_identity, renewal_date)
+            );
+            CREATE TABLE IF NOT EXISTS server_renewal_quotes (
+                currency TEXT NOT NULL,
+                renewal_date TEXT NOT NULL,
+                rate_irr TEXT NOT NULL,
+                quote_at TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY(currency, renewal_date)
+            );
+            """
+        )
+
         # ── Analytics (see backend/utils/analytics.py) ─────────────────────
         # Written here rather than by alembic, like every other table in this
         # file, so an existing deployment picks them up on restart.

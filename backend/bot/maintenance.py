@@ -141,7 +141,8 @@ def validate_quote(body: dict, health: dict, now: datetime) -> Quote:
         raise ValueError("Invalid or stale EUR market quote") from None
 
 
-async def fetch_quote(now: datetime) -> Quote:
+async def fetch_quote(now: datetime, currency: str = "EUR") -> Quote:
+    symbol = {"EUR": "euro", "USD": "usd"}[currency]
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(15, connect=8),
         headers={
@@ -150,7 +151,8 @@ async def fetch_quote(now: datetime) -> Quote:
         },
     ) as client:
         rate, health = await asyncio.gather(
-            client.get(RATE_URL), client.get(HEALTH_URL)
+            client.get(RATE_URL if currency == "EUR" else f"https://api.priceto.day/v1/latest/irr/{symbol}"),
+            client.get(HEALTH_URL)
         )
     rate.raise_for_status()
     health.raise_for_status()
