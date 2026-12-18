@@ -62,10 +62,13 @@ function Tree() {
                 <linearGradient id="xm-frost" x1="0" y1="0" x2="0" y2="1">
                     <stop stopColor="#fffef5" /><stop offset=".45" stopColor="#e4eee6" /><stop offset="1" stopColor="#9cbab0" stopOpacity=".38" />
                 </linearGradient>
-                <linearGradient id="xm-tree-snow-fade">
-                    <stop stopColor="white" /><stop offset=".76" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
+                <linearGradient id="xm-tree-snow-fade" gradientUnits="userSpaceOnUse" x1="0" x2="430">
+                    <stop stopColor="white" stopOpacity="0" /><stop offset=".14" stopColor="white" />
+                    <stop offset=".76" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
                 </linearGradient>
-                <mask id="xm-tree-snow-mask"><rect width="430" height="600" fill="url(#xm-tree-snow-fade)" /></mask>
+                <mask id="xm-tree-snow-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="430" height="600">
+                    <rect width="430" height="600" fill="url(#xm-tree-snow-fade)" />
+                </mask>
                 <filter id="xm-tree-shadow" x="-35%" y="-20%" width="180%" height="150%">
                     <feGaussianBlur stdDeviation="9" />
                 </filter>
@@ -167,11 +170,13 @@ function Sleigh() {
                 <linearGradient id="xm-sleigh-snow" x1="0" y1="0" x2="0" y2="1">
                     <stop stopColor="#fffef7" /><stop offset="1" stopColor="#b5cec4" />
                 </linearGradient>
-                <linearGradient id="xm-sleigh-snow-fade">
+                <linearGradient id="xm-sleigh-snow-fade" gradientUnits="userSpaceOnUse" x1="0" x2="400">
                     <stop stopColor="white" stopOpacity="0" /><stop offset=".15" stopColor="white" />
                     <stop offset=".85" stopColor="white" /><stop offset="1" stopColor="white" stopOpacity="0" />
                 </linearGradient>
-                <mask id="xm-sleigh-snow-mask"><rect width="400" height="255" fill="url(#xm-sleigh-snow-fade)" /></mask>
+                <mask id="xm-sleigh-snow-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="400" height="255">
+                    <rect width="400" height="255" fill="url(#xm-sleigh-snow-fade)" />
+                </mask>
                 <filter id="xm-sleigh-shadow" x="-40%" y="-80%" width="180%" height="260%">
                     <feGaussianBlur stdDeviation="7" />
                 </filter>
