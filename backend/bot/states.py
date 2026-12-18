@@ -44,6 +44,7 @@ class Broadcast(StatesGroup):
 class GrantTraffic(StatesGroup):
     username = State()
     amount = State()
+    allocation = State()
 
 
 class WalletTopUp(StatesGroup):

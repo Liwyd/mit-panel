@@ -351,12 +351,30 @@ def invoice_due_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def invoice_grant_source_kb(grants: list[dict]) -> InlineKeyboardMarkup:
+def invoice_grant_source_kb(grants=(), *, next_page=None, can_confirm=True) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for grant in grants:
-        date = str(grant.get("created_at") or "")[:10]
-        label = f"ردیف هدیه #{grant['id']} · {grant['gb']:g} گیگ · {date}"
-        kb.button(text=label, callback_data=f"invoice_grant:{grant['id']}")
+        kb.button(
+            text=texts.GRANT_SOURCE_LINE.format(
+                id=grant["id"], date=str(grant.get("created_at") or "")[:10] or "—",
+                available=float(grant["available_gb"]),
+            ),
+            callback_data=f"invoice_grant:{grant['id']}",
+        )
+    if next_page is not None:
+        kb.button(text=texts.BTN_NEXT_GRANTS, callback_data=f"invoice_grant:page:{next_page}")
+    if can_confirm:
+        kb.button(text=texts.BTN_INVOICE_CONFIRM_GRANTS if grants else texts.BTN_INVOICE_LINK_GRANTS,
+                  callback_data="invoice_grant:link")
+    kb.button(text=texts.BTN_INVOICE_NO_GRANTS, callback_data="invoice_grant:none")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def grant_allocation_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=texts.BTN_GRANT_ALLOCATE, callback_data="grant_allocation:link")
+    kb.button(text=texts.BTN_GRANT_GIFT, callback_data="grant_allocation:gift")
     kb.adjust(1)
     return kb.as_markup()
 

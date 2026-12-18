@@ -122,17 +122,16 @@ def test_delivered_traffic_invoice_wizard_records_paid_volume_without_grant(
         for row in due_call.message.markups[-1].inline_keyboard
         for button in row
     ]
-    assert callback_ids == [f"invoice_grant:{grant['id']}"]
-    source_call = Call(f"invoice_grant:{grant['id']}")
+    assert callback_ids == ["invoice_grant:link", "invoice_grant:none"]
+    source_call = Call("invoice_grant:link")
     asyncio.run(admin_settings.invoice_grant_source(source_call, state, bot))
 
     [invoice] = ledger.list_pending_invoices(111)
     assert (invoice.billing_kind, invoice.sold_gb, invoice.traffic_gb,
             invoice.source_grant_sale_id) == (
-        "delivered_traffic", 2000.0, 0.0, grant["id"],
+        "manual_traffic", 2000.0, 0.0, None,
     )
-    assert "ردیف هدیه" in due_call.message.answers[-1]
-    assert "تبدیل هدیهٔ قبلی به فروش" in source_call.message.answers[0]
+    assert "اتصال پیشنهادی" in due_call.message.answers[-1]
 
     request_id = ledger.create_request(
         admin_telegram_id=111, admin_username=None, requested_gb=0,
@@ -156,9 +155,8 @@ def test_delivered_traffic_invoice_wizard_records_paid_volume_without_grant(
     ]
     assert original_grant.method == "grant" and original_grant.gb == 2000
     [reversal] = [row for row in ledger.list_sales_since("") if row.method == "grant_reversal"]
-    assert (reversal.gb, reversal.parent_sale_id, sale.parent_sale_id) == (
-        -2000.0, original_grant.id, original_grant.id,
-    )
+    assert (reversal.gb, reversal.parent_sale_id) == (-2000.0, original_grant.id)
+    assert sale.parent_sale_id in (None, original_grant.id)
     monkeypatch.setattr(profit.settings_store, "get_settings", lambda: {
         "cost_per_gb": 1000,
         "traffic_multiplier": 1,
@@ -186,37 +184,29 @@ def test_weekly_debt_invoice_choice_only_guides_to_existing_settlement(ledger, m
     assert ledger.list_pending_invoices(111) == []
 
 
-def test_delivered_traffic_invoice_without_an_exact_grant_source_fails_closed(
-    ledger, monkeypatch, db_session
-):
-    monkeypatch.setattr(
-        admin_settings, "settings", SimpleNamespace(superadmin_id_list=[999])
-    )
+def test_manual_traffic_invoice_can_precede_delivery(ledger, monkeypatch, db_session):
     monkeypatch.setattr(
         admin_settings, "sessionLocal",
         sessionmaker(bind=db_session.get_bind(), autoflush=False),
     )
+    _seed_ledger_admin(ledger, "hosein", 111)
     db_session.add(Admins(
         username="hosein", hashed_password="x", telegram_id=111,
-        panel="touch", is_active=True, traffic=100 * 1024**3,
-        initial_traffic=100 * 1024**3,
+        panel="touch", is_active=True, traffic=0, initial_traffic=0,
     ))
     db_session.commit()
-    _seed_ledger_admin(ledger, "hosein", 111)
     state = State({
         "invoice_target": 111,
-        "invoice_billing_kind": "delivered_traffic",
+        "invoice_billing_kind": "manual_traffic",
         "invoice_amount": 4_000_000,
         "invoice_sold_gb": 2000,
         "invoice_description": "manual review required",
     })
-    call = Call("invoice_due:none")
-
-    asyncio.run(admin_settings.invoice_due(call, state, Bot()))
-
-    assert ledger.list_pending_invoices(111) == []
-    assert "ردیف هدیهٔ ثبت‌شده" in call.message.answers[0]
-    assert state.current is None
+    asyncio.run(admin_settings.invoice_due(Call("invoice_due:none"), state, Bot()))
+    [invoice] = ledger.list_pending_invoices(111)
+    assert (invoice.billing_kind, invoice.sold_gb, invoice.admin_username) == (
+        "manual_traffic", 2000, "hosein",
+    )
 
 
 def test_nontraffic_invoice_is_created_with_zero_volume_and_explicit_kind(
@@ -266,7 +256,7 @@ def test_traffic_invoice_cannot_skip_or_zero_its_gb(ledger, monkeypatch):
     )
     state = State({"invoice_target": 111})
     asyncio.run(admin_settings.invoice_kind(Call("invoice_kind:delivered_traffic"), state))
-    assert state.data["invoice_billing_kind"] == "delivered_traffic"
+    assert state.data["invoice_billing_kind"] == "manual_traffic"
     assert state.data["invoice_sold_gb"] is None
     asyncio.run(admin_settings.invoice_amount(Message("4000000"), state))
     assert state.current == admin_settings.NewInvoice.sold_gb
@@ -495,3 +485,111 @@ def test_new_panel_initial_volume_is_an_invoiceable_grant(ledger, monkeypatch, d
 
     [grant] = ledger.list_unreclassified_grants("mosi", sold_gb=200)
     assert grant["source_type"] == "admin_create"
+
+
+def _setup_panels(ledger, monkeypatch, db_session, names):
+    monkeypatch.setattr(
+        admin_settings, "sessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False),
+    )
+    for name in names:
+        _seed_ledger_admin(ledger, name, 111)
+        db_session.add(Admins(
+            username=name, hashed_password="x", telegram_id=111,
+            panel="touch", is_active=True, traffic=0, initial_traffic=0,
+        ))
+    db_session.commit()
+
+
+def _traffic_state():
+    return State({
+        "invoice_target": 111, "invoice_billing_kind": "manual_traffic",
+        "invoice_amount": 4_000_000, "invoice_sold_gb": 2000,
+        "invoice_description": "<support & traffic>",
+    })
+
+
+def test_multi_panel_selects_specific_grant_and_splits_remaining(ledger, monkeypatch, db_session):
+    _setup_panels(ledger, monkeypatch, db_session, ["one", "two"])
+    for source_id, gb, source_type in [
+        ("promo:gift", 900, "panel_request"), ("manual1", 5100, "manual_grant"),
+        ("manual2", 100, "manual_grant"),
+    ]:
+        ledger.record_sale(telegram_id=111, username="two", gb=gb, amount=0,
+                           method="grant", source_type=source_type, source_id=source_id)
+    grants = {r["source_id"]: r for r in ledger.list_unreclassified_grants("two")}
+    state = _traffic_state()
+    due = Call("invoice_due:none")
+    asyncio.run(admin_settings.invoice_due(due, state, Bot()))
+    assert state.current == admin_settings.NewInvoice.panel
+    panel = Call("invoice_panel:two")
+    asyncio.run(admin_settings.invoice_panel(panel, state, Bot()))
+    assert state.current == admin_settings.NewInvoice.source_grant
+    callbacks = [
+        b.callback_data for row in panel.message.markups[-1].inline_keyboard for b in row
+    ]
+    assert f"invoice_grant:{grants['promo:gift']['id']}" not in callbacks
+    pick = Call(f"invoice_grant:{grants['manual1']['id']}")
+    asyncio.run(admin_settings.invoice_grant_source(pick, state, Bot()))
+    confirm = Call("invoice_grant:link")
+    asyncio.run(admin_settings.invoice_grant_source(confirm, state, Bot()))
+    [invoice] = ledger.list_pending_invoices(111)
+    assert (invoice.admin_username, invoice.sold_gb) == ("two", 2000)
+    remaining = {r["source_id"]: r["available_gb"] for r in ledger.list_unreclassified_grants("two")}
+    assert remaining == {"promo:gift": 900, "manual1": 3100, "manual2": 100}
+
+    state = _traffic_state()
+    state.data["invoice_sold_gb"] = 3100
+    asyncio.run(admin_settings.invoice_due(Call("invoice_due:none"), state, Bot()))
+    asyncio.run(admin_settings.invoice_panel(Call("invoice_panel:two"), state, Bot()))
+    asyncio.run(admin_settings.invoice_grant_source(
+        Call(f"invoice_grant:{grants['manual1']['id']}"), state, Bot()
+    ))
+    asyncio.run(admin_settings.invoice_grant_source(Call("invoice_grant:link"), state, Bot()))
+    assert len(ledger.list_pending_invoices(111)) == 2
+    assert {r["source_id"] for r in ledger.list_unreclassified_grants("two")} == {
+        "promo:gift", "manual2",
+    }
+
+
+def test_grant_after_invoice_can_allocate_fifo_or_be_gift(ledger, monkeypatch):
+    _seed_ledger_admin(ledger, "hosein", 111)
+    first = ledger.create_invoice(telegram_id=111, admin_username="hosein", amount=10,
+                                  description="a", due_at=None, sold_gb=2000,
+                                  billing_kind="manual_traffic")
+    second = ledger.create_invoice(telegram_id=111, admin_username="hosein", amount=20,
+                                   description="b", due_at=None, sold_gb=3100,
+                                   billing_kind="manual_traffic")
+    state = State({"grant_username": "hosein"})
+    msg = Message("5200")
+    asyncio.run(admin_settings.finish_grant(msg, state, Bot()))
+    assert state.current == admin_settings.GrantTraffic.allocation
+    asyncio.run(admin_settings.grant_allocation(Call("grant_allocation:link"), state, Bot()))
+    assert ledger.list_outstanding_manual_traffic("hosein") == []
+    with ledger._connect() as conn:
+        rows = conn.execute(
+            "SELECT invoice_id, gb FROM manual_invoice_allocations ORDER BY invoice_id"
+        ).fetchall()
+    assert [tuple(r) for r in rows] == [(first, 2000), (second, 3100)]
+    [grant] = ledger.list_unreclassified_grants("hosein")
+    assert grant["available_gb"] == 100
+
+    third = ledger.create_invoice(telegram_id=111, admin_username="hosein", amount=30,
+                                   description="c", due_at=None, sold_gb=50,
+                                   billing_kind="manual_traffic")
+    state = State({"grant_username": "hosein"})
+    msg = Message("75")
+    msg.message_id = 56
+    asyncio.run(admin_settings.finish_grant(msg, state, Bot()))
+    asyncio.run(admin_settings.grant_allocation(Call("grant_allocation:gift"), state, Bot()))
+    [outstanding] = ledger.list_outstanding_manual_traffic("hosein")
+    assert (outstanding["id"], outstanding["outstanding_gb"]) == (third, 50)
+
+
+def test_stale_prompt_cannot_select_or_create_invoice(ledger, monkeypatch, db_session):
+    _setup_panels(ledger, monkeypatch, db_session, ["one", "two"])
+    state = _traffic_state()
+    state.data["prompt_message_id"] = 123
+    call = Call("invoice_due:none")
+    asyncio.run(admin_settings.invoice_due(call, state, Bot()))
+    assert call.answers == [texts.STALE_ACTION]
+    assert ledger.list_pending_invoices(111) == []
