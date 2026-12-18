@@ -25,7 +25,7 @@ import { DashboardData, ClientsOutput, MeteredUsage, MarzbanOverview, MarzbanPer
 import { useBannerImage } from '@/hooks/useBannerImage'
 import { UserList } from './components/UserList'
 import { StatusFilter, type UserStatusFilter } from './components/StatusFilter'
-import { buildSubUrl, lastOnlineInfo } from '@/lib/users'
+import { buildSubUrl, isExpiringSoon, lastOnlineInfo } from '@/lib/users'
 import { Donut, Gauge, SEGMENT_COLORS } from '@/components/charts/Donut'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -542,19 +542,23 @@ export function DashboardPage() {
     // Search first, then sort each match into its status; the filter shows how
     // many of the current search results fall into every status.
     const query = searchQuery.toLowerCase()
-    const statusCounts: Record<UserStatusFilter, number> = { all: 0, online: 0, active: 0, inactive: 0 }
+    const statusCounts: Record<UserStatusFilter, number> = { all: 0, online: 0, active: 0, expiring: 0, inactive: 0 }
+    const now = Date.now()
     const filteredUsers = (dashboardData?.users ?? []).filter(user => {
         const matchesSearch = user.username.toLowerCase().includes(query) ||
             (user.uuid && user.uuid.toLowerCase().includes(query))
         if (!matchesSearch) return false
         const online = lastOnlineInfo(user.online_at).online
+        const expiring = isExpiringSoon(user, now)
         statusCounts.all++
         if (online) statusCounts.online++
         if (user.status && !online) statusCounts.active++
+        if (expiring) statusCounts.expiring++
         if (!user.status) statusCounts.inactive++
         if (statusFilter === 'all') return true
         if (statusFilter === 'online') return online
         if (statusFilter === 'active') return user.status && !online
+        if (statusFilter === 'expiring') return expiring
         if (statusFilter === 'inactive') return !user.status
         return true
     })

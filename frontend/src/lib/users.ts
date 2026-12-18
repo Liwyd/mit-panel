@@ -1,5 +1,19 @@
 /** Helpers shared by the dashboard and its user list. */
 
+import type { ClientsOutput } from '@/types'
+
+/** Enabled users with a finite allowance or expiry approaching its limit. */
+export function isExpiringSoon(user: ClientsOutput, now = Date.now()): boolean {
+    if (!user.status || user.on_hold) return false
+    const remainingBytes = user.data_limit > 0 ? user.data_limit - user.used_data : null
+    // The dashboard API exposes expiry_date_unix in milliseconds.
+    const remainingMs = user.expiry_date_unix ? user.expiry_date_unix - now : null
+    // An exhausted allowance or elapsed expiry makes the account inactive.
+    if ((remainingBytes !== null && remainingBytes <= 0) || (remainingMs !== null && remainingMs <= 0)) return false
+    return (remainingBytes !== null && remainingBytes < 5 * 1024 ** 3) ||
+        (remainingMs !== null && remainingMs < 3 * 24 * 60 * 60 * 1000)
+}
+
 export function buildSubUrl(subUrl?: string, subId?: string) {
     if (!subUrl || !subId) return ''
 
