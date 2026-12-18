@@ -7,6 +7,8 @@ import os
 import re
 import threading
 import time
+from datetime import date
+from pydantic import BaseModel, Field
 
 from backend.schema.output import (
     ResponseModel,
@@ -121,6 +123,42 @@ async def get_profit_overview(
         logger.exception("Profit overview failed")
         return ResponseModel(success=False, message="Profit overview is unavailable")
     return ResponseModel(success=True, message="ok", data=data)
+
+
+class ProfitCostEntry(BaseModel):
+    start_date: date
+    cost_per_gb: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+
+
+class ProfitCostHistory(BaseModel):
+    history: list[ProfitCostEntry]
+
+
+@router.get("/profit/cost-history")
+async def get_profit_cost_history(admin: dict = Depends(get_current_superadmin)):
+    from backend.bot import profit
+
+    return ResponseModel(success=True, message="ok", data={
+        "history": profit.cost_history(), "baseline_cost_per_gb": profit._legacy_cost(),
+    })
+
+
+@router.put("/profit/cost-history")
+async def put_profit_cost_history(
+    payload: ProfitCostHistory, admin: dict = Depends(get_current_superadmin)
+):
+    from backend.bot import profit
+
+    if len({entry.start_date for entry in payload.history}) != len(payload.history):
+        raise HTTPException(status_code=422, detail="Duplicate start dates")
+    history = [
+        {"start_date": entry.start_date.isoformat(), "cost_per_gb": entry.cost_per_gb}
+        for entry in sorted(payload.history, key=lambda entry: entry.start_date)
+    ]
+    update_settings({"cost_per_gb_history": history})
+    return ResponseModel(success=True, message="ok", data={
+        "history": profit.cost_history(), "baseline_cost_per_gb": profit._legacy_cost(),
+    })
 
 
 _CUSTOMERS_TTL = 60
@@ -940,10 +978,12 @@ async def update_marzban_node_names(
 
 @router.get("/settings", description="Get panel settings")
 async def get_panel_settings(admin: dict = Depends(get_current_superadmin)):
+    from backend.bot import profit
+
     return ResponseModel(
         success=True,
         message="Settings retrieved successfully",
-        data=get_settings(),
+        data={**get_settings(), "cost_per_gb": profit.cost_per_gb()},
     )
 
 
@@ -952,12 +992,25 @@ async def update_panel_settings(
     payload: SettingsInput,
     admin: dict = Depends(get_current_superadmin),
 ):
-    data = update_settings(payload.model_dump(exclude_unset=True))
+    from backend.bot import profit
+    from backend.bot.sales import TEHRAN
+    from datetime import datetime
+
+    patch = payload.model_dump(exclude_unset=True)
+    requested_cost = patch.pop("cost_per_gb", None)
+    if requested_cost is not None and requested_cost != profit.cost_per_gb():
+        # Older clients submit a single current price. Preserve the baseline
+        # and all other dates when recording their change.
+        today = datetime.now(TEHRAN).date().isoformat()
+        history = [entry for entry in profit.cost_history() if entry["start_date"] != today]
+        history.append({"start_date": today, "cost_per_gb": requested_cost})
+        patch["cost_per_gb_history"] = sorted(history, key=lambda entry: entry["start_date"])
+    data = update_settings(patch) if patch else get_settings()
     logger.info("Panel settings updated")
     return ResponseModel(
         success=True,
         message="Settings updated successfully",
-        data=data,
+        data={**data, "cost_per_gb": profit.cost_per_gb()},
     )
 
 

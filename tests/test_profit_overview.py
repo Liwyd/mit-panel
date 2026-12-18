@@ -507,7 +507,55 @@ def test_settings_in_the_overview(ledger, settings):
     assert ov()["settings"] == {
         "cost_per_gb": 1000, "traffic_multiplier": 1.0, "cost_per_credit_gb": 1000.0,
         "fixed_monthly_cost": 5, "monthly_revenue_target": 9,
+        "cost_per_gb_history": [], "server_monthly_cost": 0, "total_fixed_monthly_cost": 0,
     }
+
+
+def test_cost_history_prices_each_tehran_day_in_month_and_daily_chart(ledger, settings):
+    settings.update(
+        cost_per_gb=1000, traffic_multiplier=2,
+        cost_per_gb_history=[
+            {"start_date": "2026-11-23", "cost_per_gb": 3000},
+            {"start_date": "2026-11-25", "cost_per_gb": 5000},
+        ],
+    )
+    add(ledger, "card", 10000, gb=2, at=azar_day(1))
+    add(ledger, "card", 10000, gb=2, at=azar_day(2))
+    add(ledger, "grant", 0, gb=2, at=azar_day(2))
+    report = ov()
+    month = by_key(report, AZAR)
+    assert month["cost"] == 7000
+    assert report["selected"]["cost"] == 7000
+    assert [d["cost"] for d in report["selected"]["daily"][:2]] == [1000, 6000]
+    assert profit.monthly_report(1, now=NOW)["months"][0]["cost"] == 7000
+    assert profit.cost_on(datetime(2026, 11, 25).date(), profit.cost_history(), 1000) == 5000
+
+
+def test_server_costs_are_charged_without_sales_and_listed_with_manual_cost(ledger, settings, monkeypatch):
+    settings["fixed_monthly_cost"] = 100
+    def server_costs(keys, on):
+        return {
+            key: ({"total_toman": 250, "pending_count": 1, "items": [{"server_name": "A"}]}
+                  if key == AZAR else {"total_toman": 0, "pending_count": 0, "items": []})
+            for key in keys
+        }
+    monkeypatch.setattr(profit, "_server_costs_for", server_costs)
+    month = by_key(ov(), AZAR)
+    assert (month["manual_fixed_cost"], month["server_cost"], month["fixed_cost"]) == (0, 250, 250)
+    assert month["net_profit"] == -250 and month["server_costs"]["pending_count"] == 1
+    add(ledger, "card", 1000, gb=0, at=azar_day(1))
+    selected = ov()["selected"]
+    assert (selected["manual_fixed_cost"], selected["server_cost"], selected["fixed_cost"]) == (100, 250, 350)
+
+
+def test_overview_months_include_cash_receipts(ledger, settings, monkeypatch):
+    monkeypatch.setattr(profit.db, "list_cash_receipts_since", lambda _: [
+        {"created_at": "2026-11-23T08:00:00+00:00", "amount": 500,
+         "username": "alice", "purpose": "wallet_deposit"},
+    ])
+    report = ov()
+    assert by_key(report, AZAR)["wallet_deposits"] == 500
+    assert report["selected"]["wallet_deposits"] == 500
 
 
 # --- traffic multiplier ----------------------------------------------------

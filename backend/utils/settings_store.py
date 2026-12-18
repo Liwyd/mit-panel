@@ -178,6 +178,9 @@ DEFAULTS = {
     # What one GB of traffic costs the business, in toman. The profit report
     # subtracts it from the revenue of every GB sold or given away.
     "cost_per_gb": 1000,
+    # Gregorian dates in Tehran time. Before the first entry, cost_per_gb
+    # remains the historical baseline.
+    "cost_per_gb_history": [],
     # Traffic multiplier on the panels: when it is 1.4, 1 MB a user really
     # uses takes 1.4 MB of their credit. One GB of credit sold therefore costs
     # only 1 / 1.4 GB of real traffic, so the profit report divides cost_per_gb

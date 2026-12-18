@@ -13,7 +13,8 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from math import isfinite
 
 from backend.bot import bills, db
 from backend.bot.sales import TEHRAN, day_of, jalali_month_length, to_gregorian, to_jalali
@@ -33,11 +34,43 @@ _PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
 
 def cost_per_gb() -> float:
+    """Current real-traffic cost, in Tehran time."""
+    return cost_on(datetime.now(TEHRAN).date(), cost_history(), _legacy_cost())
+
+
+def _legacy_cost() -> float:
     try:
         value = float(settings_store.get_settings().get("cost_per_gb", DEFAULT_COST_PER_GB))
     except (TypeError, ValueError):
         return float(DEFAULT_COST_PER_GB)
-    return value if value >= 0 else float(DEFAULT_COST_PER_GB)
+    return value if isfinite(value) and value >= 0 else float(DEFAULT_COST_PER_GB)
+
+
+def cost_history() -> list[dict]:
+    """Read valid entries in effective-date order. The legacy setting is the
+    baseline before the first entry, preserving previously configured costs."""
+    entries = settings_store.get_settings().get("cost_per_gb_history", [])
+    valid = {}
+    if not isinstance(entries, list):
+        return []
+    for entry in entries:
+        try:
+            start = date.fromisoformat(entry["start_date"]).isoformat()
+            value = float(entry["cost_per_gb"])
+            if isfinite(value) and 0 <= value <= 1_000_000:
+                valid[start] = value
+        except (KeyError, TypeError, ValueError):
+            continue
+    return [{"start_date": start, "cost_per_gb": valid[start]} for start in sorted(valid)]
+
+
+def cost_on(day: date, history: list[dict], baseline: float) -> float:
+    value = baseline
+    for entry in history:
+        if entry["start_date"] > day.isoformat():
+            break
+        value = entry["cost_per_gb"]
+    return value
 
 
 def traffic_multiplier() -> float:
@@ -100,10 +133,12 @@ def _new_bucket() -> dict:
         "unknown_gb_revenue": 0,
         "service_revenue": 0,
         "cash_received_recorded": 0,
+        "gb_by_date": {},
     }
 
 
 def _add(bucket: dict, sale) -> None:
+    before_gb = bucket["gb_sold"] + bucket["gb_free"]
     if sale.method in (db.BF_DISCOUNT_METHOD, db.DEBT_WAIVER_METHOD):
         bucket["revenue"] += sale.amount
         bucket["discount"] -= sale.amount
@@ -141,6 +176,11 @@ def _add(bucket: dict, sale) -> None:
             bucket["service_revenue"] += sale.amount
         else:
             bucket["unknown_gb_revenue"] += sale.amount
+    quantity = bucket["gb_sold"] + bucket["gb_free"] - before_gb
+    if quantity:
+        day = day_of(sale.created_at)
+        key = day.isoformat() if day else ""
+        bucket["gb_by_date"][key] = bucket["gb_by_date"].get(key, 0) + quantity
 
 
 def _add_cash(bucket: dict, receipt: dict) -> None:
@@ -152,7 +192,17 @@ def _add_cash(bucket: dict, receipt: dict) -> None:
 
 
 def _figures(bucket: dict, unit_cost: float) -> dict:
-    cost = round((bucket["gb_sold"] + bucket["gb_free"]) * unit_cost)
+    history = cost_history()
+    if history:
+        baseline = _legacy_cost()
+        multiplier = traffic_multiplier()
+        cost = round(sum(
+            quantity * (cost_on(date.fromisoformat(day), history, baseline) / multiplier
+                        if day else baseline / multiplier)
+            for day, quantity in bucket["gb_by_date"].items()
+        ))
+    else:
+        cost = round((bucket["gb_sold"] + bucket["gb_free"]) * unit_cost)
     revenue = bucket["revenue"]
     profit = revenue - cost
     traffic_revenue_net = bucket["traffic_revenue_gross"] - bucket["traffic_discount"]
@@ -259,19 +309,32 @@ def monthly_report(months: int = 6, now: datetime | None = None) -> dict:
         _add_cash(totals[key], receipt)
         _add_cash(admins[key].setdefault(receipt["username"] or NO_ADMIN, _new_bucket()), receipt)
 
+    first_month = min(
+        (month_key(*to_jalali(day.year, day.month, day.day)[:2])
+         for sale in db.list_sales_since("")
+         if sale.method not in db.NOT_SALES and sale.username
+         and (day := day_of(sale.created_at))),
+        default=None,
+    )
+    server_for = _server_costs_for({month_key(*ym) for ym in wanted}, today.date())
     result = []
     for year, month in wanted:
         key = month_key(year, month)
         result.append({
             "key": key,
             "label_fa": month_label(year, month),
-            **_figures(totals[key], unit_cost),
+            **_month_figures(
+                totals[key], unit_cost,
+                fixed_monthly_cost() if first_month and key >= first_month else 0,
+                server_for[key],
+            ),
             "per_admin": _admin_rows(admins[key], unit_cost, totals[key]["revenue"]),
         })
     return {
         "cost_per_gb": cost_per_gb(),
         "traffic_multiplier": traffic_multiplier(),
         "cost_per_credit_gb": unit_cost,
+        "cost_per_gb_history": cost_history(),
         "months": result,
     }
 
@@ -296,7 +359,17 @@ def black_friday_summary() -> dict:
     paid_gb = sum(r.paid_gb for r in purchases)
     gift_gb = sum(r.gift_gb for r in purchases)
     waived_amount = sum(max(0, r.list_amount - r.amount) for r in waived)
-    cost = round((paid_gb + gift_gb) * unit_cost)
+    history = cost_history()
+    if history:
+        baseline = _legacy_cost()
+        multiplier = traffic_multiplier()
+        cost = round(sum(
+            (r.paid_gb + r.gift_gb) *
+            (cost_on(day, history, baseline) / multiplier if (day := day_of(r.created_at)) else unit_cost)
+            for r in purchases
+        ))
+    else:
+        cost = round((paid_gb + gift_gb) * unit_cost)
     buyers = {r.telegram_id if r.telegram_id is not None else r.username for r in rows}
     state = settings_store.black_friday_state()
     return {
@@ -416,10 +489,48 @@ def _share(part: float, whole: float) -> float | None:
     return part / whole if whole > 0 else None
 
 
-def _month_figures(bucket: dict, unit_cost: float, fixed: float) -> dict:
+def _server_costs_for(keys: set[str], on: date) -> dict[str, dict]:
+    from backend.services.monitoring.renewals import monthly_costs
+
+    # Read each contiguous range once. A selected month can be outside the
+    # chart range, so avoid querying every intervening month.
+    groups: list[list[str]] = []
+    for key in sorted(keys):
+        if groups and previous_key_of(key) == groups[-1][-1]:
+            groups[-1].append(key)
+        else:
+            groups.append([key])
+    result = {key: {"total_toman": 0, "pending_count": 0, "items": []} for key in keys}
+    for group in groups:
+        year, month = parse_month_key(group[0])
+        last_year, last_month = parse_month_key(group[-1])
+        next_year, next_month = (
+            (last_year + 1, 1) if last_month == 12 else (last_year, last_month + 1)
+        )
+        costs = monthly_costs(
+            date(*to_gregorian(year, month, 1)),
+            date(*to_gregorian(next_year, next_month, 1)),
+            on=on,
+        )
+        for item in costs["items"]:
+            day = date.fromisoformat(item["renewal_date"])
+            key = month_key_of(to_jalali(day.year, day.month, day.day)[:2])
+            if key not in result:
+                continue
+            result[key]["items"].append(item)
+            result[key]["total_toman"] += item["cost_toman"] or 0
+            result[key]["pending_count"] += item["status"] == "pending"
+    return result
+
+
+def _month_figures(bucket: dict, unit_cost: float, fixed: float, server_costs: dict | None = None) -> dict:
     figures = _figures(bucket, unit_cost)
-    figures["fixed_cost"] = round(fixed)
-    figures["net_profit"] = figures["profit"] - round(fixed)
+    server_costs = server_costs or {"total_toman": 0, "pending_count": 0, "items": []}
+    figures["manual_fixed_cost"] = round(fixed)
+    figures["server_costs"] = server_costs
+    figures["server_cost"] = round(server_costs["total_toman"])
+    figures["fixed_cost"] = figures["manual_fixed_cost"] + figures["server_cost"]
+    figures["net_profit"] = figures["profit"] - figures["fixed_cost"]
     return figures
 
 
@@ -442,17 +553,23 @@ def _daily(rows: list[_Row], year: int, month: int, today: tuple[int, int, int])
         {"day": d, "revenue": 0, "credit_revenue": 0, "gb_sold": 0.0}
         for d in range(1, length + 1)
     ]
+    buckets = [_new_bucket() for _ in days]
     for row in rows:
         if (row.year, row.month) != (year, month) or not 1 <= row.day <= length:
             continue
         bucket = _new_bucket()
         _add(bucket, row.sale)
+        _add(buckets[row.day - 1], row.sale)
         days[row.day - 1]["revenue"] += bucket["revenue"]
         # Credit ("weekly") purchases are booked as revenue the day they are
         # made; the part of the day's revenue that is not paid yet.
         days[row.day - 1]["credit_revenue"] += bucket["receivable_sales"]
         days[row.day - 1]["gb_sold"] += bucket["gb_sold"]
-    for entry in days:
+    unit_cost = credit_cost_per_gb()
+    for entry, bucket in zip(days, buckets):
+        figures = _figures(bucket, unit_cost)
+        entry["cost"] = figures["cost"]
+        entry["profit"] = figures["profit"]
         entry["gb_sold"] = round(entry["gb_sold"], 2)
         entry["future"] = (year, month, entry["day"]) > today
         g = to_gregorian(year, month, entry["day"])
@@ -629,6 +746,7 @@ def _selected(
     rows: list[_Row], key: str, today: datetime, current_key: str, settings: dict,
     fixed_for: dict[str, float], unit_cost: float, buyers: dict, previous_key: str,
     cash_receipts: list[dict] | None = None,
+    server_for: dict[str, dict] | None = None,
 ) -> dict:
     """The selected month in depth. `buyers` is {"active": {key: panels},
     "first": {panel: first month key}}."""
@@ -647,8 +765,9 @@ def _selected(
             _add_cash(totals, receipt)
             _add_cash(admins.setdefault(receipt["username"] or NO_ADMIN, _new_bucket()), receipt)
 
-    fixed = fixed_for.get(key, 0)
-    figures = _month_figures(totals, unit_cost, fixed)
+    server_for = server_for or {}
+    figures = _month_figures(totals, unit_cost, fixed_for.get(key, 0), server_for.get(key))
+    fixed = figures["fixed_cost"]
     per_admin = _admin_rows(admins, unit_cost, figures["revenue"])
     here = buyers["active"].get(key, set())
     active = len(here)
@@ -661,18 +780,22 @@ def _selected(
         day = day_of(receipt["created_at"])
         if day and month_key(*to_jalali(day.year, day.month, day.day)[:2]) == previous_key:
             _add_cash(prev_totals, receipt)
-    previous = _month_figures(prev_totals, unit_cost, fixed_for.get(previous_key, 0))
+    previous = _month_figures(
+        prev_totals, unit_cost, fixed_for.get(previous_key, 0), server_for.get(previous_key)
+    )
     previous["key"] = previous_key
     previous["label_fa"] = month_label(*parse_month_key(previous_key))
 
     today_j = to_jalali(today.year, today.month, today.day)
     target = settings["monthly_revenue_target"]
     avg_price = figures["avg_price_per_gb"]
-    margin_per_gb = avg_price - unit_cost if avg_price is not None else None
+    total_gb = figures["gb_sold"] + figures["gb_free"]
+    weighted_cost = figures["cost"] / total_gb if total_gb > 0 else unit_cost
+    margin_per_gb = avg_price - weighted_cost if avg_price is not None else None
     break_even = None
     break_even_reached = None
     if margin_per_gb is not None and margin_per_gb > 0:
-        break_even = round(settings["fixed_monthly_cost"] / margin_per_gb, 2)
+        break_even = round(fixed / margin_per_gb, 2)
         break_even_reached = figures["gb_sold"] >= break_even
 
     result = {
@@ -768,6 +891,7 @@ def overview(
         "cost_per_gb": cost_per_gb(),
         "traffic_multiplier": traffic_multiplier(),
         "cost_per_credit_gb": unit_cost,
+        "cost_per_gb_history": cost_history(),
         "fixed_monthly_cost": fixed_monthly_cost(),
         "monthly_revenue_target": monthly_revenue_target(),
     }
@@ -786,15 +910,28 @@ def overview(
         keys = [month_key_of(ym) for ym in wanted]
 
         fixed_for: dict[str, float] = {}
+        server_for = _server_costs_for(
+            {*keys, selected_key, previous_key_of(selected_key)}, today.date()
+        )
         for key in {*keys, selected_key, previous_key_of(selected_key)}:
             on = first_month is not None and key >= first_month
             fixed_for[key] = settings["fixed_monthly_cost"] if on else 0
+        settings["server_monthly_cost"] = server_for[current_key]["total_toman"]
+        settings["total_fixed_monthly_cost"] = (
+            fixed_for[current_key] + settings["server_monthly_cost"]
+        )
 
         def build_months() -> list[dict]:
             totals = {key: _new_bucket() for key in keys}
             for row in rows:
                 if row.key in totals:
                     _add(totals[row.key], row.sale)
+            for receipt in cash_receipts:
+                day = day_of(receipt["created_at"])
+                if day:
+                    key = month_key_of(to_jalali(day.year, day.month, day.day)[:2])
+                    if key in totals:
+                        _add_cash(totals[key], receipt)
             out = []
             for (year, month), key in zip(wanted, keys):
                 prev = month_key_of(_previous(year, month))
@@ -802,7 +939,7 @@ def overview(
                 out.append({
                     "key": key,
                     "label_fa": month_label(year, month),
-                    **_month_figures(totals[key], unit_cost, fixed_for[key]),
+                    **_month_figures(totals[key], unit_cost, fixed_for[key], server_for[key]),
                     "active_buyers": len(here),
                     "new_buyers": new_per_month.get(key, 0),
                     "lost_buyers": len(buyers_active.get(prev, set()) - here),
@@ -815,7 +952,7 @@ def overview(
             lambda: _selected(
                 rows, selected_key, today, current_key, settings, fixed_for, unit_cost,
                 {"active": buyers_active, "first": buyers_first}, previous_key_of(selected_key),
-                cash_receipts,
+                cash_receipts, server_for,
             ),
         )
     result["receivables"] = _safe("receivables", lambda: receivables(now))
