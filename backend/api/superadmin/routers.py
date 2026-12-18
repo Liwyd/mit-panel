@@ -983,7 +983,8 @@ async def get_panel_settings(admin: dict = Depends(get_current_superadmin)):
     return ResponseModel(
         success=True,
         message="Settings retrieved successfully",
-        data={**get_settings(), "cost_per_gb": profit.cost_per_gb()},
+        data={**get_settings(), "cost_per_gb": profit.cost_per_gb(),
+              "fixed_monthly_cost": profit.fixed_monthly_cost()},
     )
 
 
@@ -1005,12 +1006,20 @@ async def update_panel_settings(
         history = [entry for entry in profit.cost_history() if entry["start_date"] != today]
         history.append({"start_date": today, "cost_per_gb": requested_cost})
         patch["cost_per_gb_history"] = sorted(history, key=lambda entry: entry["start_date"])
+    requested_fixed = patch.pop("fixed_monthly_cost", None)
+    if requested_fixed is not None and requested_fixed != profit.fixed_monthly_cost():
+        # Preserve the old monthly value as the baseline for past months.
+        current_month = profit.current_month_key()
+        history = [entry for entry in profit.fixed_cost_history() if entry["start_month"] != current_month]
+        history.append({"start_month": current_month, "amount": requested_fixed})
+        patch["fixed_monthly_cost_history"] = sorted(history, key=lambda entry: entry["start_month"])
     data = update_settings(patch) if patch else get_settings()
     logger.info("Panel settings updated")
     return ResponseModel(
         success=True,
         message="Settings updated successfully",
-        data={**data, "cost_per_gb": profit.cost_per_gb()},
+        data={**data, "cost_per_gb": profit.cost_per_gb(),
+              "fixed_monthly_cost": profit.fixed_monthly_cost()},
     )
 
 

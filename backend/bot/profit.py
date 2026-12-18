@@ -98,8 +98,36 @@ def _amount_setting(name: str) -> float:
     return value if value >= 0 else 0.0
 
 
-def fixed_monthly_cost() -> float:
-    return _amount_setting("fixed_monthly_cost")
+def current_month_key() -> str:
+    today = datetime.now(TEHRAN).date()
+    return month_key_of(to_jalali(today.year, today.month, today.day)[:2])
+
+
+def fixed_cost_history() -> list[dict]:
+    entries = settings_store.get_settings().get("fixed_monthly_cost_history", [])
+    valid = {}
+    if not isinstance(entries, list):
+        return []
+    for entry in entries:
+        try:
+            key = entry["start_month"]
+            parse_month_key(key)
+            amount = float(entry["amount"])
+            if isfinite(amount) and 0 <= amount <= 1_000_000_000_000:
+                valid[key] = amount
+        except (KeyError, TypeError, ValueError):
+            continue
+    return [{"start_month": key, "amount": valid[key]} for key in sorted(valid)]
+
+
+def fixed_monthly_cost(key: str | None = None) -> float:
+    key = key or current_month_key()
+    value = _amount_setting("fixed_monthly_cost")
+    for entry in fixed_cost_history():
+        if entry["start_month"] > key:
+            break
+        value = entry["amount"]
+    return value
 
 
 def monthly_revenue_target() -> float:
@@ -325,7 +353,7 @@ def monthly_report(months: int = 6, now: datetime | None = None) -> dict:
             "label_fa": month_label(year, month),
             **_month_figures(
                 totals[key], unit_cost,
-                fixed_monthly_cost() if first_month and key >= first_month else 0,
+                fixed_monthly_cost(key) if first_month and key >= first_month else 0,
                 server_for[key],
             ),
             "per_admin": _admin_rows(admins[key], unit_cost, totals[key]["revenue"]),
@@ -500,7 +528,11 @@ def _server_costs_for(keys: set[str], on: date) -> dict[str, dict]:
             groups[-1].append(key)
         else:
             groups.append([key])
-    result = {key: {"total_toman": 0, "pending_count": 0, "items": []} for key in keys}
+    result = {
+        key: {"total_toman": 0, "estimated_total_toman": 0, "pending_count": 0, "items": []}
+        for key in keys
+    }
+    current_key = month_key_of(to_jalali(on.year, on.month, on.day)[:2])
     for group in groups:
         year, month = parse_month_key(group[0])
         last_year, last_month = parse_month_key(group[-1])
@@ -519,17 +551,22 @@ def _server_costs_for(keys: set[str], on: date) -> dict[str, dict]:
                 continue
             result[key]["items"].append(item)
             result[key]["total_toman"] += item["cost_toman"] or 0
+            if key == current_key and item["status"] == "scheduled":
+                result[key]["estimated_total_toman"] += item.get("estimated_cost_toman") or 0
             result[key]["pending_count"] += item["status"] == "pending"
     return result
 
 
 def _month_figures(bucket: dict, unit_cost: float, fixed: float, server_costs: dict | None = None) -> dict:
     figures = _figures(bucket, unit_cost)
-    server_costs = server_costs or {"total_toman": 0, "pending_count": 0, "items": []}
+    server_costs = server_costs or {"total_toman": 0, "estimated_total_toman": 0, "pending_count": 0, "items": []}
     figures["manual_fixed_cost"] = round(fixed)
     figures["server_costs"] = server_costs
-    figures["server_cost"] = round(server_costs["total_toman"])
+    figures["server_actual_cost"] = round(server_costs["total_toman"])
+    figures["server_estimated_cost"] = round(server_costs.get("estimated_total_toman", 0))
+    figures["server_cost"] = figures["server_actual_cost"] + figures["server_estimated_cost"]
     figures["fixed_cost"] = figures["manual_fixed_cost"] + figures["server_cost"]
+    figures["actual_net_profit"] = figures["profit"] - figures["manual_fixed_cost"] - figures["server_actual_cost"]
     figures["net_profit"] = figures["profit"] - figures["fixed_cost"]
     return figures
 
@@ -547,7 +584,10 @@ def _buyer_stats(rows: list[_Row]) -> tuple[dict[str, set], dict[str, str]]:
     return active, first
 
 
-def _daily(rows: list[_Row], year: int, month: int, today: tuple[int, int, int]) -> list[dict]:
+def _daily(
+    rows: list[_Row], year: int, month: int, today: tuple[int, int, int],
+    month_figures: dict | None = None,
+) -> list[dict]:
     length = jalali_month_length(year, month)
     days = [
         {"day": d, "revenue": 0, "credit_revenue": 0, "gb_sold": 0.0}
@@ -566,6 +606,13 @@ def _daily(rows: list[_Row], year: int, month: int, today: tuple[int, int, int])
         days[row.day - 1]["credit_revenue"] += bucket["receivable_sales"]
         days[row.day - 1]["gb_sold"] += bucket["gb_sold"]
     unit_cost = credit_cost_per_gb()
+    server_days: dict[str, dict] = {}
+    if month_figures:
+        for item in month_figures["server_costs"]["items"]:
+            entry = server_days.setdefault(item["renewal_date"], {"actual": 0, "estimated": 0})
+            entry["actual"] += item.get("cost_toman") or 0
+            if month_figures["server_estimated_cost"]:
+                entry["estimated"] += item.get("estimated_cost_toman") or 0
     for entry, bucket in zip(days, buckets):
         figures = _figures(bucket, unit_cost)
         entry["cost"] = figures["cost"]
@@ -574,6 +621,14 @@ def _daily(rows: list[_Row], year: int, month: int, today: tuple[int, int, int])
         entry["future"] = (year, month, entry["day"]) > today
         g = to_gregorian(year, month, entry["day"])
         entry["date"] = f"{g[0]}-{g[1]:02d}-{g[2]:02d}"
+        server = server_days.get(entry["date"], {})
+        entry["server_actual_cost"] = server.get("actual", 0)
+        entry["server_estimated_cost"] = server.get("estimated", 0)
+        entry["manual_fixed_cost"] = month_figures["manual_fixed_cost"] if month_figures and entry["day"] == 1 else 0
+        entry["net_profit"] = (
+            entry["profit"] - entry["server_actual_cost"]
+            - entry["server_estimated_cost"] - entry["manual_fixed_cost"]
+        )
     return days
 
 
@@ -820,7 +875,7 @@ def _selected(
         "concentration": _safe(
             "concentration", lambda: _concentration(per_admin, figures["revenue"])
         ),
-        "daily": _safe("daily", lambda: _daily(rows, year, month, today_j)),
+        "daily": _safe("daily", lambda: _daily(rows, year, month, today_j, figures)),
         "by_method": _safe("by_method", lambda: _by_method(rows, year, month)),
         "price_bands": _safe("price_bands", lambda: _price_bands(rows, year, month)),
         "forecast": None,
@@ -892,7 +947,7 @@ def overview(
         "traffic_multiplier": traffic_multiplier(),
         "cost_per_credit_gb": unit_cost,
         "cost_per_gb_history": cost_history(),
-        "fixed_monthly_cost": fixed_monthly_cost(),
+        "fixed_monthly_cost": fixed_monthly_cost(current_key),
         "monthly_revenue_target": monthly_revenue_target(),
     }
 
@@ -915,8 +970,10 @@ def overview(
         )
         for key in {*keys, selected_key, previous_key_of(selected_key)}:
             on = first_month is not None and key >= first_month
-            fixed_for[key] = settings["fixed_monthly_cost"] if on else 0
-        settings["server_monthly_cost"] = server_for[current_key]["total_toman"]
+            fixed_for[key] = fixed_monthly_cost(key) if on else 0
+        settings["server_monthly_cost"] = (
+            server_for[current_key]["total_toman"] + server_for[current_key].get("estimated_total_toman", 0)
+        )
         settings["total_fixed_monthly_cost"] = (
             fixed_for[current_key] + settings["server_monthly_cost"]
         )

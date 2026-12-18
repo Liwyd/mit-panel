@@ -558,6 +558,36 @@ def test_overview_months_include_cash_receipts(ledger, settings, monkeypatch):
     assert report["selected"]["wallet_deposits"] == 500
 
 
+def test_scheduled_server_estimates_only_affect_current_month(ledger, settings, monkeypatch):
+    from backend.services.monitoring import renewals
+
+    actual_day = to_gregorian(1405, 9, 1)
+    estimated_day = to_gregorian(1405, 9, 10)
+    old_day = to_gregorian(1405, 8, 10)
+    iso = lambda day: f"{day[0]}-{day[1]:02d}-{day[2]:02d}"
+    items = [
+        {"renewal_date": iso(actual_day), "cost_toman": 200, "status": "recorded"},
+        {"renewal_date": iso(estimated_day), "cost_toman": None,
+         "estimated_cost_toman": 300, "status": "scheduled"},
+        {"renewal_date": iso(old_day), "cost_toman": 50, "status": "recorded"},
+    ]
+    monkeypatch.setattr(renewals, "monthly_costs", lambda start, end, on: {
+        "items": [item for item in items if start.isoformat() <= item["renewal_date"] < end.isoformat()]
+    })
+    settings["fixed_monthly_cost"] = 100
+    add(ledger, "card", 10000, gb=1, at=azar_day(1))
+    add(ledger, "card", 10000, gb=1, at=aban_day(1))
+    report = ov()
+    current = by_key(report, AZAR)
+    assert (current["server_actual_cost"], current["server_estimated_cost"]) == (200, 300)
+    assert current["fixed_cost"] == 600
+    assert current["actual_net_profit"] == current["profit"] - 300
+    assert current["net_profit"] == current["profit"] - 600
+    assert by_key(report, ABAN)["server_estimated_cost"] == 0
+    assert report["selected"]["daily"][9]["server_estimated_cost"] == 300
+    assert report["selected"]["daily"][9]["net_profit"] == -300
+
+
 # --- traffic multiplier ----------------------------------------------------
 # With a multiplier of 1.4 on the panels, 1 GB of real traffic uses up 1.4 GB
 # of credit, so 1 GB of credit sold costs cost_per_gb / 1.4.

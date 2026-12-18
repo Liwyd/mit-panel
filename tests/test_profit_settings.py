@@ -66,3 +66,16 @@ def test_history_routes_sort_validate_and_preserve_baseline(settings):
         asyncio.run(routers.put_profit_cost_history(duplicate, {}))
     assert exc.value.status_code == 422
     assert len(profit.cost_history()) == 2
+
+
+def test_legacy_manual_cost_changes_preserve_prior_months(settings):
+    settings["fixed_monthly_cost"] = 100
+    current = profit.current_month_key()
+    previous = profit.previous_key_of(current)
+    response = asyncio.run(routers.update_panel_settings(SettingsInput(fixed_monthly_cost=250), {}))
+    assert response.data["fixed_monthly_cost"] == 250
+    assert settings["fixed_monthly_cost"] == 100
+    assert profit.fixed_monthly_cost(previous) == 100
+    assert profit.fixed_monthly_cost(current) == 250
+    asyncio.run(routers.update_panel_settings(SettingsInput(fixed_monthly_cost=300), {}))
+    assert profit.fixed_cost_history() == [{"start_month": current, "amount": 300}]

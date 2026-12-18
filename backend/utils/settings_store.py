@@ -190,6 +190,8 @@ DEFAULTS = {
     # staff), in toman. The profit page subtracts it from gross profit to get
     # net profit.
     "fixed_monthly_cost": 0,
+    # Monthly manual costs before the first change retain the legacy value.
+    "fixed_monthly_cost_history": [],
     # Revenue the owner wants each month, in toman. 0 means no target.
     "monthly_revenue_target": 0,
     # «تحلیل مشتریان»: a customer's metric is "stable" while it moved by no more
