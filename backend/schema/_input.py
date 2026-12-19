@@ -176,6 +176,9 @@ class SettingsInput(BaseModel):
     bot_max_gb: Optional[float] = None
     bot_panel_link_url: Optional[str] = None
     agent_base_url: Optional[str] = None
+    mitseller_server: Optional[str] = None
+    mitseller_provision_token: Optional[str] = None
+    mitseller_server_cert: Optional[str] = None
     black_friday_enabled: Optional[bool] = None
     black_friday_ends_at: Optional[str] = None
     cost_per_gb: Optional[float] = Field(default=None, ge=0, le=1_000_000)
