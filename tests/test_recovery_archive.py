@@ -75,6 +75,26 @@ def test_plain_zip_recovery_round_trip_needs_no_password(tmp_path):
         connection.close()
 
 
+def test_archive_creation_uses_snapshot_integrity_result_once(tmp_path, monkeypatch):
+    import backend.utils.recovery_archive as recovery
+
+    database = tmp_path / "live.db"
+    connection = make_database(database)
+    calls = []
+    original = recovery._database_schema
+
+    def observe_schema(path, *, check_integrity=True):
+        calls.append(check_integrity)
+        return original(path, check_integrity=check_integrity)
+
+    monkeypatch.setattr(recovery, "_database_schema", observe_schema)
+    try:
+        create_recovery_archive(None, database, {}, tmp_path / "backup.zip")
+        assert calls == [False]
+    finally:
+        connection.close()
+
+
 @pytest.mark.parametrize("name", [
     "../panel/.env",
     "panel/data/../.env",

@@ -157,11 +157,11 @@ def _copy_and_hash(source, destination, limit: int) -> dict:
     return {"size": size, "sha256": digest.hexdigest()}
 
 
-def _database_schema(path: Path):
+def _database_schema(path: Path, *, check_integrity: bool = True):
     uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        if check_integrity and db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("Recovery database failed integrity validation")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"admins", "alembic_version"}.issubset(tables):
@@ -196,7 +196,9 @@ def create_recovery_archive(
     output.parent.mkdir(parents=True, exist_ok=True)
     snapshot = Path(create_consistent_sqlite_backup(str(database_path)))
     try:
-        schema = _database_schema(snapshot)
+        # create_consistent_sqlite_backup already performed the full integrity
+        # check. Read only schema metadata here to avoid another expensive pass.
+        schema = _database_schema(snapshot, check_integrity=False)
         with tempfile.TemporaryDirectory(prefix="mit-recovery-") as directory:
             archive = Path(directory) / "recovery.zip"
             entries = {}
