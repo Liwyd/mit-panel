@@ -2329,3 +2329,5 @@ RB_TOKEN_REFUSED = (
     "⚠️ تلگرام توکن ربات شما (@{bot}) را نپذیرفت؛ ربات خاموش شد.\n"
     "اگر توکن را در BotFather عوض کرده‌اید، توکن تازه را به پشتیبانی بدهید تا دوباره روشن شود."
 )
+# Recovery backup size milestone alerts sent to the configured Telegram chat.
+RECOVERY_BACKUP_SIZE_MILESTONE = "نسخه پشتیبان MIT Panel به حجم {size_mb} مگابایت رسید."

@@ -22,3 +22,7 @@ agent/mit-agent
 data/mit-autopay.json
 data/emoji-packs.json
 data/shared-admin-ids.json
+
+# Telegram backup app credentials and private upload sessions
+.telegram-api.json
+.recovery-backups/

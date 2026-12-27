@@ -246,22 +246,89 @@ def test_sender_attempts_large_upload_and_sends_each_new_milestone(tmp_path, mon
 def test_large_upload_falls_back_to_bot_api_when_mtproto_fails(tmp_path, monkeypatch):
     settings = recovery_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(telegram, "UPLOAD_LIMIT", 1)
+    monkeypatch.setattr(telegram, "BOT_API_PART_BYTES", 2)
     monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(b"large"))
     calls = []
 
-    async def mtproto(*_):
+    def mtproto(*_):
         calls.append("mtproto")
-        return False, "failed"
+        raise RuntimeError("synthetic MTProto failure")
 
-    async def bot_api(*_):
-        calls.append("bot-api-multipart")
+    async def bot_api(_token, _chat_id, path, _stamp, *, file_name=None, caption=None):
+        calls.append((file_name, path.read_bytes(), caption))
         return True, "sent"
 
-    monkeypatch.setattr(telegram, "_send_archive_mtproto", mtproto)
+    monkeypatch.setattr(telegram, "_send_archive_mtproto_in_worker", mtproto)
     monkeypatch.setattr(telegram, "_send_archive", bot_api)
     result = asyncio.run(telegram.send_backup_to_telegram(settings))
     assert result[0]
-    assert calls == ["mtproto", "bot-api-multipart"]
+    assert calls[0] == "mtproto"
+    assert b"".join(part[1] for part in calls[1:]) == b"large"
+    assert [part[0].rsplit(".part", 1)[-1] for part in calls[1:]] == ["0001", "0002", "0003"]
+    assert all(part[0].startswith("mitpanel-recovery-") and part[0].endswith(".zip.part" + part[0][-4:]) for part in calls[1:])
+    assert [part[2].rsplit(" ", 1)[-1] for part in calls[1:]] == ["1/3", "2/3", "3/3"]
+
+
+def test_bot_api_part_failure_stops_without_claiming_success(tmp_path, monkeypatch):
+    settings = recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(telegram, "UPLOAD_LIMIT", 1)
+    monkeypatch.setattr(telegram, "BOT_API_PART_BYTES", 2)
+    monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(b"large"))
+
+    def mtproto(*_):
+        raise RuntimeError("synthetic MTProto failure")
+
+    calls = []
+
+    async def fail_second(_token, _chat_id, path, _stamp, **_kwargs):
+        calls.append(path.read_bytes())
+        return len(calls) < 2, "sent" if len(calls) < 2 else "failed"
+
+    monkeypatch.setattr(telegram, "_send_archive_mtproto_in_worker", mtproto)
+    monkeypatch.setattr(telegram, "_send_archive", fail_second)
+    result = asyncio.run(telegram.send_backup_to_telegram(settings))
+    assert not result[0]
+    assert calls == [b"la", b"rg"]
+
+
+def test_mtproto_upload_uses_uploaded_document_and_private_persistent_session(tmp_path, monkeypatch):
+    import telethon
+
+    credentials = tmp_path / ".telegram-api.json"
+    credentials.write_text('{"api_id": 123, "api_hash": "private-hash"}')
+    credentials.chmod(0o600)
+    monkeypatch.setattr(telegram, "TELEGRAM_API_CREDENTIALS", credentials)
+    monkeypatch.setattr(telegram, "DB_PATH", str(tmp_path / "live.db"))
+    path = tmp_path / "backup.zip"
+    path.write_bytes(b"zip")
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, session, api_id, api_hash, **kwargs):
+            seen.update(session=session, api_id=api_id, api_hash=api_hash, options=kwargs)
+
+        async def start(self, *, bot_token):
+            seen["token"] = bot_token
+
+        async def upload_file(self, file, *, file_name):
+            seen["upload"] = (file, file_name)
+            return "uploaded-document"
+
+        async def send_file(self, target, uploaded, **kwargs):
+            seen["send"] = (target, uploaded, kwargs)
+
+        async def disconnect(self):
+            seen["disconnected"] = True
+
+    monkeypatch.setattr(telethon, "TelegramClient", FakeClient)
+    result = asyncio.run(telegram._send_archive_mtproto("secret-token", "24680", path, "stamp"))
+    assert result[0]
+    assert seen["options"] == {"receive_updates": False}
+    assert seen["upload"] == (str(path), "mitpanel-recovery-stamp.zip")
+    assert seen["send"][1] == "uploaded-document"
+    assert seen["send"][0].user_id == 24680
+    assert seen["session"].endswith("telegram-" + telegram.hashlib.sha256(b"secret-token").hexdigest()[:16])
+    assert seen["disconnected"]
 
 
 def test_scheduler_keeps_retry_and_success_history_across_restart():
@@ -275,3 +342,8 @@ def test_scheduler_keeps_retry_and_success_history_across_restart():
     assert not backup_due(settings, {"last_attempt_at": 9_900}, 10_000)
     assert not backup_due(settings, {"last_sent_at": 9_000}, 10_000)
     assert backup_due(settings, {"last_sent_at": 6_000}, 10_000)
+    assert backup_due(
+        settings,
+        {"oversized": True, "last_attempt_at": 19_000, "last_sent_at": 10_000},
+        20_000,
+    )
