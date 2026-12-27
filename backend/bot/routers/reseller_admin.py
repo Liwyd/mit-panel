@@ -213,7 +213,23 @@ async def _finish_grant(
 
 
 def _reseller_items() -> list[tuple[int, str]]:
-    return [(r["admin_id"], f"{r['username']} ({r['member_count']})") for r in reseller.list_resellers()]
+    """The picker's rows: a nested one is named with the reseller above it, so
+    the superadmin can tell the two apart at a glance."""
+    items = []
+    for r in reseller.list_resellers():
+        totals = reseller.subtree_totals(r["admin_id"])
+        name = f"{r['username']} ({totals['subtree_admins']})"
+        level = reseller.level_of(r["admin_id"])
+        if level > 1:
+            above = reseller.parent_of(r["admin_id"])
+            parent = reseller.get(above) if above is not None else None
+            if parent:
+                name = (
+                    f"{r['username']} ← {parent['username']} · سطح {level} "
+                    f"({totals['subtree_admins']} ادمین، {totals['subtree_granted_gb']:.2f} GB)"
+                )
+        items.append((r["admin_id"], name))
+    return items
 
 
 @router.message(F.text == texts.BTN_RESELLERS)
@@ -244,6 +260,15 @@ async def _show_detail(call: CallbackQuery, reseller_id: int) -> None:
         await _edit(call.message, texts.RS_GONE)
         return
     stats = reseller.stats(reseller_id)
+    level = reseller.level_of(reseller_id)
+    above = reseller.parent_of(reseller_id)
+    parent = reseller.get(above) if above is not None else None
+    totals = reseller.subtree_totals(reseller_id)
+    tree = texts.RS_DETAIL_TREE.format(
+        level=level,
+        parent=texts.RS_DETAIL_PARENT.format(parent=html.escape(parent["username"])) if parent else "",
+        admins=totals["subtree_admins"], gb=totals["subtree_granted_gb"],
+    )
     await _edit(
         call.message,
         texts.RS_DETAIL.format(
@@ -252,8 +277,8 @@ async def _show_detail(call: CallbackQuery, reseller_id: int) -> None:
             panels=html.escape(", ".join(reseller.allowed_panels(reseller_id))),
             bot=texts.RS_BOT_ON.format(bot=html.escape(row["bot_username"])) if row["bot_enabled"] else texts.RS_BOT_NONE,
             pending_gb=bytes_to_gb(stats["uninvoiced_grant_bytes"]), links=_links(row["slug"]),
-        ),
-        reply_markup=keyboards.reseller_actions_kb(reseller_id, bool(row["bot_enabled"])),
+        ) + "\n" + tree,
+        reply_markup=keyboards.reseller_actions_kb(reseller_id, bool(row["bot_enabled"]), level == 1),
     )
 
 
@@ -418,6 +443,11 @@ async def token_screen(call: CallbackQuery, state: FSMContext) -> None:
     reseller_id = int(call.data.split(":", 1)[1])
     if reseller.get_active(reseller_id) is None:
         await call.answer(texts.RS_GONE, show_alert=True)
+        return
+    if reseller.parent_of(reseller_id) is not None:
+        # A reseller under another never runs a bot: the button is not shown
+        # either, but a stale keyboard can still name it.
+        await call.answer(texts.RS_ONLY_LEVEL_ONE_BOT, show_alert=True)
         return
     await call.answer()
     await state.update_data(rsm_id=reseller_id)

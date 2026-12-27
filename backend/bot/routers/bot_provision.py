@@ -720,6 +720,20 @@ async def _ask_reseller_first(message: Message, owner: dict) -> bool:
         )
     except Exception:
         logger.exception("could not file the request of %s for reseller %s", user.id, owner.get("admin_id"))
+        # A notification failure can happen after the request row is safely
+        # stored. Preserve that request for the reseller instead of opening a
+        # duplicate superadmin request on the fallback path.
+        pending = db.get_pending_bot_request(user.id)
+        if (
+            pending
+            and pending.get("stage") == bot_requests.STAGE_RESELLER
+            and pending.get("reseller_id") == owner.get("admin_id")
+        ):
+            brand = html.escape(str(owner.get("brand_name") or owner.get("username") or ""))
+            await message.answer(
+                texts.RB_BOTREQ_SENT.format(brand=brand), reply_markup=await menu_kb_for(user.id)
+            )
+            return True
         return False
     if request_id is None:  # one is already open (cannot happen: checked above)
         await message.answer(texts.BOT_REQUEST_PENDING, reply_markup=await menu_kb_for(user.id))

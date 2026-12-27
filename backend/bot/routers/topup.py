@@ -32,7 +32,19 @@ from backend.bot.units import bytes_to_gb
 router = Router(name="topup")
 
 
+async def _refuse_nested_topup(message: Message, state: FSMContext, user_id: int, username: str) -> bool:
+    """Stop a nested reseller's member from buying volume in the main bot."""
+    if not reseller.under_nested_reseller(username):
+        return False
+    await state.clear()
+    await message.answer(texts.RS_ASK_OWN_RESELLER, reply_markup=await menu_kb_for(user_id))
+    return True
+
+
 async def _ask_amount(message: Message, state: FSMContext, username: str) -> None:
+    # Check before redirect: a nested reseller cannot run their own bot.
+    if await _refuse_nested_topup(message, state, message.chat.id, username):
+        return
     # A reseller's member whose reseller runs a top-up bot of their own buys
     # volume there, not here. Everyone else goes on exactly as before.
     reseller_bot = reseller.topup_redirect_bot(username)
@@ -113,6 +125,8 @@ async def get_amount_gb(message: Message, state: FSMContext) -> None:
 async def _price_and_invoice(message: Message, state: FSMContext, amount: float) -> None:
     data = await state.get_data()
     panel_username = data.get("panel_username", "")
+    if await _refuse_nested_topup(message, state, message.chat.id, panel_username):
+        return
     if metering.is_metered_username(panel_username):
         await state.clear()
         await message.answer(
@@ -161,6 +175,9 @@ async def pay_from_wallet(call: CallbackQuery, state: FSMContext, bot: Bot) -> N
     try:
         data = await state.get_data()
         username, price, gb = data["panel_username"], data["total_price"], data["amount_gb"]
+        if await _refuse_nested_topup(call.message, state, telegram_id, username):
+            await call.answer()
+            return
         operation_id = data.get("payment_attempt_id")
         if not operation_id:
             await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
@@ -234,6 +251,9 @@ async def pay_weekly_credit(call: CallbackQuery, state: FSMContext, bot: Bot) ->
     try:
         data = await state.get_data()
         username, price, gb = data["panel_username"], data["total_price"], data["amount_gb"]
+        if await _refuse_nested_topup(call.message, state, telegram_id, username):
+            await call.answer()
+            return
         operation_id = data.get("payment_attempt_id")
         if not operation_id or call.message.message_id != data.get("payment_methods_message_id"):
             await call.answer(texts.PAYMENT_PROCESSING, show_alert=True)
@@ -303,6 +323,9 @@ async def pay_consumption_credit(call: CallbackQuery, state: FSMContext, bot: Bo
     try:
         data = await state.get_data()
         username, gb = data["panel_username"], data["amount_gb"]
+        if await _refuse_nested_topup(call.message, state, telegram_id, username):
+            await call.answer()
+            return
 
         if db.get_weekly_mode(username) != "consumption":
             await call.answer(texts.CONSUMPTION_PAY_NOT_ENABLED, show_alert=True)
@@ -347,13 +370,18 @@ async def pay_consumption_credit(call: CallbackQuery, state: FSMContext, bot: Bo
 
 @router.callback_query(F.data == "pay_method:card", TopUp.awaiting_payment)
 async def show_card_payment(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if await _refuse_nested_topup(
+        call.message, state, call.from_user.id, data.get("panel_username", "")
+    ):
+        await call.answer()
+        return
     card_number = db.get_setting("card_number")
     if not card_number:
         await call.answer()
         await call.message.answer(texts.CARD_NOT_CONFIGURED)
         return
 
-    data = await state.get_data()
     await call.answer()
     await state.set_state(TopUp.receipt)
     await send_card_instructions(
@@ -370,8 +398,10 @@ async def get_receipt(message: Message, state: FSMContext, bot: Bot) -> None:
         return
 
     data = await state.get_data()
-    await state.clear()
     username = data["panel_username"]
+    if await _refuse_nested_topup(message, state, message.from_user.id, username):
+        return
+    await state.clear()
 
     target = await owned_panel(message.from_user.id, username)
     if not target:

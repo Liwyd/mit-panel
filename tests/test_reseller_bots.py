@@ -394,7 +394,7 @@ def test_approve_grants_once_and_the_double_tap_does_nothing(world):
         "traffic": 110 * GB, "initial_traffic": 110 * GB}
     grants = rs.query("SELECT * FROM reseller_grants WHERE source = 'topup'")
     assert [(g["reseller_id"], g["admin_id"], g["bytes"], g["invoice_id"]) for g in grants] == [
-        (world["rita"], world["mem1"], 100 * GB, None)]
+        (world["rita"], world["mem1"], 100 * GB, reseller.PREPAID_COVERED)]
     row = rs.one("SELECT * FROM reseller_topups WHERE id = ?", (topup_id,))
     assert row["status"] == "approved" and row["reviewed_at"]
     assert rs.one("SELECT uses FROM reseller_codes WHERE code = 'EID'")["uses"] == 1
@@ -422,13 +422,19 @@ def test_approving_at_the_same_moment_grants_once(world):
     assert world["rs"].one("SELECT traffic FROM admins WHERE id = ?", (world["mem1"],))["traffic"] == 110 * GB
 
 
-def test_the_approved_grant_is_billed_like_any_other(world):
-
+def test_the_approved_grant_is_paid_for_by_the_resellers_balance(world):
+    """A prepaid reseller's own balance covers what they hand out: the grant is
+    recorded for the audit and never invoiced to them."""
     bot = harness(world)
     _filed(world, bot, "40")
     topup_id = world["rs"].one("SELECT id FROM reseller_topups")["id"]
+    before = world["rs"].one("SELECT traffic FROM admins WHERE id = ?", (world["rita"],))["traffic"]
     run(bot.tap(OWNER, f"rbt_ok:{topup_id}"))
-    assert reseller.stats(world["rita"])["uninvoiced_grant_bytes"] == 40 * GB
+    grant = world["rs"].one("SELECT * FROM reseller_grants WHERE source = 'topup'")
+    assert grant["invoice_id"] == reseller.PREPAID_COVERED
+    assert reseller.stats(world["rita"])["uninvoiced_grant_bytes"] == 0
+    after = world["rs"].one("SELECT traffic FROM admins WHERE id = ?", (world["rita"],))["traffic"]
+    assert before - after == 40 * GB
 
 
 def test_reject_grants_nothing_tells_the_member_and_cannot_be_approved_later(world):

@@ -226,7 +226,14 @@ def build(guard: Guard) -> Router:
             await call.answer(texts.RB_WORKING)
             try:
                 outcome = await sales.approve(reseller["admin_id"], sale["id"])
-            except sales.SaleError:
+            except sales.SaleError as exc:
+                if exc.code == "insufficient":
+                    # Nothing was claimed: the purchase stays pending, so the
+                    # buttons stay too and a later approval works.
+                    await _tell(bot, call.from_user.id, texts.RS_SALE_SHORT_OWNER.format(
+                        id=sale["id"], gb=sale["gb"], missing=(exc.missing_bytes or 0) / rs.GB,
+                    ))
+                    return
                 await drop_markup(_chat(call))  # lost the race to another tap or process
                 await _tell(bot, call.from_user.id, texts.RB_SALE_ALREADY)
                 return

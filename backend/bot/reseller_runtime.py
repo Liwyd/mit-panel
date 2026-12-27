@@ -241,7 +241,12 @@ async def apply(reseller_id: int) -> None:
     """
     row = reseller.get_active(reseller_id)
     token = (row or {}).get("bot_token") or ""
-    wanted = bool(row and row.get("bot_enabled") and token)
+    # Nested resellers are members of their parent and never have a runtime of
+    # their own. Keep the guard here as well as in set_bot: persisted legacy or
+    # manually edited rows must not start a second owner bot.
+    wanted = bool(
+        row and row.get("bot_enabled") and token and reseller.parent_of(reseller_id) is None
+    )
     if wanted and _token_taken(reseller_id, token):
         wanted = False
     inst = _instances.get(reseller_id)
@@ -270,7 +275,7 @@ async def start_all() -> None:
         logger.exception("could not read the resellers; their bots stay down")
         return
     for row in rows:
-        if not (row.get("bot_enabled") and row.get("bot_token")):
+        if not (row.get("bot_enabled") and row.get("bot_token")) or reseller.parent_of(row["admin_id"]) is not None:
             continue
         try:
             await apply(row["admin_id"])

@@ -81,6 +81,9 @@ def own_member(row: dict, raw_admin_id) -> dict | None:
 
 
 def failure_text(exc: reseller.ResellerError) -> str:
+    if exc.code == "insufficient" and exc.missing_bytes is not None:
+        # The amount is what the owner needs to hear, not the code.
+        return texts.RS_INSUFFICIENT.format(gb=exc.missing_bytes / reseller.GB)
     detail = f"{texts.RS_ERROR_FA.get(exc.code, '')} ({esc(exc.message)})"
     return texts.RS_FAILED.format(error=detail)
 

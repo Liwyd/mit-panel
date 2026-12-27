@@ -866,15 +866,20 @@ def reseller_bot_choice_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def reseller_actions_kb(reseller_id: int, has_bot: bool) -> InlineKeyboardMarkup:
+def reseller_actions_kb(reseller_id: int, has_bot: bool, can_have_bot: bool = True) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text=texts.BTN_RS_MEMBERS, callback_data=f"rsl_mem:{reseller_id}")
     kb.button(text=texts.BTN_RS_PANELS, callback_data=f"rsl_pan:{reseller_id}")
-    kb.button(text=texts.BTN_RS_TOKEN, callback_data=f"rsl_tok:{reseller_id}")
-    if has_bot:
-        kb.button(text=texts.BTN_RS_REMOVE_BOT, callback_data=f"rsl_rmbot:{reseller_id}")
+    if can_have_bot:
+        kb.button(text=texts.BTN_RS_TOKEN, callback_data=f"rsl_tok:{reseller_id}")
+        if has_bot:
+            kb.button(text=texts.BTN_RS_REMOVE_BOT, callback_data=f"rsl_rmbot:{reseller_id}")
     kb.button(text=texts.BTN_RS_REVOKE, callback_data=f"rsl_rev:{reseller_id}")
-    kb.adjust(2, 2 if has_bot else 1, 1)
+    if can_have_bot:
+        kb.adjust(2, 2 if has_bot else 1, 1)
+    else:
+        # A reseller under another never runs a bot of their own.
+        kb.adjust(2, 1)
     return kb.as_markup()
 
 
