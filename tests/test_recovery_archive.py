@@ -53,6 +53,28 @@ def test_round_trip_includes_committed_wal_and_private_files(tmp_path):
         connection.close()
 
 
+def test_plain_zip_recovery_round_trip_needs_no_password(tmp_path):
+    database = tmp_path / "live.db"
+    connection = make_database(database)
+    try:
+        secret = tmp_path / "env"
+        secret.write_text("SECRET=private")
+        archive = tmp_path / "backup.zip"
+        manifest = create_recovery_archive(None, database, {"panel/.env": secret}, archive)
+        assert archive.read_bytes().startswith(b"PK")
+        with zipfile.ZipFile(archive) as zipped:
+            member = zipped.getinfo("panel/.env")
+            assert member.compress_type == zipfile.ZIP_DEFLATED
+            assert zipped.read(member) == b"SECRET=private"
+        destination = tmp_path / "restored"
+        assert extract_recovery_archive(archive, None, destination) == manifest
+        assert (destination / "panel/.env").read_text() == "SECRET=private"
+        with sqlite3.connect(destination / DATABASE_NAME) as restored:
+            assert restored.execute("SELECT id FROM admins").fetchall() == [(1,)]
+    finally:
+        connection.close()
+
+
 @pytest.mark.parametrize("name", [
     "../panel/.env",
     "panel/data/../.env",

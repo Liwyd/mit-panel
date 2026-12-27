@@ -37,6 +37,34 @@ def create_consistent_sqlite_backup(db_path: str) -> str:
                 raise TimeoutError("SQLite snapshot took too long")
 
         source.backup(destination, pages=256, sleep=0.01, progress=check_deadline)
+        # VACUUM compacts free pages, but SQLite may renumber hidden rowids for
+        # tables without an INTEGER PRIMARY KEY. Keep the compact copy only when
+        # its schema and every available rowid are byte-for-byte equivalent.
+        compact_path = backup_path + ".vacuum"
+        try:
+            destination.execute("VACUUM INTO ?", (compact_path,))
+            os.chmod(compact_path, 0o600)
+            compact = sqlite3.connect(compact_path, timeout=30)
+            try:
+                if _same_sqlite_schema(destination, compact) and _same_sqlite_rowids(destination, compact):
+                    compact.close()
+                    compact = None
+                    destination.close()
+                    destination = None
+                    os.replace(compact_path, backup_path)
+                    destination = sqlite3.connect(backup_path, timeout=30)
+            finally:
+                if compact is not None:
+                    compact.close()
+        except sqlite3.DatabaseError:
+            # The online backup remains a valid lossless snapshot if compaction
+            # is unavailable or not supported by this SQLite build.
+            pass
+        finally:
+            try:
+                os.unlink(compact_path)
+            except FileNotFoundError:
+                pass
         integrity = destination.execute("PRAGMA integrity_check").fetchone()
         if not integrity or integrity[0] != "ok":
             raise sqlite3.DatabaseError("SQLite backup integrity check failed")
@@ -56,6 +84,42 @@ def create_consistent_sqlite_backup(db_path: str) -> str:
         except FileNotFoundError:
             pass
         raise
+
+
+def _same_sqlite_schema(left: sqlite3.Connection, right: sqlite3.Connection) -> bool:
+    query = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+    return left.execute(query).fetchall() == right.execute(query).fetchall()
+
+
+def _same_sqlite_rowids(left: sqlite3.Connection, right: sqlite3.Connection) -> bool:
+    table_names = [
+        name for name, sql in left.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ) if sql
+    ]
+    for name in table_names:
+        quoted = '"' + name.replace('"', '""') + '"'
+        create_sql = left.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()[0]
+        if "WITHOUT ROWID" in create_sql.upper():
+            continue
+        columns = {row[1].casefold() for row in left.execute(f"PRAGMA table_info({quoted})")}
+        rowid_name = next((alias for alias in ("rowid", "_rowid_", "oid") if alias not in columns), None)
+        if rowid_name is None:
+            # All aliases are shadowed by user columns, so we cannot prove the
+            # hidden rowid values survived. Retain the unvacuumed backup.
+            return False
+        left_cursor = left.execute(f"SELECT {rowid_name} FROM {quoted} ORDER BY {rowid_name}")
+        right_cursor = right.execute(f"SELECT {rowid_name} FROM {quoted} ORDER BY {rowid_name}")
+        while True:
+            left_rows = left_cursor.fetchmany(1024)
+            right_rows = right_cursor.fetchmany(1024)
+            if left_rows != right_rows:
+                return False
+            if not left_rows:
+                break
+    return True
 
 
 def create_database_backup_zip(db_path: str) -> str:

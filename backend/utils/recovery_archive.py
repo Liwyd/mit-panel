@@ -1,7 +1,7 @@
-"""Encrypted, portable panel recovery archives.
+"""Portable panel recovery archives.
 
-Archives use OpenPGP symmetric encryption. Keep the passphrase separately from
-the archive so it remains available after a server loss.
+New archives are plain ZIP files so they can be sent through Telegram without
+an extra passphrase. Legacy OpenPGP archives remain readable.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -172,15 +173,20 @@ def _database_schema(path: Path):
 
 
 def create_recovery_archive(
-    password: str,
+    password: str | None,
     database_path: Path | str,
     files: dict[str, Path | str],
     output_path: Path | str,
 ) -> dict:
-    """Create an encrypted archive atomically. Caller supplies approved regular files."""
+    """Create a portable recovery archive atomically.
+
+    Pass ``None`` for a plain ZIP archive. A string retains the legacy encrypted
+    format for callers that explicitly need it.
+    """
     from backend.utils.backup import create_consistent_sqlite_backup
 
-    _validate_password(password)
+    if password is not None:
+        _validate_password(password)
     output = Path(output_path)
     if len(files) + 1 > MAX_FILES:
         raise ValueError("Too many recovery files")
@@ -195,7 +201,7 @@ def create_recovery_archive(
             archive = Path(directory) / "recovery.zip"
             entries = {}
             total = 0
-            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zipped:
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
                 for name, path in [(DATABASE_NAME, snapshot), *sorted(files.items())]:
                     # Sources are explicitly supplied by the host collector. Refuse
                     # symlinks here, including those pointing at regular files.
@@ -218,17 +224,19 @@ def create_recovery_archive(
                 if len(encoded) > MAX_MANIFEST_BYTES:
                     raise ValueError("Recovery manifest exceeds the size limit")
                 zipped.writestr(MANIFEST_NAME, encoded)
-            if archive.stat().st_size > MAX_ENCRYPTED_BYTES - 1024**2:
-                raise ValueError("Compressed recovery archive exceeds the encryption size limit")
             fd, temporary = tempfile.mkstemp(prefix=".mit-recovery-", dir=output.parent)
             try:
                 os.close(fd)
-                _gpg_transform(archive, Path(temporary), password, decrypt=False)
-                with open(temporary, "rb") as encrypted:
-                    encrypted.flush()
-                    os.fsync(encrypted.fileno())
-                if os.stat(temporary).st_size > MAX_ENCRYPTED_BYTES:
-                    raise ValueError("Encrypted recovery archive exceeds the size limit")
+                if password is None:
+                    shutil.copyfile(archive, temporary)
+                else:
+                    if archive.stat().st_size > MAX_ENCRYPTED_BYTES - 1024**2:
+                        raise ValueError("Compressed recovery archive exceeds the encryption size limit")
+                    _gpg_transform(archive, Path(temporary), password, decrypt=False)
+                    if os.stat(temporary).st_size > MAX_ENCRYPTED_BYTES:
+                        raise ValueError("Encrypted recovery archive exceeds the size limit")
+                with open(temporary, "rb") as result:
+                    os.fsync(result.fileno())
                 os.replace(temporary, output)
             finally:
                 Path(temporary).unlink(missing_ok=True)
@@ -239,15 +247,20 @@ def create_recovery_archive(
 
 def extract_recovery_archive(
     archive_path: Path | str,
-    password: str,
+    password: str | None,
     destination: Path | str,
 ) -> dict:
-    """Decrypt and validate into an empty staging directory. No live files are replaced."""
+    """Validate a plain ZIP or decrypt a legacy archive into empty staging."""
     archive_path = Path(archive_path)
     destination = Path(destination)
-    _validate_password(password)
-    if archive_path.stat().st_size > MAX_ENCRYPTED_BYTES:
-        raise ValueError("Encrypted recovery archive exceeds the size limit")
+    if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise ValueError("Recovery archive exceeds the size limit")
+    with archive_path.open("rb") as source:
+        plain_zip = source.read(4) == b"PK\x03\x04"
+    if not plain_zip and password is None:
+        raise ValueError("A passphrase is required for this encrypted recovery archive")
+    if not plain_zip:
+        _validate_password(password)
     if destination.is_symlink() or (destination.exists() and (
         not destination.is_dir() or any(destination.iterdir())
     )):
@@ -256,8 +269,12 @@ def extract_recovery_archive(
     with tempfile.TemporaryDirectory(prefix=".mit-recovery-", dir=destination.parent) as directory:
         staging = Path(directory)
         archive = staging / "recovery.zip"
-        # Authenticate the complete OpenPGP payload before opening the ZIP.
-        _gpg_transform(archive_path, archive, password, decrypt=True)
+        # GPG authenticates legacy payloads before the ZIP is opened. Plain ZIPs
+        # are validated member by member against their SHA-256 manifest below.
+        if plain_zip:
+            shutil.copyfile(archive_path, archive)
+        else:
+            _gpg_transform(archive_path, archive, password, decrypt=True)
         if archive.stat().st_size > MAX_ARCHIVE_BYTES:
             raise ValueError("Decrypted recovery archive exceeds the size limit")
         tree = staging / "tree"

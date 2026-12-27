@@ -104,6 +104,31 @@ def test_scheduled_backups_require_configured_destination(tmp_path):
     assert json.loads(settings.read_text())["backup_enabled"] is True
 
 
+def test_plain_recovery_zip_import_needs_no_gpg_or_passphrase(tmp_path):
+    from backend.utils.recovery_archive import create_recovery_archive
+
+    database = tmp_path / "backup.db"
+    make_database(database)
+    archive = tmp_path / "backup.zip"
+    create_recovery_archive(None, database, {}, archive)
+
+    repository = tmp_path / "repo"
+    (repository / "scripts").mkdir(parents=True)
+    (repository / "backend/utils").mkdir(parents=True)
+    (repository / "backend/__init__.py").write_text("raise RuntimeError('Application initialized')")
+    root = Path(__file__).resolve().parents[1]
+    shutil.copy(root / "scripts/recovery_install.py", repository / "scripts")
+    shutil.copy(root / "backend/utils/recovery_archive.py", repository / "backend/utils")
+    destination = tmp_path / "extracted"
+    environment = {**os.environ, "PATH": str(tmp_path / "no-tools")}
+    subprocess.run(
+        [sys.executable, "-I", str(repository / "scripts/recovery_install.py"),
+         "database", str(archive), str(destination)],
+        env=environment, check=True,
+    )
+    assert (destination / "panel/data/mitpanel.db").is_file()
+
+
 @pytest.mark.skipif(shutil.which("gpg") is None, reason="GnuPG is required")
 def test_encrypted_import_does_not_initialize_the_panel(tmp_path):
     database = tmp_path / "backup.db"

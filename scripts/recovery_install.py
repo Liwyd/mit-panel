@@ -64,6 +64,9 @@ def copy_bounded(source, destination: Path, limit: int) -> tuple[int, str]:
 
 
 def stage_database(archive: Path, destination: Path) -> None:
+    if archive.suffix.lower() == ".zip" and _is_full_recovery_zip(archive):
+        _load_recovery_archive_module().extract_recovery_archive(archive, None, destination)
+        return
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     target = destination / "panel/data/mitpanel.db"
     target.parent.mkdir(mode=0o700, parents=True)
@@ -91,6 +94,33 @@ def stage_database(archive: Path, destination: Path) -> None:
     else:
         raise ValueError("Expected a .db or .zip database backup")
     check_database(target)
+
+
+def _is_full_recovery_zip(archive: Path) -> bool:
+    try:
+        with zipfile.ZipFile(archive) as zipped:
+            names = {entry.filename for entry in zipped.infolist()}
+            if "manifest.json" not in names or "panel/data/mitpanel.db" not in names:
+                return False
+            manifest_info = zipped.getinfo("manifest.json")
+            if manifest_info.file_size > 8 * 1024**2:
+                return True
+            manifest = json.loads(zipped.read(manifest_info))
+            return isinstance(manifest, dict) and manifest.get("format") == 1
+    except (OSError, zipfile.BadZipFile, json.JSONDecodeError):
+        return False
+
+
+def _load_recovery_archive_module():
+    import importlib.util
+
+    module_path = Path(__file__).resolve().parents[1] / "backend/utils/recovery_archive.py"
+    spec = importlib.util.spec_from_file_location("recovery_archive", module_path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Cannot load recovery archive support")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def check_environment(path: Path) -> dict[str, str]:
@@ -261,8 +291,6 @@ def configure_scheduled_backups(repository: Path, enabled: bool) -> None:
 def main() -> None:
     command, *args = sys.argv[1:]
     if command == "decrypt" and len(args) == 3:
-        if not shutil.which("gpg"):
-            raise ValueError("GnuPG is required in the panel image to import recovery backups")
         # Loading the package normally initializes the application and opens
         # its logs. Recovery must work in a read-only, isolated container.
         import importlib.util
@@ -272,8 +300,17 @@ def main() -> None:
             raise ValueError("Cannot load recovery archive support")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        archive, passphrase, destination = map(Path, args)
-        module.extract_recovery_archive(archive, passphrase.read_text().rstrip("\n"), destination)
+        archive_arg, passphrase_arg, destination_arg = args
+        archive, destination = Path(archive_arg), Path(destination_arg)
+        with archive.open("rb") as source:
+            is_plain_zip = source.read(4) == b"PK\x03\x04"
+        if is_plain_zip:
+            password = None
+        else:
+            if not shutil.which("gpg"):
+                raise ValueError("GnuPG is required to import legacy encrypted recovery backups")
+            password = Path(passphrase_arg).read_text().rstrip("\n")
+        module.extract_recovery_archive(archive, password, destination)
     elif command == "database" and len(args) == 2:
         stage_database(*map(Path, args))
     elif command == "prepare" and len(args) == 2:
