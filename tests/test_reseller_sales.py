@@ -967,3 +967,21 @@ def test_two_bots_keep_their_purchases_apart(world, made):
     run(sams.send(BUYER, "10"))  # Sam's bot knows nothing of Rita's half-finished purchase
     assert sams.said(BUYER) == [texts.RB_FALLBACK.format(brand="Sam VPN")]
     assert ritas.dp.fsm.storage is not sams.dp.fsm.storage
+
+
+def test_short_sale_preserves_password_and_can_be_approved_after_refill(world, made):
+    bot = harness(world)
+    rs = world["rs"]
+    buy(bot, gb="40")
+    sale = only_sale(world)
+    rs.execute("UPDATE admins SET traffic = ? WHERE id = ?", (35 * GB, world["rita"]))
+    run(bot.tap(OWNER, f"rbn_ok:{sale['id']}"))
+    assert any("5.00" in message for message in bot.said(OWNER))
+    pending = only_sale(world)
+    assert (pending["status"], pending["password"]) == ("pending", sale["password"])
+    made.assert_not_awaited()
+    rs.execute("UPDATE admins SET traffic = ? WHERE id = ?", (40 * GB, world["rita"]))
+    run(bot.tap(OWNER, f"rbn_ok:{sale['id']}"))
+    assert only_sale(world)["status"] == "approved"
+    assert only_sale(world)["password"] is None
+    made.assert_awaited_once()

@@ -1192,3 +1192,19 @@ def test_the_real_aiogram_polling_loop_serves_updates_and_ends_on_a_401(world):
     run(scenario())
     welcomes = [c.text for c in session.calls if getattr(c, "chat_id", None) == MEMBER and getattr(c, "text", None)]
     assert welcomes and "Rita VPN" in welcomes[0]
+
+
+def test_short_topup_stays_pending_and_can_be_approved_after_refill(world):
+    bot = harness(world)
+    rs = world["rs"]
+    topup_id = _filed(world, bot, "40")
+    rs.execute("UPDATE admins SET traffic = ? WHERE id = ?", (35 * GB, world["rita"]))
+    run(bot.tap(OWNER, f"rbt_ok:{topup_id}"))
+    assert any("5.00" in message for message, _ in bot.alerts())
+    assert rs.one("SELECT status FROM reseller_topups WHERE id = ?", (topup_id,))["status"] == "pending"
+    assert not rs.query("SELECT * FROM reseller_grants")
+    rs.execute("UPDATE admins SET traffic = ? WHERE id = ?", (40 * GB, world["rita"]))
+    run(bot.tap(OWNER, f"rbt_ok:{topup_id}"))
+    assert rs.one("SELECT status FROM reseller_topups WHERE id = ?", (topup_id,))["status"] == "approved"
+    assert rs.one("SELECT traffic FROM admins WHERE id = ?", (world["rita"],))["traffic"] == 0
+    assert rs.one("SELECT traffic FROM admins WHERE id = ?", (world["mem1"],))["traffic"] == 50 * GB
