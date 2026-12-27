@@ -212,6 +212,14 @@ def test_per_panel_data_distinguishes_paid_volume_from_revenue_ranking(ledger, m
 
 
 def test_recorded_sale_price_survives_a_current_price_change(ledger, monkeypatch):
+    from backend.bot import db as bot_db
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(bot_db, "datetime", FrozenDateTime)
     _cost(monkeypatch)
     ledger.set_setting("price_per_gb", "2000")
     with ledger._connect() as conn:
