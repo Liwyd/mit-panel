@@ -518,8 +518,10 @@ def test_the_real_create_member_bills_the_reseller_and_notifies_the_superadmin(w
     member = rs.one("SELECT * FROM reseller_members WHERE reseller_id = ? AND admin_id = (SELECT id FROM admins WHERE username = 'newuser')", (world["rita"],))
     assert member is not None
     grants = rs.query("SELECT * FROM reseller_grants WHERE reseller_id = ? AND admin_id = ?", (world["rita"], member["admin_id"]))
-    assert [(g["bytes"], g["source"], g["invoice_id"]) for g in grants] == [(40 * GB, "create", None)]
-    assert reseller.stats(world["rita"])["uninvoiced_grant_bytes"] == 40 * GB
+    assert [(g["bytes"], g["source"], g["invoice_id"]) for g in grants] == [
+        (40 * GB, "create", reseller.PREPAID_COVERED)]
+    # Covered by rita's own balance: nothing is owed to the superadmin.
+    assert reseller.stats(world["rita"])["uninvoiced_grant_bytes"] == 0
     row = only_sale(world)
     assert (row["status"], row["admin_id"], row["password"]) == ("approved", member["admin_id"], None)
     notice.assert_awaited_once()

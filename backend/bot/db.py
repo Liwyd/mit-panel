@@ -395,6 +395,30 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
             last_raw INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (reseller_id, admin_id)
         );
+        CREATE TABLE IF NOT EXISTS reseller_holds (
+            -- A lock/disable placed by a reseller on a subtree member. Records
+            -- who placed it so a lower reseller can never undo an upper one's
+            -- hold; the reseller who placed it (or an ancestor) may lift it.
+            admin_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,                         -- lock | disable
+            by_reseller_id INTEGER NOT NULL,
+            at TEXT NOT NULL,
+            PRIMARY KEY (admin_id, kind)
+        );
+        CREATE TABLE IF NOT EXISTS reseller_reservations (
+            -- Volume reserved for a create_member call before the panel is
+            -- called, so concurrent creates cannot overspend the balance. It
+            -- is settled into a grant on success and refunded on failure, or
+            -- refunded by recover_reservations() after an interrupted process.
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reseller_id INTEGER NOT NULL,
+            username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            panel TEXT NOT NULL,
+            telegram_id INTEGER,
+            bytes INTEGER NOT NULL,
+            debited INTEGER NOT NULL DEFAULT 0,
+            at TEXT NOT NULL
+        );
         """
     )
     # Whether the reseller's members get the main panel's occasions (themes and
@@ -593,6 +617,7 @@ def init_db() -> None:
             )
             """
         )
+        _ensure_column(conn, "traffic_history", "prepaid_bytes", "INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS traffic_warnings (
@@ -1174,6 +1199,11 @@ def init_db() -> None:
 
     # Outside the transaction above: it opens its own connection.
     backfill_sales_from_requests()
+    # A reservation is a debit made before an upstream panel call. Resolve any
+    # left by a previous process only after every required table exists.
+    from backend.bot.reseller import recover_reservations
+
+    recover_reservations()
 
 
 @dataclass
@@ -2863,23 +2893,42 @@ def record_traffic_snapshot(
     username: str, date_stamp: str, traffic_bytes: int, initial_bytes: int
 ) -> None:
     """Store today's reading, overwriting any earlier one for the same day."""
+    from backend.bot.reseller import PREPAID_COVERED
+
     with _connect() as conn:
+        # The warning scan may have fetched this admin before a transfer.
+        # Read both the current balance and cumulative transfers together.
+        # Reservations count until they either become grants or are refunded.
+        prepaid = 0
+        if _table_exists(conn, "admins"):
+            row = conn.execute(
+                """SELECT a.traffic, a.initial_traffic,
+                       COALESCE((SELECT SUM(bytes) FROM reseller_grants
+                                 WHERE reseller_id = a.id AND invoice_id = ?), 0)
+                     + COALESCE((SELECT SUM(debited) FROM reseller_reservations
+                                 WHERE reseller_id = a.id), 0) AS prepaid
+                   FROM admins a JOIN resellers r ON r.admin_id = a.id WHERE a.username = ?""",
+                (PREPAID_COVERED, username),
+            ).fetchone()
+            if row:
+                traffic_bytes, initial_bytes, prepaid = row
         conn.execute(
             """
-            INSERT INTO traffic_history (username, date, traffic_bytes, initial_bytes)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO traffic_history (username, date, traffic_bytes, initial_bytes, prepaid_bytes)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(username, date) DO UPDATE SET
                 traffic_bytes = excluded.traffic_bytes,
-                initial_bytes = excluded.initial_bytes
+                initial_bytes = excluded.initial_bytes,
+                prepaid_bytes = excluded.prepaid_bytes
             """,
-            (username, date_stamp, traffic_bytes, initial_bytes),
+            (username, date_stamp, traffic_bytes or 0, initial_bytes or 0, prepaid),
         )
 
 
 def get_traffic_history(username: str, since_date: str) -> list[dict]:
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT date, traffic_bytes, initial_bytes FROM traffic_history "
+            "SELECT date, traffic_bytes, initial_bytes, prepaid_bytes FROM traffic_history "
             "WHERE username = ? AND date >= ? ORDER BY date",
             (username, since_date),
         ).fetchall()
@@ -3558,15 +3607,32 @@ def list_pending_bot_requests(stage: str = "superadmin", reseller_id: int | None
         return [dict(r) for r in rows]
 
 
-def promote_bot_request(request_id: int, reseller_id: int) -> bool:
-    """A reseller passes their member's request on to the superadmin. True only
-    for the one call that did it, so a double tap notifies the superadmins once."""
+def promote_bot_request(request_id: int, reseller_id: int, next_reseller_id: int | None = None) -> bool:
+    """A reseller passes their member's request on. With `next_reseller_id` it
+    stays waiting for the reseller above (stage 'reseller'); without it, a
+    level-1 approval moves it to the superadmin. True only for the one call
+    that moved it, so a double tap notifies the next party once."""
     with _connect() as conn:
-        cur = conn.execute(
-            "UPDATE bot_requests SET stage = 'superadmin' "
-            "WHERE id = ? AND reseller_id = ? AND stage = 'reseller' AND status = 'pending'",
-            (request_id, reseller_id),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        if next_reseller_id is not None:
+            if not conn.execute(
+                "SELECT 1 FROM reseller_members m "
+                "JOIN resellers r ON r.admin_id = m.reseller_id AND r.status = 'active' "
+                "WHERE m.admin_id = ? AND m.reseller_id = ?",
+                (reseller_id, next_reseller_id),
+            ).fetchone():
+                return False
+            cur = conn.execute(
+                "UPDATE bot_requests SET reseller_id = ? "
+                "WHERE id = ? AND reseller_id = ? AND stage = 'reseller' AND status = 'pending'",
+                (next_reseller_id, request_id, reseller_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE bot_requests SET stage = 'superadmin' "
+                "WHERE id = ? AND reseller_id = ? AND stage = 'reseller' AND status = 'pending'",
+                (request_id, reseller_id),
+            )
         return cur.rowcount == 1
 
 

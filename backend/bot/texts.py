@@ -1910,6 +1910,14 @@ RS_REVOKED = (
 )
 RS_NONE_YET = "هنوز نماینده‌ای ندارید. با «🤝 دادن نمایندگی» شروع کنید."
 RS_LIST_TITLE = "👥 <b>نماینده‌ها</b> ({count}) — یکی را انتخاب کنید:"
+# Appended to RS_DETAIL: where this reseller sits in the tree and what its
+# whole subtree (not just its own direct members) has been given.
+RS_DETAIL_TREE = (
+    "🌳 سطح {level}{parent}\n"
+    "👥 کل زیرمجموعه: {admins} ادمین · {gb:.2f} گیگ واگذارشده"
+)
+RS_DETAIL_PARENT = " · زیرمجموعهٔ {parent}"
+RS_ONLY_LEVEL_ONE_BOT = "ربات فقط برای نمایندهٔ سطح یک ساخته می‌شود."
 RS_DETAIL = (
     "🤝 <b>{username}</b>\n"
     "برند: {brand} · تم: {theme}\n"
@@ -1947,6 +1955,9 @@ RESELLER_MEMBER_CREATED_NOTICE = (
     "🗄 پنل: {panel}\n"
     "📊 حجم اولیه: {gb} گیگابایت"
 )
+RESELLER_APPOINTED_NOTICE = (
+    "🤝 <b>{username}</b> توسط {parent} به نماینده تبدیل شد."
+)
 BTN_RS_BOT_YES = "🤖 با ربات مدیریت شارژ"
 BTN_RS_BOT_NO = "فقط ارتقای پنل"
 BTN_RS_CONTINUE = "✅ ادامه"
@@ -1966,7 +1977,16 @@ RS_ERROR_FA = {
     "not_found": "پیدا نشد",
     "conflict": "با وضعیت فعلی جور نیست",
     "upstream": "ارتباط با مرزبان/تلگرام برقرار نشد",
+    "insufficient": "حجم کافی نیست",
 }
+# The same refusal with the amount: shown instead of the line above.
+RS_INSUFFICIENT = "⚠️ حجم کافی نیست؛ <b>{gb:.2f}</b> گیگابایت کم دارید. بعد از افزودن حجم، دوباره تلاش کنید."
+# A purchase that waits only because the reseller's own balance is short.
+RS_SALE_SHORT_OWNER = (
+    "⚠️ خرید <b>#{id}</b> با واگذاری <b>{gb:.2f}</b> گیگ انجام نشد؛ "
+    "<b>{missing:.2f}</b> گیگ تا موجودی لازم فاصله دارید. "
+    "بعد از افزودن حجم، دوباره «تأیید» را بزنید."
+)
 RS_MEMBER_NO_CREDIT = (
     "🤝 <b>{username}</b> ساب‌ادمین یک نماینده است؛ پرداخت با تأخیر/مصرفی برایش روشن نمی‌شود. "
     "اول از نماینده جدایش کنید."
@@ -1974,6 +1994,12 @@ RS_MEMBER_NO_CREDIT = (
 
 # Main bot, for a member whose reseller has a bot of their own.
 RS_USE_RESELLER_BOT = "برای شارژ از ربات @{bot} استفاده کنید."
+# Main bot, for a member whose own reseller is under another reseller: their
+# volume comes down the chain, never from here.
+RS_ASK_OWN_RESELLER = (
+    "این پنل زیرمجموعهٔ نماینده است و شارژ آن از طریق نماینده انجام می‌شود.\n"
+    "برای دریافت حجم با نماینده‌ی خود در تماس باشید."
+)
 
 # Weekly invoice for the GB a reseller handed out.
 RESELLER_INVOICE_DESCRIPTION = (
@@ -2120,6 +2146,7 @@ RB_BOTREQ_REVIEW = (
 )
 RB_BOTREQ_VIA_PANEL = "\n\nبرای تأیید یا رد، به بخش «مدیریت ادمین‌هایم» در پنل بروید."
 RB_BOTREQ_FORWARDED = "✅ درخواست ربات شما تأیید شد و برای ساخت به پشتیبانی رسید."
+RB_BOTREQ_ESCALATED = "✅ درخواست ربات شما تأیید شد و برای بررسی به نماینده‌ی بالاتر فرستاده شد."
 RB_BOTREQ_REJECTED = "❌ درخواست ربات شما رد شد."
 
 # Owner: receipts

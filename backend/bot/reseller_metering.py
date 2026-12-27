@@ -30,19 +30,16 @@ logger = logging.getLogger(__name__)
 
 
 def _rows(reseller_admin_id: int) -> list[dict]:
-    """Members of a reseller as {admin_id, username, panel}; [] when there are
-    none (or the reseller tables do not exist yet)."""
-    try:
-        with db._connect() as conn:
-            rows = conn.execute(
-                "SELECT a.id AS admin_id, a.username AS username, a.panel AS panel "
-                "FROM reseller_members m JOIN admins a ON a.id = m.admin_id "
-                "WHERE m.reseller_id = ?",
-                (reseller_admin_id,),
-            ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    return [dict(r) for r in rows]
+    """Every admin anywhere below a reseller (all depths) as
+    {admin_id, username, panel}; [] when there are none (or the reseller
+    tables do not exist yet). A metered reseller's bill covers the whole
+    subtree, nested resellers' members included."""
+    from backend.bot import reseller
+
+    return [
+        {"admin_id": r["admin_id"], "username": r["username"], "panel": r["panel"]}
+        for r in reseller.descendants(reseller_admin_id)
+    ]
 
 
 def member_rows(reseller_admin_id: int) -> list[dict]:
@@ -134,13 +131,26 @@ def drop_part(conn: sqlite3.Connection, reseller_id: int, admin_id: int, raw: in
 
 
 async def read_for_drop(reseller_id: int, rows: list[dict]) -> dict[int, int]:
-    """Counters to fold in before members leave a reseller; nothing is read
-    unless the reseller is metered (anyone else has no counters to settle)."""
+    """Counters to fold in before members leave a reseller.
+
+    A partial read is not safe here: dropping a part whose panel was
+    temporarily unavailable would permanently omit usage from the root's
+    final bill. Leave the tree unchanged and let the caller retry instead.
+    """
     from backend.bot import metering
 
     if not rows or not metering.is_metered(reseller_id):
         return {}
-    return await read_members(rows)
+    readings = await read_members(rows)
+    missing = [row["username"] for row in rows if row["admin_id"] not in readings]
+    if missing:
+        from backend.bot.reseller import ResellerError
+
+        raise ResellerError(
+            "upstream",
+            "خواندن مصرف اعضای نماینده از مرزبان ناموفق بود: " + ", ".join(missing)
+        )
+    return readings
 
 
 async def baseline_for_attach(reseller_id: int, member: dict) -> int | None:
@@ -208,9 +218,22 @@ def init_parts(conn: sqlite3.Connection, admin_id: int, readings: dict[int, int]
 
 
 async def final_readings(admin_id: int) -> dict[int, int]:
-    """Members' counters for the final settlement of a disabling reseller."""
+    """Members' counters for the final settlement of a disabling reseller.
+
+    Every existing part must be read so close_parts can safely delete it.
+    """
     rows = _rows(admin_id)
-    return await read_members(rows) if rows else {}
+    if not rows:
+        return {}
+    from backend.bot import metering
+
+    readings = await read_members(rows)
+    missing = [row["username"] for row in rows if row["admin_id"] not in readings]
+    if missing:
+        raise metering.MeteringError(
+            "خواندن مصرف اعضای نماینده برای تسویه ناموفق بود: " + ", ".join(missing)
+        )
+    return readings
 
 
 def close_parts(conn: sqlite3.Connection, admin_id: int, readings: dict[int, int], now: datetime) -> None:

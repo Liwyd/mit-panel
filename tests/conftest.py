@@ -240,11 +240,27 @@ class ResellerEnv:
         )
         return self._next_admin
 
-    def make_reseller(self, username, panels=None, panel="p1", telegram_id=None, **kwargs):
+    def make_reseller(self, username, panels=None, panel="p1", telegram_id=None,
+                      traffic=1_000_000 * 1024**3, billing=None, **kwargs):
+        """A reseller with `traffic` of their own to hand out.
+
+        A reseller pays for what they pass down out of their own balance
+        (`billing_mode` `prepaid`), so a fixture that starts them at zero could
+        not grant anything; the amount is only ever a stand-in for the volume
+        the superadmin sold them. Pass `traffic=0` to test a short balance.
+
+        `billing="billed_later"` puts them on consumption billing instead, the
+        one kind of reseller who is still invoiced weekly for what they hand
+        out."""
         from backend.bot import reseller
 
-        admin_id = self.admin(username, panel=panel, telegram_id=telegram_id)
+        admin_id = self.admin(username, panel=panel, telegram_id=telegram_id, traffic=traffic)
         reseller.grant_reseller(admin_id, panels=panels or [panel], granted_by=1, **kwargs)
+        if billing == "billed_later":
+            self.execute(
+                "INSERT OR REPLACE INTO consumption_accounts (admin_id, username, panel) VALUES (?, ?, ?)",
+                (admin_id, username, panel),
+            )
         return admin_id
 
     def make_member(self, reseller_id, username, panel="p1", telegram_id=None, traffic=0):

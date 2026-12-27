@@ -5,14 +5,20 @@ keep logging in as role "admin"; whether someone is a reseller is read from
 these tables on every request, never from their JWT, so revoking takes effect
 on the very next call.
 
-Members are other sub-admins attached to a reseller. Everything a reseller can
-do reaches a member only through `reseller_members` with the reseller's own id
-(`member_of`), so no id a caller names can reach someone else's admin.
+Management is scoped to the caller's subtree. Volume and appointment
+operations require a direct membership under the caller.
 
-Billing is "billed later": every GB a reseller hands out is recorded in
-`reseller_grants` and invoiced to them once a week
-(backend/bot/reseller_billing.py). A metered reseller is billed for real usage
-instead (backend/bot/reseller_metering.py).
+Resellers form a tree: a member who is also an active reseller is a nested
+reseller, and `reseller_members.reseller_id` is the only parent link. Level 1
+is a reseller with no reseller above them.
+
+Billing (`billing_mode`): by default a reseller is prepaid, so handing out GB
+moves the same bytes out of their own `admins.traffic` in the same
+transaction. A metered reseller is billed for real usage of their whole
+subtree instead (backend/bot/reseller_metering.py), and one who is on
+consumption or weekly credit is invoiced weekly
+(backend/bot/reseller_billing.py). Every GB handed out is recorded in
+`reseller_grants` either way.
 
 The safety rule of this module: with no reseller rows, nothing here changes
 what any other code does. Every function the rest of the panel calls from a
@@ -27,6 +33,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from datetime import datetime, timezone
@@ -59,6 +66,27 @@ SETTING_KEYS = (
 )
 # reseller_grants.invoice_id of a grant that metered billing already covers.
 METERED_COVERED = 0
+# ... and of a grant whose bytes came out of the reseller's own balance.
+PREPAID_COVERED = -1
+
+BILLING_METERED = "metered"
+BILLING_LATER = "billed_later"
+BILLING_PREPAID = "prepaid"
+
+# The tree walks. UNION (not UNION ALL) is what makes them end even if the rows
+# ever formed a cycle. `up` starts with the admin itself, nearest first.
+ANCESTORS_CTE = (
+    "WITH RECURSIVE up(id) AS (VALUES(?) UNION "
+    "SELECT m.reseller_id FROM up JOIN reseller_members m ON m.admin_id = up.id "
+    "JOIN resellers r ON r.admin_id = m.reseller_id AND r.status = 'active') "
+)
+ANCESTORS_SQL = ANCESTORS_CTE + "SELECT id FROM up"
+DESCENDANTS_CTE = (
+    "WITH RECURSIVE down(id) AS (VALUES(?) UNION "
+    "SELECT m.admin_id FROM down "
+    "JOIN resellers r ON r.admin_id = down.id AND r.status = 'active' "
+    "JOIN reseller_members m ON m.reseller_id = down.id) "
+)
 
 _PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -66,12 +94,23 @@ _PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "012
 class ResellerError(Exception):
     """Refused; nothing changed. `code` picks the HTTP status and the bot text."""
 
-    STATUS = {"invalid": 400, "forbidden": 403, "not_found": 404, "conflict": 409, "upstream": 502}
+    STATUS = {
+        "invalid": 400, "forbidden": 403, "not_found": 404, "conflict": 409, "upstream": 502,
+        "insufficient": 409,
+    }
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, missing_bytes: int | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.missing_bytes = missing_bytes
+
+    def payload(self) -> dict:
+        """The error body of the web API."""
+        out = {"success": False, "message": self.message, "code": self.code}
+        if self.missing_bytes is not None:
+            out["missing_bytes"] = self.missing_bytes
+        return out
 
     @property
     def status_code(self) -> int:
@@ -231,13 +270,14 @@ def is_member(admin) -> bool:
 
 def may_use_slug(username: str, slug: str) -> bool:
     """Whether this panel login belongs under `/r/<slug>/`: the reseller who
-    owns that slug, or one of that reseller's members. Nobody else does, the
-    superadmin (who is no `admins` row) included."""
-    owner = reseller_of_admin(username)
-    if owner is not None:
-        return owner.get("slug") == slug
+    owns that slug, or one of that reseller's direct members (a nested reseller
+    is both, so they have two). Nobody else does, the superadmin (who is no
+    `admins` row) included."""
     own = active_by_username(username)
-    return own is not None and own.get("slug") == slug
+    if own is not None and own.get("slug") == slug:
+        return True
+    owner = reseller_of_admin(username)
+    return owner is not None and owner.get("slug") == slug
 
 
 def is_reseller(admin) -> bool:
@@ -326,11 +366,21 @@ _MEMBER_SELECT = (
 
 
 def members(reseller_id: int) -> list[dict]:
-    rows = [dict(r) for r in _read(
+    return _enrich([dict(r) for r in _read(
         _MEMBER_SELECT + "WHERE m.reseller_id = ? ORDER BY a.username", (reseller_id,)
-    )]
+    )])
+
+
+def _enrich(rows: list[dict]) -> list[dict]:
     if not rows:
         return rows
+    # GB a sub-reseller handed on came out of their balance; it is not usage.
+    handed = {
+        r["reseller_id"]: r["b"] for r in _read(
+            "SELECT reseller_id, SUM(bytes) AS b FROM reseller_grants WHERE invoice_id = ? "
+            "GROUP BY reseller_id", (PREPAID_COVERED,),
+        )
+    }
     locks = {r["admin_username"]: r["reason"] for r in _read("SELECT admin_username, reason FROM admin_locks")}
     ids = [r["admin_id"] for r in rows]
     marks = ",".join("?" * len(ids))
@@ -352,8 +402,65 @@ def members(reseller_id: int) -> list[dict]:
         row["last_activity"] = activity.get(row["admin_id"])
         # What MIT Panel has accounted to them; Marzban itself is not asked.
         row["users_count"] = counts.get(row["username"], 0)
-        row["used_traffic"] = max(row["initial_traffic"] - row["traffic"], 0)
+        row["used_traffic"] = max(
+            row["initial_traffic"] - row["traffic"] - int(handed.get(row["admin_id"], 0)), 0
+        )
     return rows
+
+
+def subtree_members(reseller_id: int) -> list[dict]:
+    """The reseller's whole subtree, flat, with where each admin sits in it."""
+    rows = _enrich([dict(r) for r in _read(
+        DESCENDANTS_CTE + _MEMBER_SELECT +
+        "JOIN down ON down.id = a.id WHERE a.id <> ? ORDER BY a.username",
+        (reseller_id, reseller_id),
+    )])
+    if not rows:
+        return []
+    for row in rows:
+        row["parent_id"] = row["reseller_id"]
+    _set_depths(reseller_id, rows)
+    names = {r["admin_id"]: r["username"] for r in rows}
+    names[reseller_id] = (get_active(reseller_id) or {}).get("username", "")
+    resellers = {r["admin_id"] for r in _read("SELECT admin_id FROM resellers WHERE status = 'active'")}
+    upper = set(ancestors(reseller_id))
+    holds: dict[int, dict[str, int]] = {}
+    for r in _read(DESCENDANTS_CTE + "SELECT h.* FROM reseller_holds h JOIN down ON h.admin_id = down.id",
+                   (reseller_id,)):
+        holds.setdefault(r["admin_id"], {})[r["kind"]] = r["by_reseller_id"]
+    for row in rows:
+        held = holds.get(row["admin_id"], {})
+        in_force = []
+        if row["lock_reason"] == "reseller":
+            in_force.append(held.get("lock"))
+        if not row["is_active"]:
+            in_force.append(held.get("disable"))
+        row["parent_username"] = names.get(row["parent_id"], "")
+        row["direct"] = row["depth"] == 1
+        row["is_reseller"] = row["admin_id"] in resellers
+        row["held_by_upper"] = any(by in upper for by in in_force)
+    return rows
+
+
+def subtree_member(reseller_id: int, admin_id: int) -> dict | None:
+    """One admin anywhere below THIS reseller, or None."""
+    return _dict(_read(
+        DESCENDANTS_CTE + _MEMBER_SELECT +
+        "JOIN down ON down.id = a.id WHERE a.id = ? AND a.id <> ?",
+        (reseller_id, admin_id, reseller_id), one=True,
+    ))
+
+
+def subtree_totals(reseller_id: int) -> dict:
+    """Admins below this reseller and the GB handed out anywhere in their tree."""
+    row = _read(
+        DESCENDANTS_CTE +
+        "SELECT (SELECT COUNT(*) - 1 FROM down) AS n, COALESCE(SUM(g.bytes), 0) AS b "
+        "FROM reseller_grants g JOIN down ON g.reseller_id = down.id",
+        (reseller_id,), one=True,
+    )
+    return {"subtree_admins": row["n"] if row else 0,
+            "subtree_granted_gb": round((row["b"] if row else 0) / GB, 2)}
 
 
 def members_of_telegram(reseller_id: int, telegram_id: int | None) -> list[dict]:
@@ -385,8 +492,7 @@ def note_bot_user(reseller_id: int, telegram_id: int) -> bool:
 
 
 def member_of(reseller_id: int, member_id: int) -> dict | None:
-    """One member of THIS reseller, or None. Every member endpoint resolves
-    through here: a member of anyone else, or a non-member, is simply absent."""
+    """One direct member of this reseller, or None."""
     row = _read(
         _MEMBER_SELECT + "WHERE m.reseller_id = ? AND m.admin_id = ?",
         (reseller_id, member_id), one=True,
@@ -394,17 +500,19 @@ def member_of(reseller_id: int, member_id: int) -> dict | None:
     return _dict(row)
 
 
-def allowed_panels(reseller_id: int) -> list[str]:
-    """Panels the reseller may create sub-admins on; their own panel when the
-    superadmin assigned none."""
-    rows = _read(
-        "SELECT panel_name FROM reseller_panels WHERE reseller_id = ? ORDER BY panel_name",
-        (reseller_id,),
-    )
-    if rows:
-        return [r["panel_name"] for r in rows]
-    own = _read("SELECT panel FROM admins WHERE id = ?", (reseller_id,), one=True)
-    return [own["panel"]] if own and own["panel"] else []
+def allowed_panels(reseller_id: int, *, conn=None) -> list[str]:
+    """Intersect the assignments of every level in a single snapshot.
+    A reseller with no explicit assignment defaults to their own panel."""
+    sql = ANCESTORS_CTE + """
+        SELECT COALESCE(p.panel_name, a.panel) AS name
+        FROM up JOIN admins a ON a.id = up.id
+        LEFT JOIN reseller_panels p ON p.reseller_id = up.id
+        GROUP BY COALESCE(p.panel_name, a.panel)
+        HAVING COUNT(DISTINCT up.id) = (SELECT COUNT(*) FROM up)
+        ORDER BY name
+    """
+    rows = conn.execute(sql, (reseller_id,)) if conn is not None else _read(sql, (reseller_id,))
+    return [r["name"] for r in rows if r["name"]]
 
 
 def stats(reseller_id: int) -> dict:
@@ -438,16 +546,204 @@ def invoices_for(telegram_id: int | None, limit: int = 100) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# ------------------------------------------------------------------ the tree
+
+
+def ancestors(admin_id: int) -> list[int]:
+    """The active resellers above this admin, nearest first."""
+    return [int(r["id"]) for r in _read(ANCESTORS_SQL, (admin_id,)) if int(r["id"]) != admin_id]
+
+
+def parent_of(reseller_id: int) -> int | None:
+    chain = ancestors(reseller_id)
+    return chain[0] if chain else None
+
+
+def level_of(reseller_id: int) -> int:
+    return len(ancestors(reseller_id)) + 1
+
+
+def root_of(admin_id: int) -> int | None:
+    """The level-1 reseller of this admin's tree (themselves when they are
+    one), or None for an admin who is in no tree."""
+    chain = ancestors(admin_id)
+    if chain:
+        return chain[-1]
+    return admin_id if get_active(admin_id) else None
+
+
+def descendants(reseller_id: int) -> list[dict]:
+    """Everyone below this reseller, at every depth: admin_id, username, panel,
+    parent_id, depth (1 = direct)."""
+    rows = [dict(r) for r in _read(
+        DESCENDANTS_CTE + "SELECT a.id AS admin_id, a.username AS username, a.panel AS panel, "
+        "m.reseller_id AS parent_id FROM down JOIN reseller_members m ON m.admin_id = down.id "
+        "JOIN admins a ON a.id = down.id WHERE down.id <> ? ORDER BY a.username",
+        (reseller_id, reseller_id),
+    )]
+    _set_depths(reseller_id, rows)
+    return rows
+
+
+def _set_depths(reseller_id: int, members: list[dict]) -> None:
+    """Assign depths from the same snapshot that supplied the parent IDs."""
+    rows = {r["admin_id"]: r for r in members}
+    depths = {reseller_id: 0}
+
+    def depth(admin_id: int) -> int:
+        path = []
+        while admin_id not in depths and admin_id in rows and admin_id not in path:
+            path.append(admin_id)
+            admin_id = int(rows[admin_id]["parent_id"])
+        level = depths.get(admin_id, 0)
+        for node in reversed(path):
+            level += 1
+            depths[node] = level
+        return level
+
+    for row in rows.values():
+        row["depth"] = depth(int(row["admin_id"]))
+
+
+def in_subtree(reseller_id: int, admin_id: int) -> bool:
+    return reseller_id in ancestors(admin_id)
+
+
+def under_nested_reseller(admin) -> bool:
+    """Whether this admin buys from a reseller who is themselves under one."""
+    owner = reseller_of_admin(admin)
+    return owner is not None and parent_of(owner["admin_id"]) is not None
+
+
+def billing_mode(conn, admin) -> str:
+    """How a reseller pays for the GB they hand out. `admin` is their `admins`
+    row or id; the answer is read inside the caller's transaction."""
+    if isinstance(admin, int):
+        admin = conn.execute("SELECT id, username FROM admins WHERE id = ?", (admin,)).fetchone()
+        if admin is None:
+            raise ResellerError("not_found", "No such reseller")
+    mode = _other_billing_mode(conn, admin)
+    if mode == "metered":
+        return BILLING_METERED
+    return BILLING_LATER if mode else BILLING_PREPAID
+
+
+def billing_info(reseller_id: int) -> tuple[str, int | None]:
+    """(mode, balance in bytes when prepaid else None), for the screens."""
+    with closing(db._connect()) as conn:
+        mode = billing_mode(conn, reseller_id)
+        if mode != BILLING_PREPAID:
+            return mode, None
+        row = conn.execute("SELECT COALESCE(traffic, 0) AS t FROM admins WHERE id = ?", (reseller_id,)).fetchone()
+    return mode, int(row["t"]) if row else 0
+
+
+def _insufficient(amount: int, balance: int) -> ResellerError:
+    missing = amount - balance
+    return ResellerError(
+        "insufficient", f"Not enough volume: {missing / GB:.2f} GB short", missing_bytes=missing
+    )
+
+
+def ensure_balance(reseller_id: int, amount: int) -> None:
+    """Refuse early when a prepaid reseller cannot cover `amount`. Only a
+    courtesy: the debit itself checks again inside its own transaction."""
+    mode, balance = billing_info(reseller_id)
+    if mode == BILLING_PREPAID and amount > 0 and balance < amount:
+        raise _insufficient(amount, balance)
+
+
+def check_balance(conn, reseller_id: int, amount: int) -> None:
+    """The same refusal, but read inside the caller's own transaction, so a
+    decision taken here cannot be overtaken by a grant in flight. Nothing is
+    moved; a non-prepaid reseller always passes."""
+    if amount <= 0 or billing_mode(conn, reseller_id) != BILLING_PREPAID:
+        return
+    row = conn.execute(
+        "SELECT COALESCE(traffic, 0) AS t FROM admins WHERE id = ?", (reseller_id,)
+    ).fetchone()
+    balance = int(row["t"]) if row else 0
+    if balance < amount:
+        raise _insufficient(amount, balance)
+
+
+def _debit(conn, reseller_id: int, amount: int) -> None:
+    """Take bytes out of a prepaid reseller's balance, inside the caller's
+    transaction; all of it or nothing. `initial_traffic` is left alone."""
+    done = conn.execute(
+        "UPDATE admins SET traffic = COALESCE(traffic, 0) - ? WHERE id = ? AND COALESCE(traffic, 0) >= ?",
+        (amount, reseller_id, amount),
+    )
+    if done.rowcount != 1:
+        row = conn.execute("SELECT COALESCE(traffic, 0) AS t FROM admins WHERE id = ?", (reseller_id,)).fetchone()
+        raise _insufficient(amount, int(row["t"]) if row else 0)
+
+
+def _sweep_holds(conn) -> list[str]:
+    """Drop every hold whose reseller is no longer above the admin it holds
+    (nobody could lift it). Returns the usernames whose lock must be released."""
+    release = []
+    for hold in conn.execute("SELECT admin_id, kind, by_reseller_id FROM reseller_holds").fetchall():
+        above = {int(r["id"]) for r in conn.execute(ANCESTORS_SQL, (hold["admin_id"],))} - {hold["admin_id"]}
+        if hold["by_reseller_id"] in above:
+            continue
+        conn.execute(
+            "DELETE FROM reseller_holds WHERE admin_id = ? AND kind = ?", (hold["admin_id"], hold["kind"])
+        )
+        if hold["kind"] == "lock":
+            admin = conn.execute("SELECT username FROM admins WHERE id = ?", (hold["admin_id"],)).fetchone()
+            if admin:
+                release.append(admin["username"])
+    return release
+
+
+def _hold_of(admin_id: int, kind: str) -> int | None:
+    row = _read(
+        "SELECT by_reseller_id AS by_id FROM reseller_holds WHERE admin_id = ? AND kind = ?",
+        (admin_id, kind), one=True,
+    )
+    return int(row["by_id"]) if row else None
+
+
+def _put_hold(conn, admin_id: int, kind: str, by: int) -> None:
+    conn.execute(
+        "INSERT INTO reseller_holds (admin_id, kind, by_reseller_id, at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(admin_id, kind) DO UPDATE SET by_reseller_id = excluded.by_reseller_id, at = excluded.at",
+        (admin_id, kind, by, _now()),
+    )
+
+
+def _outranks(holder: int, reseller_id: int) -> bool:
+    """Whether `holder`'s hold is out of `reseller_id`'s reach: it is neither
+    their own nor one placed by somebody below them."""
+    return holder != reseller_id and reseller_id not in ancestors(holder)
+
+
 # ------------------------------------------------------------------ branding
 
 
 def _bf_state(reseller: dict) -> dict:
     """The occasion a reseller's members are shown. A reseller that opted in
-    (`inherit_occasions`) shows exactly what the main panel shows; one that did
-    not shows none. The old per-reseller switch (bf_enabled/bf_ends_at) is no
-    longer read."""
+    (`inherit_occasions`) shows exactly what is above them shows (the main panel
+    for level 1, their parent for a nested one); one that did not shows none.
+    The old per-reseller switch (bf_enabled/bf_ends_at) is no longer read."""
     if not reseller.get("inherit_occasions"):
         return {"enabled": False, "ends_at": None}
+    return _occasion_above(reseller)
+
+
+def _occasion_above(reseller: dict) -> dict:
+    """What a reseller would inherit: their parent's effective occasion, or the
+    main panel's."""
+    if reseller.get("admin_id"):
+        # A single cycle-safe walk avoids recursion and per-level connections.
+        blocked = _read(
+            ANCESTORS_CTE + "SELECT 1 FROM up JOIN resellers r ON r.admin_id = up.id "
+            "WHERE up.id <> ? AND COALESCE(r.inherit_occasions, 0) = 0 LIMIT 1",
+            (reseller["admin_id"], reseller["admin_id"]), one=True,
+        )
+        if blocked:
+            return {"enabled": False, "ends_at": None}
     from backend.utils.settings_store import black_friday_state
 
     main = black_friday_state()
@@ -464,7 +760,7 @@ def occasion_discount_percent(reseller: dict) -> int:
     from backend.bot import black_friday
     from backend.utils.settings_store import black_friday_state
 
-    if not black_friday_state()["active"]:
+    if not black_friday_state()["active"] or not _bf_state(reseller)["enabled"]:
         return 0
     try:
         normal = float(db.get_setting("price_per_gb") or 0)
@@ -501,23 +797,25 @@ def branding_for_slug(slug: str) -> dict | None:
 
 def branding_for_admin(admin) -> dict | None:
     """What a member (or the reseller themselves) is shown instead of MIT's
-    own look; None for everyone else."""
+    own look; None for everyone else. A nested reseller has their own."""
     clause, params = _admin_clause(admin)
-    row = reseller_of_admin(admin)
-    if row is None:
-        row = _reseller(_read(
-            _RESELLER_SELECT + f"WHERE r.status = 'active' AND {clause}", params, one=True
-        ))
+    row = _reseller(_read(
+        _RESELLER_SELECT + f"WHERE r.status = 'active' AND {clause}", params, one=True
+    )) or reseller_of_admin(admin)
     return _branding(row) if row else None
 
 
 def dashboard_context(admin_id: int) -> dict | None:
     """The extra keys of the sub-admin dashboard for a member or a reseller;
-    None for every other admin, whose payload therefore stays untouched."""
+    None for every other admin, whose payload therefore stays untouched. A
+    nested reseller is both, in their own branding."""
     owner = reseller_of_admin(admin_id)
-    if owner is not None:
-        return {"member": True, "branding": _branding(owner)}
     own = get_active(admin_id)
+    if owner is not None:
+        out = {"member": True, "under_reseller": True, "branding": _branding(own or owner)}
+        if own is not None:
+            out["reseller"] = True
+        return out
     if own is not None:
         return {"reseller": True, "branding": _branding(own)}
     return None
@@ -722,19 +1020,46 @@ def grant_reseller(
     granted_by: int | None = None,
     bot_token: str | None = None,
     bot_username: str | None = None,
+    nested: bool = False,
+    parent_id: int | None = None,
 ) -> dict:
     """Promote a sub-admin. Re-promoting a revoked reseller keeps their branding,
-    slug, settings and ledger; their members are not brought back."""
+    slug, settings and ledger; their members are not brought back.
+
+    A member may only be promoted with `nested` (the superadmin's web action)
+    or `parent_id` (a level-1 reseller appointing their own direct member);
+    either way they stay under their reseller and get no bot."""
     with transaction() as conn:
         admin = conn.execute("SELECT * FROM admins WHERE id = ?", (admin_id,)).fetchone()
         if admin is None:
             raise ResellerError("not_found", "No such admin")
-        if conn.execute("SELECT 1 FROM reseller_members WHERE admin_id = ?", (admin_id,)).fetchone():
+        membership = conn.execute(
+            "SELECT reseller_id FROM reseller_members WHERE admin_id = ?", (admin_id,)
+        ).fetchone()
+        above = membership["reseller_id"] if membership else None
+        if parent_id is not None:
+            if get_active(parent_id) is None or parent_of(parent_id) is not None:
+                raise ResellerError("forbidden", "Only a level-1 reseller can appoint resellers")
+            if above != parent_id:
+                if in_subtree(parent_id, admin_id):
+                    raise ResellerError("forbidden", "Only your own direct admins can be appointed")
+                raise ResellerError("not_found", "No such member")
+        elif membership and not nested:
             raise ResellerError("conflict", "This admin is a member of a reseller; detach them first")
+        if membership:
+            if get_active(above) is None:
+                raise ResellerError("conflict", "This admin's reseller is not active")
+            if bot_token or bot_username:
+                raise ResellerError("forbidden", "Only a level-1 reseller may have a bot")
+            mode = _other_billing_mode(conn, admin)
+            if mode:
+                raise ResellerError("conflict", f"This admin is on {mode} billing; turn it off first")
         existing = conn.execute("SELECT status FROM resellers WHERE admin_id = ?", (admin_id,)).fetchone()
         if existing and existing["status"] == STATUS_ACTIVE:
             raise ResellerError("conflict", "This admin is already a reseller")
         chosen = _validated_panels(conn, panels)
+        if membership:
+            _require_panels_within(above, chosen)
         now = _now()
         has_bot = bool(bot_token and bot_username)
         if existing:
@@ -762,6 +1087,12 @@ def grant_reseller(
     return get(admin_id)
 
 
+def _require_panels_within(parent_id: int, names: list[str]) -> None:
+    outside = [n for n in names if n not in allowed_panels(parent_id)]
+    if outside:
+        raise ResellerError("forbidden", f"Not among the reseller's panels: {', '.join(outside)}")
+
+
 def set_panels(reseller_id: int, names: list[str]) -> list[str]:
     with transaction() as conn:
         if not conn.execute(
@@ -769,6 +1100,9 @@ def set_panels(reseller_id: int, names: list[str]) -> list[str]:
         ).fetchone():
             raise ResellerError("not_found", "No such reseller")
         chosen = _validated_panels(conn, names)
+        above = parent_of(reseller_id)
+        if above is not None:
+            _require_panels_within(above, chosen)
         conn.execute("DELETE FROM reseller_panels WHERE reseller_id = ?", (reseller_id,))
         conn.executemany(
             "INSERT INTO reseller_panels (reseller_id, panel_name) VALUES (?, ?)",
@@ -798,6 +1132,8 @@ def set_bot(reseller_id: int, token: str | None, username: str | None) -> None:
     `reseller_runtime.apply` so the running bot follows."""
     on = bool(token and username)
     with transaction() as conn:
+        if on and conn.execute("SELECT 1 FROM reseller_members WHERE admin_id = ?", (reseller_id,)).fetchone():
+            raise ResellerError("forbidden", "Only a level-1 reseller may have a bot")
         done = conn.execute(
             "UPDATE resellers SET bot_token = ?, bot_username = ?, bot_enabled = ?, updated_at = ? "
             "WHERE admin_id = ? AND status = 'active'",
@@ -860,36 +1196,92 @@ async def attach(reseller_id: int, admin_id: int, by: int | None = None) -> dict
             raise ResellerError("conflict", f"This admin is on {mode} billing; turn it off first")
         member = {"admin_id": admin["id"], "username": admin["username"], "panel": admin["panel"]}
 
-    baseline = await reseller_metering.baseline_for_attach(reseller_id, member)
+    root = root_of(reseller_id)
+    baseline = await reseller_metering.baseline_for_attach(root, member)
     try:
         with transaction() as conn:
+            # Again, inside the write: the awaited read left room for a change.
+            if not conn.execute(
+                "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (reseller_id,)
+            ).fetchone() or root_of(reseller_id) != root:
+                raise ResellerError("conflict", "The reseller changed meanwhile; try again")
+            if conn.execute(
+                "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (admin_id,)
+            ).fetchone():
+                raise ResellerError("conflict", "A reseller cannot be attached to another reseller")
+            if (billing_mode(conn, root) == BILLING_METERED) != (baseline is not None):
+                raise ResellerError("conflict", "Metered billing changed during attachment; try again")
+            current = conn.execute("SELECT * FROM admins WHERE id = ?", (admin_id,)).fetchone()
+            if conn.execute(
+                "SELECT 1 FROM reseller_reservations WHERE username = ?", (member["username"],)
+            ).fetchone():
+                raise ResellerError("conflict", "This member is still being created")
+            if (not current or current["username"] != member["username"]
+                    or current["panel"] != member["panel"] or _other_billing_mode(conn, current)):
+                raise ResellerError("conflict", "The member or billing mode changed; try again")
             conn.execute(
                 "INSERT INTO reseller_members (admin_id, reseller_id, attached_at, attached_by) "
                 "VALUES (?, ?, ?, ?)",
                 (admin_id, reseller_id, _now(), by),
             )
-            reseller_metering.add_part(conn, reseller_id, admin_id, baseline)
+            reseller_metering.add_part(conn, root, admin_id, baseline)
     except sqlite3.IntegrityError:
         raise ResellerError("conflict", "This admin already belongs to a reseller") from None
     return member_of(reseller_id, admin_id)
 
 
+def _release_departed_requests(conn, former_parent: int, branch: int) -> None:
+    """A detached branch no longer needs a former ancestor's approval.
+
+    Requests are per Telegram account. Keep the current reviewer if another
+    panel of the same account still belongs to that reviewer's subtree.
+    """
+    for row in conn.execute(ANCESTORS_SQL, (former_parent,)).fetchall():
+        reviewer = row["id"]
+        conn.execute(
+            DESCENDANTS_CTE +
+            "UPDATE bot_requests SET stage = 'superadmin', reseller_id = NULL "
+            "WHERE stage = 'reseller' AND status = 'pending' AND reseller_id = ? "
+            "AND telegram_id IN (SELECT a.telegram_id FROM admins a JOIN down ON down.id = a.id) "
+            "AND NOT EXISTS ("
+            "WITH RECURSIVE remaining(id) AS (VALUES(?) UNION "
+            "SELECT m.admin_id FROM remaining JOIN reseller_members m ON m.reseller_id = remaining.id) "
+            "SELECT 1 FROM admins a JOIN remaining ON remaining.id = a.id "
+            "WHERE a.id <> ? AND a.telegram_id = bot_requests.telegram_id)",
+            (branch, reviewer, reviewer, reviewer),
+        )
+
+
 async def detach(reseller_id: int, admin_id: int) -> None:
-    """Take a member back to the superadmin. A lock the reseller put on them
-    goes with the detach: no one would be left able to lift it."""
+    """Take a direct member back to the superadmin, together with everyone below
+    them if they are a reseller. A lock put on any of them from above goes with
+    the detach: no one would be left able to lift it."""
     from backend.bot import access_lock, reseller_metering
 
     member = member_of(reseller_id, admin_id)
     if member is None:
         raise ResellerError("not_found", "No such member")
-    readings = await reseller_metering.read_for_drop(reseller_id, [member])
+    root = root_of(reseller_id)
+    leaving = [member, *(descendants(admin_id) if get_active(admin_id) else [])]
+    readings = await reseller_metering.read_for_drop(root, leaving)
     with transaction() as conn:
-        reseller_metering.drop_part(conn, reseller_id, admin_id, readings.get(admin_id))
+        if member_of(reseller_id, admin_id) is None or root_of(reseller_id) != root:
+            raise ResellerError("conflict", "The reseller changed meanwhile; try again")
+        below = descendants(admin_id) if get_active(admin_id) else []
+        if {r["admin_id"] for r in leaving} != {admin_id, *(r["admin_id"] for r in below)}:
+            raise ResellerError("conflict", "The subtree changed during settlement; try again")
+        if (billing_mode(conn, root) == BILLING_METERED) != bool(readings):
+            raise ResellerError("conflict", "Metered billing changed during settlement; try again")
+        for gone in (admin_id, *(r["admin_id"] for r in below)):
+            reseller_metering.drop_part(conn, root, gone, readings.get(gone))
         conn.execute(
             "DELETE FROM reseller_members WHERE admin_id = ? AND reseller_id = ?",
             (admin_id, reseller_id),
         )
-    await _release_reseller_lock(access_lock, member["username"])
+        _release_departed_requests(conn, reseller_id, admin_id)
+        held = _sweep_holds(conn)
+    for username in dict.fromkeys([member["username"], *held]):
+        await _release_reseller_lock(access_lock, username)
 
 
 async def _release_reseller_lock(access_lock, username: str) -> None:
@@ -900,40 +1292,119 @@ async def _release_reseller_lock(access_lock, username: str) -> None:
 
 
 async def revoke(reseller_id: int) -> list[str]:
-    """End a reseller: their members go back to the superadmin, their bot is
-    switched off, and every grant and invoice they ever had stays.
+    """End a reseller; every grant and invoice they ever had stays. A nested one
+    is demoted (their members move up). A level-1 one has their direct members
+    sent back to the superadmin and their bot switched off; a sub-reseller among
+    those keeps their own members and becomes level 1.
 
-    Returns the usernames of the members that were detached."""
+    Returns the usernames of the direct members that were moved."""
     from backend.bot import access_lock, reseller_metering, reseller_runtime
 
     row = get(reseller_id)
     if row is None or row["status"] != STATUS_ACTIVE:
         raise ResellerError("not_found", "No such active reseller")
-    rows = members(reseller_id)
-    readings = await reseller_metering.read_for_drop(reseller_id, rows)
+    if parent_of(reseller_id) is not None:
+        return await demote(reseller_id)
+    leaving = descendants(reseller_id)
+    readings = await reseller_metering.read_for_drop(reseller_id, leaving)
     with transaction() as conn:
-        for member in rows:
-            reseller_metering.drop_part(conn, reseller_id, member["admin_id"], readings.get(member["admin_id"]))
+        if (not get_active(reseller_id) or parent_of(reseller_id) is not None
+                or descendants(reseller_id) != leaving):
+            raise ResellerError("conflict", "The subtree changed during settlement; try again")
+        if conn.execute(
+            "SELECT 1 FROM reseller_reservations WHERE reseller_id = ?", (reseller_id,)
+        ).fetchone():
+            raise ResellerError("conflict", "A member is being created; try again after it completes")
+        if leaving and (billing_mode(conn, reseller_id) == BILLING_METERED) != bool(readings):
+            raise ResellerError("conflict", "Metered billing changed during settlement; try again")
+        rows = members(reseller_id)
+        for below in leaving:
+            reseller_metering.drop_part(conn, reseller_id, below["admin_id"], readings.get(below["admin_id"]))
         conn.execute("DELETE FROM reseller_members WHERE reseller_id = ?", (reseller_id,))
+        conn.execute(
+            "UPDATE bot_requests SET stage = 'superadmin', reseller_id = NULL "
+            "WHERE reseller_id = ? AND stage = 'reseller' AND status = 'pending'",
+            (reseller_id,),
+        )
+        conn.execute(
+            "UPDATE resellers SET status = 'revoked', bot_enabled = 0, updated_at = ? WHERE admin_id = ?",
+            (_now(), reseller_id),
+        )
+        held = _sweep_holds(conn)
+    forget_slug_cache()
+    for username in dict.fromkeys([*(m["username"] for m in rows), *held]):
+        await _release_reseller_lock(access_lock, username)
+    await reseller_runtime.apply(reseller_id)
+    return [m["username"] for m in rows]
+
+
+async def demote(reseller_id: int, by: int | None = None) -> list[str]:
+    """Take the reseller role from a nested reseller. Their members, the holds
+    they placed and the bot requests waiting for them move to their parent; they
+    stay a member of that parent. `by`, when given, must be that parent.
+
+    Nothing changes for the metered root, if any: the subtree is the same."""
+    from backend.bot import reseller_runtime
+
+    with transaction() as conn:
+        if get_active(reseller_id) is None:
+            raise ResellerError("not_found", "No such active reseller")
+        above = parent_of(reseller_id)
+        if above is None or (by is not None and (above != by or parent_of(by) is not None)):
+            raise ResellerError("forbidden", "Only a level-1 parent or the superadmin can demote them")
+        moved = [m["username"] for m in members(reseller_id)]
+        conn.execute("UPDATE reseller_members SET reseller_id = ? WHERE reseller_id = ?", (above, reseller_id))
+        conn.execute("UPDATE reseller_holds SET by_reseller_id = ? WHERE by_reseller_id = ?", (above, reseller_id))
+        conn.execute(
+            "UPDATE bot_requests SET reseller_id = ? "
+            "WHERE reseller_id = ? AND stage = 'reseller' AND status = 'pending'",
+            (above, reseller_id),
+        )
         conn.execute(
             "UPDATE resellers SET status = 'revoked', bot_enabled = 0, updated_at = ? WHERE admin_id = ?",
             (_now(), reseller_id),
         )
     forget_slug_cache()
-    for member in rows:
-        await _release_reseller_lock(access_lock, member["username"])
     await reseller_runtime.apply(reseller_id)
-    return [m["username"] for m in rows]
+    return moved
 
 
-def record_grant(conn, reseller_id: int, admin_id: int, byte_count: int, source: str) -> None:
-    """Write one ledger row inside the caller's transaction."""
+def appoint(parent_id: int, admin_id: int, panels: list[str]) -> dict:
+    """A level-1 reseller makes one of their direct members a reseller. The
+    superadmins get one short notice in the main bot."""
+    row = grant_reseller(admin_id, panels=panels, parent_id=parent_id)
+    parent = get(parent_id)
+    _fire(_notify_superadmins(
+        lambda texts: texts.RESELLER_APPOINTED_NOTICE.format(
+            parent=html.escape(str(parent["username"])), username=html.escape(str(row["username"])),
+        )
+    ))
+    return row
+
+
+async def _notify_superadmins(render) -> None:
+    try:
+        from backend.bot import main_bot, texts
+        from backend.bot.config import bot_config
+
+        text = render(texts)
+        for chat_id in bot_config.superadmin_id_list:
+            await main_bot.send(chat_id, text)
+    except Exception:
+        logger.exception("a reseller notice could not be sent")
+
+
+def record_grant(
+    conn, reseller_id: int, admin_id: int, byte_count: int, source: str, invoice_id: int | None = None
+) -> None:
+    """Write one ledger row inside the caller's transaction. NULL `invoice_id`
+    means the weekly run still has to look at it."""
     if byte_count <= 0:
         return
     conn.execute(
         "INSERT INTO reseller_grants (reseller_id, admin_id, bytes, source, at, invoice_id) "
-        "VALUES (?, ?, ?, ?, ?, NULL)",
-        (reseller_id, admin_id, int(byte_count), source, _now()),
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (reseller_id, admin_id, int(byte_count), source, _now(), invoice_id),
     )
 
 
@@ -942,6 +1413,8 @@ def grant_volume(
 ) -> dict:
     """Raise a member's traffic and write the ledger row in one transaction, so
     a crash can neither hand out unbilled volume nor bill volume not handed out.
+    A prepaid reseller's balance drops by the same bytes in that transaction.
+    Direct members only: everyone buys from the reseller right above them.
 
     `claim(conn)`, when given, runs inside that same transaction before the
     volume moves; whatever it raises undoes everything. An approved top-up
@@ -964,17 +1437,28 @@ def grant_volume(
             (reseller_id, member_id),
         ).fetchone()
         if member is None:
+            if in_subtree(reseller_id, member_id):
+                raise ResellerError("forbidden", "Only your own direct admins can be given volume")
             raise ResellerError("not_found", "No such member")
         if int(member["traffic"] or 0) + amount > 2**63 - 1:
             raise ResellerError("invalid", "gb is too large")
         if claim is not None:
             claim(conn)
+        mode = billing_mode(conn, reseller_id)
+        prepaid = mode == BILLING_PREPAID
+        if prepaid:
+            _debit(conn, reseller_id, amount)
         conn.execute(
             "UPDATE admins SET traffic = COALESCE(traffic, 0) + ?, "
             "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
             (amount, amount, member_id),
         )
-        record_grant(conn, reseller_id, member_id, amount, source)
+        covered = (
+            PREPAID_COVERED if prepaid
+            else METERED_COVERED if mode == BILLING_METERED
+            else None
+        )
+        record_grant(conn, reseller_id, member_id, amount, source, covered)
         new_traffic = int(member["traffic"] or 0) + amount
     try:
         db.clear_warning_bucket(member["username"])  # the low-volume warning may fire again
@@ -996,8 +1480,13 @@ async def create_member(
     """Create a brand-new sub-admin for the reseller on one of THEIR panels,
     through the same path the superadmin's bot uses (`panel_client.create_admin`:
     Marzban admin + MIT Panel row), then attach it and record the initial GB as
-    a grant."""
-    from backend.bot import panel_client, reseller_metering, validation
+    a grant.
+
+    A prepaid reseller's volume is reserved (debited, and written down in
+    `reseller_reservations`) BEFORE the panel call, so concurrent creations
+    cannot overspend; every way out of the call either turns the reservation
+    into the grant or gives the bytes back."""
+    from backend.bot import panel_client, validation
 
     row = get_active(reseller_id)
     if row is None:
@@ -1009,34 +1498,166 @@ async def create_member(
     if not validation.is_strong_password(password):
         raise ResellerError("invalid", "Password must be 8-100 characters with a letter and a digit")
     gb = clean_gb(gb, "gb", allow_zero=True)
-    if len(members(reseller_id)) >= MAX_MEMBERS:
-        raise ResellerError("conflict", "Member limit reached")
     if _read("SELECT 1 FROM admins WHERE lower(username) = lower(?)", (username,), one=True):
         raise ResellerError("conflict", "That username is already taken")
 
-    try:
-        await panel_client.create_admin(
-            username=username, password=password, panel=panel,
-            traffic_gb=gb, expiry_days=expiry_days, telegram_id=telegram_id,
-        )
-    except panel_client.PanelClientError as exc:
-        raise ResellerError("upstream", str(exc)) from exc
-
     amount = int(gb * GB)
-    with transaction() as conn:
-        created = conn.execute("SELECT id FROM admins WHERE username = ?", (username,)).fetchone()
-        if created is None:
-            raise ResellerError("upstream", "The admin was created but could not be found; contact support")
-        conn.execute(
-            "INSERT INTO reseller_members (admin_id, reseller_id, attached_at, attached_by) "
-            "VALUES (?, ?, ?, ?)",
-            (created["id"], reseller_id, _now(), reseller_id),
-        )
-        # A new Marzban admin has used nothing yet: its counter starts at zero.
-        reseller_metering.add_part(conn, reseller_id, created["id"], 0)
-        record_grant(conn, reseller_id, created["id"], amount, "create")
+    reservation = None
+    try:
+        with transaction() as conn:
+            active = conn.execute(
+                "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (reseller_id,)
+            ).fetchone()
+            if active is None:
+                raise ResellerError("not_found", "No such active reseller")
+            count = conn.execute(
+                "SELECT (SELECT COUNT(*) FROM reseller_members WHERE reseller_id = ?) + "
+                "(SELECT COUNT(*) FROM reseller_reservations WHERE reseller_id = ?)",
+                (reseller_id, reseller_id),
+            ).fetchone()[0]
+            if count >= MAX_MEMBERS:
+                raise ResellerError("conflict", "Member limit reached")
+            if panel not in allowed_panels(reseller_id, conn=conn):
+                raise ResellerError("forbidden", "That panel is not assigned to you")
+            debited = amount if billing_mode(conn, reseller_id) == BILLING_PREPAID else 0
+            if debited:
+                _debit(conn, reseller_id, debited)
+            reservation = conn.execute(
+                "INSERT INTO reseller_reservations (reseller_id, username, panel, telegram_id, bytes, debited, at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (reseller_id, username, panel, telegram_id, amount, debited, _now()),
+            ).lastrowid
+            # Publish before the reservation becomes visible to a startup
+            # recovery scan. Otherwise a concurrent scan can settle it in the
+            # tiny interval between commit and this add.
+            with _in_flight_lock:
+                _in_flight.add(reservation)
+    except sqlite3.IntegrityError:
+        if reservation is not None:
+            with _in_flight_lock:
+                _in_flight.discard(reservation)
+        raise ResellerError("conflict", "That username is already being created") from None
+    except BaseException:
+        if reservation is not None:
+            with _in_flight_lock:
+                _in_flight.discard(reservation)
+        raise
+
+    try:
+        try:
+            await panel_client.create_admin(
+                username=username, password=password, panel=panel,
+                traffic_gb=gb, expiry_days=expiry_days, telegram_id=telegram_id,
+            )
+        except panel_client.PanelClientError as exc:
+            # Raised only before the MIT Panel row is written: nothing exists.
+            _refund_reservation(reservation)
+            raise ResellerError("upstream", str(exc)) from exc
+        except BaseException:
+            # Unexpected or cancelled: keep the grant if the admin got made.
+            _settle_reservation(reservation)
+            raise
+        created = _settle_reservation(reservation, ours=True)
+    finally:
+        with _in_flight_lock:
+            _in_flight.discard(reservation)
+    if created is None:
+        raise ResellerError("upstream", "The admin was created but could not be found; contact support")
     announce_member_created(row, username=username, password=password, panel=panel, gb=gb)
-    return member_of(reseller_id, created["id"])
+    return _dict(_read(_MEMBER_SELECT + "WHERE m.admin_id = ?", (created,), one=True)) or {
+        "admin_id": created, "username": username, "panel": panel,
+    }
+
+
+# Reservations whose panel call is running in this process right now; any other
+# row in the table was left behind by a restart or a failed write.
+_in_flight: set[int] = set()
+_in_flight_lock = threading.Lock()
+
+
+def _give_back(conn, reservation) -> None:
+    conn.execute(
+        "UPDATE admins SET traffic = COALESCE(traffic, 0) + ? WHERE id = ?",
+        (reservation["debited"], reservation["reseller_id"]),
+    )
+    conn.execute("DELETE FROM reseller_reservations WHERE id = ?", (reservation["id"],))
+
+
+def _refund_reservation(reservation_id: int) -> None:
+    with transaction() as conn:
+        found = conn.execute("SELECT * FROM reseller_reservations WHERE id = ?", (reservation_id,)).fetchone()
+        if found is not None:
+            _give_back(conn, found)
+
+
+def _settle_reservation(reservation_id: int, *, ours: bool = False) -> int | None:
+    """Close a reservation in one transaction: attach the admin it made and
+    record the grant, or refund. Returns the new admin's id, or None.
+
+    `ours` says the panel call reported success. Without that, an admin of the
+    same name only counts if it also matches the panel and Telegram id asked
+    for and belongs to nobody."""
+    from backend.bot import reseller_metering
+
+    with transaction() as conn:
+        found = conn.execute("SELECT * FROM reseller_reservations WHERE id = ?", (reservation_id,)).fetchone()
+        if found is None:
+            return None
+        admin = conn.execute(
+            "SELECT id, panel, telegram_id FROM admins WHERE username = ?", (found["username"],)
+        ).fetchone()
+        if admin is not None and not ours and (
+            (admin["panel"], admin["telegram_id"]) != (found["panel"], found["telegram_id"])
+            or conn.execute("SELECT 1 FROM reseller_members WHERE admin_id = ?", (admin["id"],)).fetchone()
+            or conn.execute("SELECT 1 FROM resellers WHERE admin_id = ?", (admin["id"],)).fetchone()
+        ):
+            admin = None
+        if admin is None:
+            _give_back(conn, found)
+            return None
+        reseller_id = found["reseller_id"]
+        # Demoted while the panel was being made: the admin goes where their
+        # other members went. A revoked level-1 reseller's goes to nobody.
+        owner = reseller_id if get_active(reseller_id) else parent_of(reseller_id)
+        if owner is None:
+            above = conn.execute(
+                "SELECT reseller_id FROM reseller_members WHERE admin_id = ?", (reseller_id,)
+            ).fetchone()
+            owner = above["reseller_id"] if above and get_active(above["reseller_id"]) else None
+        if owner is not None:
+            conn.execute(
+                "INSERT INTO reseller_members (admin_id, reseller_id, attached_at, attached_by) "
+                "VALUES (?, ?, ?, ?)",
+                (admin["id"], owner, _now(), reseller_id),
+            )
+            # A new Marzban admin has used nothing yet: its counter starts at
+            # zero. Only a metered root follows parts.
+            from backend.bot import metering
+
+            root = root_of(owner)
+            if root is not None and metering.is_metered(root):
+                reseller_metering.add_part(conn, root, admin["id"], 0)
+        covered = (
+            PREPAID_COVERED if found["debited"]
+            else METERED_COVERED if billing_mode(conn, reseller_id) == BILLING_METERED
+            else None
+        )
+        record_grant(conn, reseller_id, admin["id"], found["bytes"], "create", covered)
+        conn.execute("DELETE FROM reseller_reservations WHERE id = ?", (reservation_id,))
+    return admin["id"]
+
+
+def recover_reservations() -> None:
+    """Finish creations a restart interrupted. Never raises."""
+    try:
+        for found in _read("SELECT id FROM reseller_reservations"):
+            with _in_flight_lock:
+                active = found["id"] in _in_flight
+            if not active:
+                logger.warning("closing the interrupted creation #%s", found["id"])
+                _settle_reservation(found["id"])
+    except Exception:
+        logger.exception("could not recover interrupted member creations")
 
 
 # Pending "a member was created" notices; held so asyncio cannot drop a task
@@ -1050,18 +1671,25 @@ def announce_member_created(row: dict, *, username: str, password: str, panel: s
     Fire and forget: it runs in its own task, a failure is only logged, and it
     can neither fail nor slow the creation it follows. `create_member` is the
     one place every creation goes through, so every entrance gets it."""
+    _fire(_send_member_created_notice(
+        reseller=str(row.get("username") or row.get("brand_name") or ""),
+        username=username, password=password, panel=panel, gb=gb, slug=row.get("slug"),
+    ))
+
+
+def _fire(coro) -> None:
+    """Run a notice on its own; without a loop (or on a worker thread) it runs
+    in a thread of its own loop. Never raises."""
     try:
-        task = asyncio.get_running_loop().create_task(
-            _send_member_created_notice(
-                reseller=str(row.get("username") or row.get("brand_name") or ""),
-                username=username, password=password, panel=panel, gb=gb, slug=row.get("slug"),
-            )
-        )
+        try:
+            task = asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            threading.Thread(target=lambda: asyncio.run(coro), daemon=True).start()
+            return
+        _notice_tasks.add(task)
+        task.add_done_callback(_notice_tasks.discard)
     except Exception:
-        logger.exception("could not schedule the new-member notice")
-        return
-    _notice_tasks.add(task)
-    task.add_done_callback(_notice_tasks.discard)
+        logger.exception("could not schedule a reseller notice")
 
 
 async def _send_member_created_notice(
@@ -1091,22 +1719,37 @@ async def _send_member_created_notice(
 async def lock_member(reseller_id: int, member_id: int) -> None:
     from backend.bot import access_lock
 
-    member = member_of(reseller_id, member_id)
+    member = subtree_member(reseller_id, member_id)
     if member is None:
         raise ResellerError("not_found", "No such member")
     current = db.get_admin_lock(member["username"])
     if current is not None:
+        holder = _hold_of(member_id, "lock")
+        if access_lock.is_reseller_lock(current) and holder is not None and reseller_id in ancestors(holder):
+            # A lower reseller's lock: taking it over puts it out of their reach.
+            with transaction() as conn:
+                _put_hold(conn, member_id, "lock", reseller_id)
+            return
         raise ResellerError("conflict", "This member is already locked")
+    with transaction() as conn:
+        _put_hold(conn, member_id, "lock", reseller_id)
     if not await access_lock.lock_by_reseller(member["username"]):
+        with transaction() as conn:
+            conn.execute("DELETE FROM reseller_holds WHERE admin_id = ? AND kind = 'lock'", (member_id,))
         raise ResellerError("conflict", "The member could not be locked")
 
 
 async def unlock_member(reseller_id: int, member_id: int) -> None:
     from backend.bot import access_lock
 
-    member = member_of(reseller_id, member_id)
+    member = subtree_member(reseller_id, member_id)
     if member is None:
         raise ResellerError("not_found", "No such member")
+    holder = _hold_of(member_id, "lock")
+    if holder is not None and _outranks(holder, reseller_id) and access_lock.is_reseller_lock(
+        db.get_admin_lock(member["username"])
+    ):
+        raise ResellerError("forbidden", "This lock was set by a reseller above you")
     outcome = await access_lock.unlock_by_reseller(member["username"])
     if outcome == "not_locked":
         raise ResellerError("conflict", "This member is not locked")
@@ -1114,17 +1757,27 @@ async def unlock_member(reseller_id: int, member_id: int) -> None:
         raise ResellerError("forbidden", "This lock was not set by you")
     if outcome != "unlocked":
         raise ResellerError("upstream", "The member could not be unlocked; try again")
+    with transaction() as conn:
+        conn.execute("DELETE FROM reseller_holds WHERE admin_id = ? AND kind = 'lock'", (member_id,))
 
 
 def set_member_active(reseller_id: int, member_id: int, active: bool) -> None:
     with transaction() as conn:
-        done = conn.execute(
-            "UPDATE admins SET is_active = ? WHERE id = ? AND id IN "
-            "(SELECT admin_id FROM reseller_members WHERE reseller_id = ?)",
-            (1 if active else 0, member_id, reseller_id),
-        )
-        if done.rowcount != 1:
+        if not in_subtree(reseller_id, member_id):
             raise ResellerError("not_found", "No such member")
+        current = conn.execute(
+            "SELECT COALESCE(is_active, 1) AS is_active FROM admins WHERE id = ?", (member_id,)
+        ).fetchone()
+        if current is None:
+            raise ResellerError("not_found", "No such member")
+        holder = _hold_of(member_id, "disable")
+        if active:
+            if holder is not None and not current["is_active"] and _outranks(holder, reseller_id):
+                raise ResellerError("forbidden", "This admin was disabled by a reseller above you")
+            conn.execute("DELETE FROM reseller_holds WHERE admin_id = ? AND kind = 'disable'", (member_id,))
+        elif current["is_active"] or holder is None or reseller_id in ancestors(holder):
+            _put_hold(conn, member_id, "disable", reseller_id)
+        conn.execute("UPDATE admins SET is_active = ? WHERE id = ?", (1 if active else 0, member_id))
 
 
 async def reset_member_password(reseller_id: int, member_id: int, new_password: str) -> None:
@@ -1135,7 +1788,7 @@ async def reset_member_password(reseller_id: int, member_id: int, new_password: 
     from backend.db import crud, engin
     from backend.services.marzban.api import APIService as MarzbanAPI
 
-    member = member_of(reseller_id, member_id)
+    member = subtree_member(reseller_id, member_id)
     if member is None:
         raise ResellerError("not_found", "No such member")
     if not validation.is_strong_password(new_password):
@@ -1169,7 +1822,11 @@ def get_settings(reseller_id: int) -> dict:
         raise ResellerError("not_found", "No such reseller")
     from backend.utils.settings_store import black_friday_state
 
-    main = black_friday_state()
+    if parent_of(reseller_id) is None:
+        main = black_friday_state()
+    else:
+        above = _occasion_above(row)
+        main = {"active": above["enabled"], "ends_at": above["ends_at"]}
     return {
         "brand_name": row["brand_name"] or row["username"],
         "theme": row["theme"],

@@ -53,21 +53,24 @@ _COLUMNS = (
 
 class SaleError(Exception):
     """Refused; nothing changed. `code` picks the text the bot shows:
-    not_found, already_reviewed or too_many."""
+    not_found, already_reviewed, too_many or insufficient (a prepaid reseller
+    without the balance for it: `missing_bytes` says how much is short)."""
 
-    def __init__(self, code: str, message: str = ""):
+    def __init__(self, code: str, message: str = "", *, missing_bytes: int | None = None):
         super().__init__(message or code)
         self.code = code
+        self.missing_bytes = missing_bytes
 
 
 class _Failure(Exception):
     """The panel could not be made. `code` is a ResellerError code or one of
     no_panel / taken / internal; `message` is the technical, English detail."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, missing_bytes: int | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.missing_bytes = missing_bytes
 
 
 @dataclass
@@ -150,7 +153,11 @@ def claim(reseller_id: int, sale_id: int) -> tuple[dict, str]:
     Raises SaleError("not_found") for a row that is not this reseller's and
     SaleError("already_reviewed") for one that is not pending (an approval
     already under way, a second tap, a rejected or closed sale). Whoever loses
-    a race gets the second answer and never the password."""
+    a race gets the second answer and never the password.
+
+    A prepaid reseller is checked for the balance here, before the row leaves
+    `pending` and before the password is cleared: too short a balance changes
+    nothing, so the sale waits and can be approved again after a top-up."""
     with transaction() as conn:
         found = conn.execute(
             "SELECT * FROM reseller_sales WHERE id = ? AND reseller_id = ?", (sale_id, reseller_id)
@@ -159,6 +166,10 @@ def claim(reseller_id: int, sale_id: int) -> tuple[dict, str]:
             raise SaleError("not_found")
         if found["status"] != PENDING:
             raise SaleError("already_reviewed")
+        try:
+            reseller.check_balance(conn, reseller_id, int(float(found["gb"] or 0) * reseller.GB))
+        except reseller.ResellerError as exc:
+            raise SaleError("insufficient", exc.message, missing_bytes=exc.missing_bytes) from None
         done = conn.execute(
             "UPDATE reseller_sales SET status = 'approving', password = NULL "
             "WHERE id = ? AND reseller_id = ? AND status = 'pending'",
@@ -210,6 +221,19 @@ def _close(reseller_id: int, sale: dict, status: str, panel: str | None, admin_i
         return False
 
 
+def _reopen_insufficient(reseller_id: int, sale_id: int, password: str) -> bool:
+    """Restore a claimed sale when a concurrent grant spent its balance while
+    the asynchronous username check was in flight. No panel call has started.
+    """
+    with transaction() as conn:
+        done = conn.execute(
+            "UPDATE reseller_sales SET status = 'pending', password = ?, error = NULL, reviewed_at = NULL "
+            "WHERE id = ? AND reseller_id = ? AND status = 'approving'",
+            (password, sale_id, reseller_id),
+        )
+        return done.rowcount == 1
+
+
 # ------------------------------------------------------------------ approving
 
 
@@ -236,7 +260,7 @@ async def _provision(reseller_id: int, sale: dict, password: str) -> tuple[str, 
             gb=sale["gb"], telegram_id=sale["telegram_id"],
         )
     except reseller.ResellerError as exc:
-        raise _Failure(exc.code, exc.message) from exc
+        raise _Failure(exc.code, exc.message, missing_bytes=exc.missing_bytes) from exc
     if not member:
         raise _Failure("upstream", "The panel was created but could not be read back; contact support")
     return panel, member
@@ -253,18 +277,26 @@ async def approve(reseller_id: int, sale_id: int) -> Outcome:
     sale, password = claim(reseller_id, sale_id)
     status, panel, member = FAILED, None, None
     code, error = "internal", "The purchase was interrupted before it finished"
+    missing_bytes = None
+    leave_pending = False
     try:
         try:
             panel, member = await _provision(reseller_id, sale, password)
             status, code, error = APPROVED, "", ""
         except _Failure as exc:
             code, error = exc.code, exc.message
+            if exc.code == "insufficient":
+                missing_bytes = exc.missing_bytes
+                leave_pending = _reopen_insufficient(reseller_id, sale_id, password)
         except Exception:
             logger.exception("sale #%s of reseller %s: creating the panel crashed", sale_id, reseller_id)
             code, error = "internal", "Unexpected error while creating the panel"
     finally:
         admin_id = member["admin_id"] if member else None
-        _close(reseller_id, sale, status, panel, admin_id, f"{code}: {error}"[:500] if error else None)
+        if not leave_pending:
+            _close(reseller_id, sale, status, panel, admin_id, f"{code}: {error}"[:500] if error else None)
+    if leave_pending:
+        raise SaleError("insufficient", error, missing_bytes=missing_bytes)
     sale = dict(sale, status=status, panel=panel, admin_id=admin_id)
     return Outcome(
         status=status, sale=sale, member=member, panel=panel, code=code, error=error,

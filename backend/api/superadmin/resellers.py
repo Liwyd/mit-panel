@@ -1,9 +1,7 @@
 """Superadmin API for the reseller («نماینده») tier.
 
 List the resellers with their members, attach an existing sub-admin to one,
-detach it, and revoke a reseller. The rules live in backend.bot.reseller and
-are the same ones the bot's buttons use; promoting someone stays in the bot
-(it needs the BotFather token conversation).
+detach it, promote, and revoke resellers. Bot token setup stays in the bot.
 """
 
 from __future__ import annotations
@@ -30,16 +28,34 @@ class MemberRef(BaseModel):
     admin_id: int = Field(ge=1)
 
 
+class PromoteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    admin_id: int = Field(ge=1)
+    panels: list[str] = Field(min_length=1, max_length=100)
+
+
+class PanelsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    panels: list[str] = Field(min_length=1, max_length=100)
+
+
 def _fail(exc: ResellerError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content={"success": False, "message": exc.message})
+    return JSONResponse(status_code=exc.status_code, content=exc.payload())
 
 
 def _summary(row: dict) -> dict:
+    rid = row["admin_id"]
     view = reseller.public_view(row)
-    view["panels"] = reseller.allowed_panels(row["admin_id"])
-    view["members"] = reseller.members(row["admin_id"])
-    view["stats"] = reseller.stats(row["admin_id"])
+    view["panels"] = reseller.allowed_panels(rid)
+    view["members"] = reseller.members(rid)
+    view["stats"] = reseller.stats(rid)
     view["login_links"] = reseller.login_links(row["slug"]) if row.get("slug") else []
+    view["level"] = reseller.level_of(rid)
+    above = reseller.parent_of(rid)
+    view["parent_id"] = above
+    parent = reseller.get(above) if above is not None else None
+    view["parent_username"] = parent["username"] if parent else None
+    view.update(reseller.subtree_totals(rid))
     return view
 
 
@@ -48,6 +64,26 @@ def list_resellers():
     return ResponseModel(
         success=True, message="ok", data=[_summary(r) for r in reseller.list_resellers()]
     )
+
+
+@router.post("", description="Promote an admin to a reseller (stays under their reseller if any)")
+def promote_reseller(body: PromoteInput):
+    try:
+        row = reseller.grant_reseller(body.admin_id, panels=body.panels, nested=True)
+    except ResellerError as exc:
+        return _fail(exc)
+    logger.info("admin %s promoted to reseller", body.admin_id)
+    return ResponseModel(success=True, message="Reseller promoted", data=_summary(row))
+
+
+@router.put("/{reseller_id}/panels", description="Set the panels a reseller may create sub-admins on")
+def set_reseller_panels(reseller_id: int, body: PanelsInput):
+    try:
+        panels = reseller.set_panels(reseller_id, body.panels)
+    except ResellerError as exc:
+        return _fail(exc)
+    logger.info("panels of reseller %s set to %s", reseller_id, panels)
+    return ResponseModel(success=True, message="Panels saved", data={"panels": panels})
 
 
 @router.post("/{reseller_id}/attach", description="Attach an existing sub-admin to a reseller")

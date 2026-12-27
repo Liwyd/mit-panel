@@ -7,15 +7,15 @@ at their effective price per GB, addressed to their Telegram id. It is a
 paying it grants nothing, but the profit report still books and costs its GB.
 The existing lock, reminders and receipt flow then treat it like any other.
 
+Only grants whose `invoice_id` is NULL are still owed a weekly invoice. A
+prepaid or metered grant is written with a sentinel there (PREPAID_COVERED /
+METERED_COVERED), so it never appears here; a row left NULL by the old rule
+is invoiced once whichever mode the reseller is on now.
+
 Idempotent per week: the invoice carries the week stamp `r:YYYY-WW` and
 (admin_username, week_stamp) is unique, so a second run in the same week finds
 the invoice and does nothing; the grant rows are marked with the invoice id in
 the same transaction that creates it, so a crash leaves either both or neither.
-
-A metered reseller is not billed for grants at all: their usage, members'
-included, is what metering invoices. Their grants are marked as covered
-(`reseller_grants.invoice_id = 0`) so switching metering off later cannot
-invoice the same GB a second time.
 
 Observers are frozen like everywhere else: nothing is invoiced to them, and
 their grants wait for the first week they are no longer observers.
@@ -30,7 +30,7 @@ from html import escape
 
 from backend.bot import db, texts
 from backend.bot.consumption_ledger import transaction
-from backend.bot.reseller import GB, METERED_COVERED
+from backend.bot.reseller import GB
 
 logger = logging.getLogger(__name__)
 
@@ -69,17 +69,7 @@ def _pending() -> list[dict]:
 def bill_one(row: dict, stamp: str, now: datetime, price: float) -> Billed:
     """Invoice one reseller's un-invoiced grants for this week. Pure database
     work, one transaction; the caller notifies afterwards."""
-    from backend.bot import metering
-
     result = Billed(row["reseller_id"], row["username"], telegram_id=row["telegram_id"])
-    if metering.is_metered(row["reseller_id"]):
-        with transaction() as conn:
-            conn.execute(
-                "UPDATE reseller_grants SET invoice_id = ? WHERE reseller_id = ? AND invoice_id IS NULL",
-                (METERED_COVERED, row["reseller_id"]),
-            )
-        return result
-
     with transaction() as conn:
         pending = conn.execute(
             "SELECT COALESCE(SUM(bytes), 0) AS total FROM reseller_grants "

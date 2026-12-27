@@ -184,7 +184,9 @@ def test_a_grant_raises_the_members_volume_and_records_the_ledger_row_together(r
     assert row["traffic"] == 5 * GB + int(12.5 * GB)
     ledger_rows = rs.query("SELECT * FROM reseller_grants")
     assert [(g["reseller_id"], g["admin_id"], g["bytes"], g["source"], g["invoice_id"]) for g in ledger_rows] == [
-        (boss, member, int(12.5 * GB), "grant", None)
+        # A prepaid reseller's grant is covered by their own balance, so it is
+        # marked as such and never enters a weekly invoice.
+        (boss, member, int(12.5 * GB), "grant", reseller.PREPAID_COVERED)
     ]
 
 
@@ -406,7 +408,9 @@ def _invoices():
 
 
 def test_the_weekly_invoice_is_exactly_gb_times_price_and_marks_the_rows(priced):
-    boss = priced.make_reseller("boss", telegram_id=900)
+    # A reseller on consumption billing is `billed_later`: the weekly invoice
+    # is still theirs, exactly as before the prepaid rule.
+    boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     m1, m2 = priced.make_member(boss, "m1"), priced.make_member(boss, "m2")
     reseller.grant_volume(boss, m1, 10)
     reseller.grant_volume(boss, m2, 2.5)
@@ -423,7 +427,7 @@ def test_the_weekly_invoice_is_exactly_gb_times_price_and_marks_the_rows(priced)
 
 
 def test_the_weekly_invoice_is_idempotent_and_later_grants_wait_for_the_next_week(priced):
-    boss = priced.make_reseller("boss", telegram_id=900)
+    boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     member = priced.make_member(boss, "m1")
     reseller.grant_volume(boss, member, 10)
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
@@ -448,7 +452,7 @@ def test_no_grants_means_no_invoice_and_no_message(priced):
 
 
 def test_a_revoked_reseller_still_owes_what_they_handed_out(priced):
-    boss = priced.make_reseller("boss", telegram_id=900)
+    boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     member = priced.make_member(boss, "m1")
     reseller.grant_volume(boss, member, 10)
     run(reseller.revoke(boss))
@@ -457,7 +461,7 @@ def test_a_revoked_reseller_still_owes_what_they_handed_out(priced):
 
 
 def test_a_reseller_without_a_telegram_id_is_skipped_and_the_grants_wait(priced):
-    no_tg = priced.make_reseller("notg")
+    no_tg = priced.make_reseller("notg", billing="billed_later")
     member = priced.make_member(no_tg, "m1")
     reseller.grant_volume(no_tg, member, 10)
     bot = FakeBot()
@@ -470,7 +474,7 @@ def test_a_reseller_without_a_telegram_id_is_skipped_and_the_grants_wait(priced)
 
 
 def test_with_no_price_set_nothing_is_invoiced_and_the_grants_wait(rs):
-    boss = rs.make_reseller("boss", telegram_id=900)
+    boss = rs.make_reseller("boss", telegram_id=900, billing="billed_later")
     reseller.grant_volume(boss, rs.make_member(boss, "m1"), 10)
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
     assert _invoices() == []
@@ -478,7 +482,7 @@ def test_with_no_price_set_nothing_is_invoiced_and_the_grants_wait(rs):
 
 
 def test_an_observer_reseller_is_never_invoiced(priced):
-    boss = priced.make_reseller("boss", telegram_id=900)
+    boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     reseller.grant_volume(boss, priced.make_member(boss, "m1"), 10)
     db.mark_observer_admin("boss")
     assert db.is_observer_admin("boss")
@@ -523,7 +527,7 @@ def test_the_weekly_tick_bills_resellers_once_per_week(priced, monkeypatch):
 
         monkeypatch.setattr(weekly, name, noop)
     monkeypatch.setattr(weekly, "datetime", Clock)
-    boss = priced.make_reseller("boss", telegram_id=900)
+    boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     member = priced.make_member(boss, "m1")
     reseller.grant_volume(boss, member, 10)
     bot = FakeBot()
@@ -646,3 +650,19 @@ def test_deleting_a_member_or_a_reseller_cleans_the_reseller_tables(rs, db_sessi
     assert rs.one("SELECT hashed_password, suspended_reason FROM admins WHERE id = ?", (m2,)) == {
         "hashed_password": "h", "suspended_reason": None,
     }
+
+
+def test_metering_rechecks_membership_after_the_counter_snapshot(marz, monkeypatch):
+    from backend.bot import reseller_metering
+
+    boss = marz.make_reseller("boss", telegram_id=900)
+    FakeMarzban.counters = {"http://p1.test": {"boss": 0, "late": 900 * GB}}
+
+    async def concurrent_snapshot(admin_id):
+        marz.make_member(admin_id, "late")
+        return {}
+
+    monkeypatch.setattr(reseller_metering, "snapshot", concurrent_snapshot)
+    with pytest.raises(metering.MeteringError):
+        run(metering.enable(boss, by=1, now=NOW))
+    assert not metering.is_metered(boss)

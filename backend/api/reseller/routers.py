@@ -4,8 +4,8 @@ A reseller logs in as a normal sub-admin; `get_current_reseller` then looks
 them up in the reseller tables on every call (never in the JWT), so a revoked
 reseller is refused on the very next request with the token they already hold.
 
-Every member endpoint resolves its `{admin_id}` through
-`reseller.member_of(<the caller's reseller id>, admin_id)`. A member of another
+Management is scoped to the caller's subtree. Grants and appointments require
+direct membership. A member of another
 reseller, a plain sub-admin and an id that does not exist are all the same
 answer, 404: nothing the caller types can reach an admin that is not theirs.
 """
@@ -45,8 +45,14 @@ def get_current_reseller(current_admin: dict = Depends(get_current_admin)) -> di
     return row
 
 
+def get_top_level_reseller(me: dict = Depends(get_current_reseller)) -> dict:
+    if reseller.parent_of(me["admin_id"]) is not None:
+        raise HTTPException(status_code=403, detail="Only level-1 resellers have bot and invoice access")
+    return me
+
+
 def _fail(exc: ResellerError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content={"success": False, "message": exc.message})
+    return JSONResponse(status_code=exc.status_code, content=exc.payload())
 
 
 def _not_found(what: str = "Member") -> JSONResponse:
@@ -108,12 +114,23 @@ class CodeUpdateInput(_Strict):
     enabled: bool | None = None
 
 
+class PanelsInput(_Strict):
+    panels: list[str] = Field(min_length=1, max_length=100)
+
+
 # ------------------------------------------------------------------ profile
 
 
 @router.get("/me", description="The reseller's profile, settings, branding, panels and numbers")
 def read_me(me: dict = Depends(get_current_reseller)):
     rid = me["admin_id"]
+    level = reseller.level_of(rid)
+    above = reseller.parent_of(rid)
+    parent_brand = None
+    if above is not None:
+        parent = reseller.get(above) or {}
+        parent_brand = parent.get("brand_name") or parent.get("username")
+    billing, balance_bytes = reseller.billing_info(rid)
     return _ok("ok", {
         "reseller": {
             "admin_id": rid,
@@ -129,12 +146,21 @@ def read_me(me: dict = Depends(get_current_reseller)):
         "panels": reseller.allowed_panels(rid),
         "stats": reseller.stats(rid),
         "login_links": reseller.login_links(me["slug"]),
+        "level": level,
+        "can_appoint": level == 1,
+        "has_bot_features": level == 1,
+        "under_reseller": above is not None,
+        "parent_brand": parent_brand,
+        "billing": billing,
+        "balance_bytes": balance_bytes,
     })
 
 
 @router.put("/settings", description="Brand name, theme, occasion and the card/price settings")
 def update_settings(body: SettingsInput, me: dict = Depends(get_current_reseller)):
     patch = body.model_dump(exclude_unset=True)
+    if patch.keys() & {"price_per_gb", "card_number", "card_holder", "min_gb", "max_gb"}:
+        get_top_level_reseller(me)
     try:
         return _ok("Settings saved", {
             "settings": reseller.update_settings(me["admin_id"], patch),
@@ -168,9 +194,9 @@ def delete_logo(me: dict = Depends(get_current_reseller)):
 # ------------------------------------------------------------------ members
 
 
-@router.get("/members", description="The reseller's sub-admins")
+@router.get("/members", description="The reseller's sub-admins (the whole subtree, flat)")
 def list_members(me: dict = Depends(get_current_reseller)):
-    return _ok("ok", reseller.members(me["admin_id"]))
+    return _ok("ok", reseller.subtree_members(me["admin_id"]))
 
 
 @router.post("/members", description="Create a sub-admin on one of the assigned panels")
@@ -198,7 +224,7 @@ async def create_member(body: MemberCreateInput, me: dict = Depends(get_current_
     return JSONResponse(status_code=201, content=_json(_ok("Member created", member)))
 
 
-@router.post("/members/{admin_id}/grant", description="Give a member volume (billed to you weekly)")
+@router.post("/members/{admin_id}/grant", description="Give a direct member volume under your billing plan")
 async def grant_member(admin_id: int, body: GrantInput, me: dict = Depends(get_current_reseller)):
     try:
         result = await run_in_threadpool(reseller.grant_volume, me["admin_id"], admin_id, body.gb)
@@ -254,11 +280,36 @@ async def reset_password(admin_id: int, body: PasswordInput, me: dict = Depends(
     return _ok("Password changed")
 
 
+@router.post("/members/{admin_id}/promote", description="Make one of your direct members a reseller under you")
+def promote_member(admin_id: int, body: PanelsInput, me: dict = Depends(get_current_reseller)):
+    try:
+        reseller.appoint(me["admin_id"], admin_id, body.panels)
+    except ResellerError as exc:
+        return _fail(exc)
+    logger.info("reseller %s appointed member %s", me["username"], admin_id)
+    return _ok("Member promoted")
+
+
+@router.post("/members/{admin_id}/demote", description="End a direct sub-reseller; their members come to you")
+async def demote_member(admin_id: int, me: dict = Depends(get_current_reseller)):
+    try:
+        direct = reseller.member_of(me["admin_id"], admin_id)
+        if direct is None:
+            if reseller.in_subtree(me["admin_id"], admin_id):
+                raise ResellerError("forbidden", "Only your own direct admins can be demoted")
+            raise ResellerError("not_found", "No such member")
+        await reseller.demote(admin_id, by=me["admin_id"])
+    except ResellerError as exc:
+        return _fail(exc)
+    logger.info("reseller %s demoted sub-reseller %s", me["username"], admin_id)
+    return _ok("Reseller demoted")
+
+
 @router.get("/members/{admin_id}/users", description="A member's users (read only)")
 async def member_users(
     admin_id: int, db: Session = Depends(get_db), me: dict = Depends(get_current_reseller)
 ):
-    member = await run_in_threadpool(reseller.member_of, me["admin_id"], admin_id)
+    member = await run_in_threadpool(reseller.subtree_member, me["admin_id"], admin_id)
     if member is None:
         return _not_found()
     result = await get_all_users_from_panel(admin_username=member["username"], db=db)
@@ -274,12 +325,12 @@ async def member_users(
 
 
 @router.get("/codes", description="The reseller's discount codes")
-def list_codes(me: dict = Depends(get_current_reseller)):
+def list_codes(me: dict = Depends(get_top_level_reseller)):
     return _ok("ok", reseller.list_codes(me["admin_id"]))
 
 
 @router.post("/codes", description="Create a discount code")
-def create_code(body: CodeInput, me: dict = Depends(get_current_reseller)):
+def create_code(body: CodeInput, me: dict = Depends(get_top_level_reseller)):
     try:
         created = reseller.add_code(me["admin_id"], body.code, body.percent)
     except ResellerError as exc:
@@ -288,7 +339,7 @@ def create_code(body: CodeInput, me: dict = Depends(get_current_reseller)):
 
 
 @router.put("/codes/{code}", description="Change a code's percent or switch it on/off")
-def update_code(code: str, body: CodeUpdateInput, me: dict = Depends(get_current_reseller)):
+def update_code(code: str, body: CodeUpdateInput, me: dict = Depends(get_top_level_reseller)):
     try:
         return _ok("Code updated", reseller.update_code(
             me["admin_id"], code, percent=body.percent, enabled=body.enabled))
@@ -297,7 +348,7 @@ def update_code(code: str, body: CodeUpdateInput, me: dict = Depends(get_current
 
 
 @router.delete("/codes/{code}", description="Delete a discount code")
-def delete_code(code: str, me: dict = Depends(get_current_reseller)):
+def delete_code(code: str, me: dict = Depends(get_top_level_reseller)):
     try:
         reseller.delete_code(me["admin_id"], code)
     except ResellerError as exc:
@@ -309,7 +360,7 @@ def delete_code(code: str, me: dict = Depends(get_current_reseller)):
 
 
 @router.get("/invoices", description="The weekly invoices the superadmin sent you")
-def list_invoices(me: dict = Depends(get_current_reseller)):
+def list_invoices(me: dict = Depends(get_top_level_reseller)):
     return _ok("ok", reseller.invoices_for(me["telegram_id"]))
 
 
@@ -323,7 +374,7 @@ def list_bot_requests(me: dict = Depends(get_current_reseller)):
 
 @router.post(
     "/bot-requests/{request_id}/approve",
-    description="Pass a member's bot request on to the superadmin (who is told as for any request)",
+    description="Pass a member's bot request to the next reviewer",
 )
 async def approve_bot_request(
     request_id: int = Path(ge=1, le=2**62), me: dict = Depends(get_current_reseller)

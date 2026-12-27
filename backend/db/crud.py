@@ -195,9 +195,51 @@ def _log_sale(db: Session, admin_id: int | None, amount, kind: str) -> None:
     db.add(AdminTrafficLog(admin_id=admin_id, amount=amount, kind=kind))
 
 
+def _lock_and_refresh_traffic(db: Session, admin: Admins) -> int:
+    """Take SQLite's writer lock, then read the live balance in this session."""
+    connection = db.connection()
+    connection.exec_driver_sql(
+        "UPDATE admins SET traffic = COALESCE(traffic, 0) WHERE id = ?", (admin.id,)
+    )
+    db.refresh(admin, attribute_names=["traffic"])
+    return int(admin.traffic or 0)
+
+
 def remove_admin(db: Session, admin_id: int) -> bool:
     admin = db.query(Admins).filter(Admins.id == admin_id).first()
     if admin:
+        from backend.bot.consumption_ledger import BillingDeferred
+
+        # A sync CRUD deletion cannot perform the final Marzban read needed to
+        # settle metered usage or a metered reseller part. It also must not
+        # erase the identity behind an in-flight create or an unpaid grant.
+        checks = (
+            ("metered_accounts", "SELECT 1 FROM metered_accounts WHERE admin_id = :id AND enabled = 1"),
+            ("reseller_meter_parts", "SELECT 1 FROM reseller_meter_parts WHERE admin_id = :id OR reseller_id = :id"),
+            ("reseller_reservations", "SELECT 1 FROM reseller_reservations WHERE reseller_id = :id"),
+        )
+        for table, query in checks:
+            if _table_exists(db, table) and db.execute(text(query), {"id": admin_id}).first():
+                raise BillingDeferred("Settle metered usage or pending reseller creation before deleting this admin")
+        is_reseller = _table_exists(db, "resellers") and db.execute(
+            text("SELECT 1 FROM resellers WHERE admin_id = :id"), {"id": admin_id}
+        ).first()
+        if is_reseller:
+            if _table_exists(db, "reseller_grants") and db.execute(
+                text("SELECT 1 FROM reseller_grants WHERE reseller_id = :id AND invoice_id IS NULL LIMIT 1"),
+                {"id": admin_id},
+            ).first():
+                raise BillingDeferred("Invoice this reseller's pending grants before deleting the account")
+            if _table_exists(db, "invoices") and db.execute(
+                text("SELECT 1 FROM invoices WHERE admin_username = :username AND status = 'pending' LIMIT 1"),
+                {"username": admin.username},
+            ).first():
+                raise BillingDeferred("Settle this reseller's pending invoices before deleting the account")
+            if _table_exists(db, "debts") and db.execute(
+                text("SELECT 1 FROM debts WHERE username = :username AND amount > 0 LIMIT 1"),
+                {"username": admin.username},
+            ).first():
+                raise BillingDeferred("Settle this reseller's outstanding debt before deleting the account")
         from backend.bot.consumption import remove_closed_account
 
         remove_closed_account(db, admin_id)
@@ -217,13 +259,42 @@ def remove_admin(db: Session, admin_id: int) -> bool:
         # back to the superadmin; grants and invoices stay). Nothing happens
         # unless those tables hold a row for this id.
         if _table_exists(db, "reseller_members"):
-            if _table_exists(db, "admin_locks"):
-                # Members the departing reseller had locked would otherwise stay
-                # locked with no one left to lift it: give them their own hash back.
+            # A reseller who is themselves a member of another one (a nested
+            # reseller) hands their own members to the reseller above instead of
+            # dropping them back to the superadmin; a level-1 one, with no
+            # parent, keeps today's behaviour. Holds they placed move with the
+            # members, so nobody is ever left with a hold no one can lift.
+            parent_id = None
+            if _table_exists(db, "resellers"):
+                above = db.execute(text(
+                    "SELECT m.reseller_id AS parent_id FROM reseller_members m "
+                    "JOIN resellers r ON r.admin_id = m.reseller_id AND r.status = 'active' "
+                    "WHERE m.admin_id = :id"
+                ), {"id": admin_id}).mappings().first()
+                parent_id = above["parent_id"] if above else None
+            if parent_id is not None:
+                db.execute(text(
+                    "UPDATE reseller_members SET reseller_id = :parent WHERE reseller_id = :id"
+                ), {"id": admin_id, "parent": parent_id})
+                if _table_exists(db, "reseller_holds"):
+                    db.execute(text(
+                        "UPDATE reseller_holds SET by_reseller_id = :parent WHERE by_reseller_id = :id"
+                    ), {"id": admin_id, "parent": parent_id})
+                db.execute(text("DELETE FROM reseller_members WHERE admin_id = :id"), {"id": admin_id})
+            elif _table_exists(db, "admin_locks"):
+                # Legacy root locks were direct-member only. With hold records,
+                # also release descendants held by this root while preserving a
+                # nested reseller's own holds on their surviving subtree.
+                hold_scope = (
+                    " OR EXISTS (SELECT 1 FROM reseller_holds h WHERE h.admin_id = a.id "
+                    "AND h.kind = 'lock' AND h.by_reseller_id = :id)"
+                    if _table_exists(db, "reseller_holds") else ""
+                )
                 held = (
-                    "SELECT l.admin_username FROM admin_locks l WHERE l.reason = 'reseller' "
-                    "AND l.admin_username IN (SELECT a.username FROM admins a "
-                    "JOIN reseller_members m ON m.admin_id = a.id WHERE m.reseller_id = :id)"
+                    "SELECT a.username FROM admins a JOIN admin_locks l "
+                    "ON l.admin_username = a.username AND l.reason = 'reseller' "
+                    "WHERE (a.id IN (SELECT admin_id FROM reseller_members WHERE reseller_id = :id)"
+                    f"{hold_scope})"
                 )
                 db.execute(text(
                     "UPDATE admins SET suspended_reason = NULL, hashed_password = "
@@ -232,6 +303,26 @@ def remove_admin(db: Session, admin_id: int) -> bool:
                     f"WHERE username IN ({held})"
                 ), {"id": admin_id})
                 db.execute(text(f"DELETE FROM admin_locks WHERE admin_username IN ({held})"), {"id": admin_id})
+            if _table_exists(db, "bot_requests"):
+                columns = {row[1] for row in db.execute(text("PRAGMA table_info(bot_requests)")).all()}
+                if {"stage", "reseller_id"} <= columns:
+                    if parent_id is None:
+                        db.execute(text(
+                            "UPDATE bot_requests SET stage = 'superadmin', reseller_id = NULL "
+                            "WHERE stage = 'reseller' AND status = 'pending' AND reseller_id = :id"
+                        ), {"id": admin_id})
+                    else:
+                        db.execute(text(
+                            "UPDATE bot_requests SET reseller_id = :parent "
+                            "WHERE stage = 'reseller' AND status = 'pending' AND reseller_id = :id"
+                        ), {"id": admin_id, "parent": parent_id})
+            if _table_exists(db, "reseller_holds"):
+                # Rows about the departed admin itself go with it, and so do
+                # holds only they could have lifted (their own members have just
+                # left the tier); a re-parented member's hold moved up above.
+                db.execute(text("DELETE FROM reseller_holds WHERE admin_id = :id"), {"id": admin_id})
+                if parent_id is None:
+                    db.execute(text("DELETE FROM reseller_holds WHERE by_reseller_id = :id"), {"id": admin_id})
             db.execute(text("DELETE FROM reseller_members WHERE admin_id = :id OR reseller_id = :id"), {"id": admin_id})
             db.execute(text("DELETE FROM reseller_meter_parts WHERE admin_id = :id OR reseller_id = :id"), {"id": admin_id})
         if _table_exists(db, "resellers"):
@@ -249,10 +340,12 @@ def remove_admin(db: Session, admin_id: int) -> bool:
 
 
 def reduce_admin_traffic(db: Session, admin: Admins, used_traffic) -> None:
-    # The drop — not the amount asked for — is what the sales average runs on:
-    # this clamps at zero, so a charge bigger than the balance gave up less.
-    before = int(admin.traffic or 0)
-    admin.traffic = max(before - used_traffic, 0)
+    # Acquire SQLite's write lock before refreshing. A stale ORM object must not
+    # erase a concurrent reseller grant or debit, and the sale log must use the
+    # actual balance that gave up quota.
+    amount = max(int(used_traffic or 0), 0)
+    before = max(_lock_and_refresh_traffic(db, admin), 0)
+    admin.traffic = max(before - amount, 0)
     _log_sale(db, admin.id, before - admin.traffic, "charge")
     db.commit()
 
@@ -266,8 +359,8 @@ def reduce_admin_traffic_debt(db: Session, admin: Admins, amount: int) -> None:
     the panel stops selling configs that have not been paid for, and the
     size of the debt is what the invoice asks for.
     """
-    before = int(admin.traffic or 0)
-    admin.traffic = before - amount
+    amount = max(int(amount), 0)
+    admin.traffic = _lock_and_refresh_traffic(db, admin) - amount
     # Debt charges are sales too: a real user exists on the panel because of
     # them, and the analytics page's daily rate would understate the week
     # without them.
@@ -276,9 +369,9 @@ def reduce_admin_traffic_debt(db: Session, admin: Admins, amount: int) -> None:
 
 
 def increase_admin_traffic(db: Session, admin: Admins, added_traffic) -> None:
-    before = int(admin.traffic or 0)
-    admin.traffic = before + added_traffic
-    _log_sale(db, admin.id, -added_traffic, "refund")
+    amount = int(added_traffic)
+    admin.traffic = _lock_and_refresh_traffic(db, admin) + amount
+    _log_sale(db, admin.id, -amount, "refund")
     db.commit()
 
 

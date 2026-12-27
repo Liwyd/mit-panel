@@ -126,7 +126,9 @@ async def notify_reseller_of_request(
             return
     except Exception as exc:
         logger.warning("reseller %s could not be told of request #%s: %s", row["admin_id"], request_id, exc)
-        return
+        # Try the live runtime and then the main bot without its inline
+        # callbacks; the request is already in the queue, so losing this send
+        # must not leave the owner unaware.
     await reseller_runtime.notify(
         row["admin_id"], owner_id, body, reply_markup=markup,
         fallback_text=body + texts.RB_BOTREQ_VIA_PANEL, main=main,
@@ -134,12 +136,26 @@ async def notify_reseller_of_request(
 
 
 async def approve(reseller_id: int, request_id: int, *, main=None, via=None) -> bool:
-    """Pass the member's request to the superadmins. True only for the one call
-    that moved it, so a double tap (or the panel and the bot at once) tells the
-    superadmins once. `via` is the reseller's bot the decision was made in; the
+    """Pass the member's request up: to the reseller above when this one is
+    nested, otherwise to the superadmins. True only for the one call that
+    moved it, so a double tap (or the panel and the bot at once) tells the next
+    party once. `via` is the reseller's bot the decision was made in; the
     requester is told through it."""
     req = _own(reseller_id, request_id)
-    if req is None or not db.promote_bot_request(request_id, reseller_id):
+    if req is None:
+        return False
+    above = reseller.parent_of(reseller_id)
+    if above is not None:
+        if not db.promote_bot_request(request_id, reseller_id, above):
+            return False
+        parent = reseller.get_active(above)
+        telegram_id = int(req["telegram_id"])
+        name = display_name(telegram_id, req.get("username"))
+        if parent is not None:
+            await notify_reseller_of_request(parent, request_id, telegram_id, name, main=main)
+        await _tell_requester(reseller_id, telegram_id, texts.RB_BOTREQ_ESCALATED, main=main, via=via)
+        return True
+    if not db.promote_bot_request(request_id, reseller_id):
         return False
     telegram_id = int(req["telegram_id"])
     await notify_superadmins(telegram_id, html.escape(display_name(telegram_id, req.get("username"))), bot=main)

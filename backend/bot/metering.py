@@ -410,6 +410,18 @@ async def preview_enable(admin_id: int) -> dict:
     }
 
 
+def _check_meter_members(conn, admin_id: int, readings: dict[int, int]) -> None:
+    """Recheck the snapshot under the write lock after the network reads."""
+    from backend.bot import reseller_metering
+
+    if db._table_exists(conn, "reseller_reservations") and conn.execute(
+        "SELECT 1 FROM reseller_reservations WHERE reseller_id = ?", (admin_id,)
+    ).fetchone():
+        raise MeteringError("ساخت ادمین در حال انجام است. پس از پایان آن دوباره تلاش کنید.")
+    if readings.keys() != {r["admin_id"] for r in reseller_metering.member_rows(admin_id)}:
+        raise MeteringError("زیرمجموعهٔ نماینده تغییر کرد. دوباره تلاش کنید.")
+
+
 async def enable(admin_id: int, by: int | None, now: datetime | None = None) -> dict:
     from backend.bot import reseller_metering
 
@@ -420,6 +432,7 @@ async def enable(admin_id: int, by: int | None, now: datetime | None = None) -> 
     member_counters = await reseller_metering.snapshot(admin_id)
     with transaction() as conn:
         admin, _ = _check_can_enable(conn, admin_id)
+        _check_meter_members(conn, admin_id, member_counters)
         raw = info["counter_bytes"]
         conn.execute(
             """INSERT INTO metered_accounts
@@ -491,6 +504,7 @@ async def disable(admin_id: int, now: datetime | None = None) -> Settlement:
         if acct is None or not acct["enabled"]:
             raise MeteringError("این ادمین ویژه نیست")
         apply_reading(conn, admin_id, raw, now)
+        _check_meter_members(conn, admin_id, member_counters)
         # A reseller's members' last usage is part of the final invoice.
         reseller_metering.close_parts(conn, admin_id, member_counters, now)
         result = settle(conn, admin_id, FINAL_PREFIX + _iso(now), now, price,

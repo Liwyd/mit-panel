@@ -105,7 +105,12 @@ def _reseller_payload(ctx: dict | None) -> dict:
     """Keys added to a member's or a reseller's dashboard; nothing for anyone else."""
     if not ctx:
         return {}
-    return {"branding": ctx["branding"], **({"reseller": True} if ctx.get("reseller") else {})}
+    out = {"branding": ctx["branding"]}
+    if ctx.get("reseller"):
+        out["reseller"] = True
+    if ctx.get("under_reseller"):
+        out["under_reseller"] = True
+    return out
 
 
 @router.get("/", description="Get dashboard data")

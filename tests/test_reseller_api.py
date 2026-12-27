@@ -390,7 +390,9 @@ def test_a_member_gets_no_news_and_the_resellers_branding(dashboard, tier):
     body = dashboard.get("/r/boss/dashboard/", headers=auth("mine")).json()["data"]
     assert body["news"] == [] and "reseller" not in body
     assert body["branding"]["brand_name"] == "Acme" and body["branding"]["theme"] == "green"
-    assert set(body) - PLAIN_KEYS == {"branding"}
+    # `under_reseller` is how the frontend knows to hide the platform's own
+    # branding: a member of any level sits under a reseller.
+    assert set(body) - PLAIN_KEYS == {"branding", "under_reseller"}
 
 
 def test_a_reseller_is_marked_and_keeps_the_news(dashboard, tier):
