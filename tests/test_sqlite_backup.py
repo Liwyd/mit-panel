@@ -66,6 +66,33 @@ def test_legacy_named_backup_uses_consistent_snapshot(tmp_path):
         os.unlink(named_backup)
 
 
+def test_snapshot_preserves_implicit_rowids_schema_and_all_rows(tmp_path):
+    db_path = tmp_path / "rowids.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE implicit(value TEXT NOT NULL)")
+        conn.executemany("INSERT INTO implicit(rowid, value) VALUES (?, ?)", [(7, "a"), (91, "b")])
+        conn.execute("DELETE FROM implicit WHERE rowid=7")
+        conn.execute("CREATE TABLE keyed(key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID")
+        conn.execute("INSERT INTO keyed VALUES ('k', X'00FF')")
+        conn.execute("CREATE INDEX implicit_value_idx ON implicit(value)")
+        conn.execute("CREATE TRIGGER implicit_audit AFTER INSERT ON implicit BEGIN SELECT 1; END")
+    snapshot_path = backup.create_consistent_sqlite_backup(str(db_path))
+    try:
+        with sqlite3.connect(db_path) as source, sqlite3.connect(snapshot_path) as snapshot:
+            assert source.execute("SELECT rowid, value FROM implicit ORDER BY rowid").fetchall() == snapshot.execute(
+                "SELECT rowid, value FROM implicit ORDER BY rowid"
+            ).fetchall() == [(91, "b")]
+            assert source.execute("SELECT * FROM keyed").fetchall() == snapshot.execute(
+                "SELECT * FROM keyed"
+            ).fetchall() == [("k", b"\x00\xff")]
+            assert source.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall() == snapshot.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+            ).fetchall()
+            assert snapshot.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        os.unlink(snapshot_path)
+
+
 def test_superadmin_download_streams_snapshot_and_cleans_it(tmp_path, monkeypatch):
     from backend.api.superadmin import routers
 
@@ -146,28 +173,24 @@ def test_zip_integrity_and_download_cleanup(tmp_path, monkeypatch):
 
 
 def recovery_fixture(tmp_path, monkeypatch):
-    secret = tmp_path / "secret"
-    secret.write_text("test recovery passphrase")
     monkeypatch.setattr(telegram, "DB_PATH", str(tmp_path / "live.db"))
-    monkeypatch.setattr(telegram, "RECOVERY_PASSPHRASE", secret)
     return {"telegram_bot_token": "synthetic-token", "telegram_chat_id": "synthetic-chat"}
 
 
-def test_sender_requires_passphrase_and_does_not_upload_raw_db(tmp_path, monkeypatch):
+def test_sender_creates_plain_zip_and_does_not_upload_raw_db(tmp_path, monkeypatch):
     settings = recovery_fixture(tmp_path, monkeypatch)
-    telegram.RECOVERY_PASSPHRASE.unlink()
-
-    async def never_send(*_):
-        pytest.fail("unencrypted recovery backup must not be sent")
-
-    monkeypatch.setattr(telegram, "_send_archive", never_send)
+    monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(b"zip content"))
+    monkeypatch.setattr(telegram, "_deliver_archive", _successful_delivery)
     result = asyncio.run(telegram.send_backup_to_telegram(settings))
-    assert not result[0]
-    assert "passphrase" in result[1]
-    assert not (telegram._backup_dir() / "latest.gpg").exists()
+    assert result[0]
+    assert (telegram._backup_dir() / "latest.zip").read_bytes() == b"zip content"
 
 
-def test_sender_preserves_encrypted_fallback_on_upload_failure(tmp_path, monkeypatch):
+async def _successful_delivery(*_):
+    return True, "sent"
+
+
+def test_sender_preserves_plain_backup_on_upload_failure(tmp_path, monkeypatch):
     settings = recovery_fixture(tmp_path, monkeypatch)
     encrypted = b"verified encrypted example"
     monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(encrypted))
@@ -189,32 +212,56 @@ def test_sender_preserves_encrypted_fallback_on_upload_failure(tmp_path, monkeyp
     result = asyncio.run(telegram.send_backup_to_telegram(settings))
     assert not result[0]
     assert "saved on this server" in result[1]
-    assert (telegram._backup_dir() / "latest.gpg").read_bytes() == encrypted
+    assert (telegram._backup_dir() / "latest.zip").read_bytes() == encrypted
     assert telegram.backup_status()["last_created_at"]
     assert not telegram.backup_status().get("last_sent_at")
 
 
-def test_sender_refuses_oversized_archive_before_upload(tmp_path, monkeypatch):
+def test_sender_attempts_large_upload_and_sends_each_new_milestone(tmp_path, monkeypatch):
     settings = recovery_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(telegram, "UPLOAD_LIMIT", 8)
     monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(b"oversized"))
+    monkeypatch.setattr(telegram, "MILESTONE_BYTES", 3)
+    deliveries = []
 
-    class NeverSend:
-        def __init__(self, *args, **kwargs):
-            pytest.fail("oversized archive must not be uploaded")
+    async def deliver(*args):
+        deliveries.append("upload")
+        return True, "sent"
 
-    monkeypatch.setattr(telegram.httpx, "AsyncClient", NeverSend)
+    monkeypatch.setattr(telegram, "_deliver_archive", deliver)
     alerts = []
 
-    async def notify(*_):
-        alerts.append("oversized")
+    async def notify(_token, _chat_id, size_bytes=None):
+        alerts.append(size_bytes)
+        return True
 
     monkeypatch.setattr(telegram, "_notify_oversized", notify)
     result = asyncio.run(telegram.send_backup_to_telegram(settings))
-    assert not result[0]
-    assert "upload limit" in result[1]
-    asyncio.run(telegram.send_backup_to_telegram(settings))
-    assert alerts == ["oversized"]
+    assert result[0]
+    assert alerts == [3, 6, 9]
+    assert deliveries == ["upload"]
+    assert telegram.backup_status()["last_size_milestone_alerted"] == 9
+
+
+def test_large_upload_falls_back_to_bot_api_when_mtproto_fails(tmp_path, monkeypatch):
+    settings = recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(telegram, "UPLOAD_LIMIT", 1)
+    monkeypatch.setattr(telegram, "_create_archive", lambda output: output.write_bytes(b"large"))
+    calls = []
+
+    async def mtproto(*_):
+        calls.append("mtproto")
+        return False, "failed"
+
+    async def bot_api(*_):
+        calls.append("bot-api-multipart")
+        return True, "sent"
+
+    monkeypatch.setattr(telegram, "_send_archive_mtproto", mtproto)
+    monkeypatch.setattr(telegram, "_send_archive", bot_api)
+    result = asyncio.run(telegram.send_backup_to_telegram(settings))
+    assert result[0]
+    assert calls == ["mtproto", "bot-api-multipart"]
 
 
 def test_scheduler_keeps_retry_and_success_history_across_restart():

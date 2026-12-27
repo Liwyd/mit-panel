@@ -22,6 +22,7 @@ dependencies = [
     "python-multipart",
     "aiogram>=3.29,<4",
     "tzdata>=2025",
+    "telethon>=1.40,<2",
 ]
 
 # Test-only configuration.  Deliberately no `[dependency-groups]` entry: `uv run`

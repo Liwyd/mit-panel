@@ -16,10 +16,9 @@ def backup_due(settings: dict, status: dict, now: float) -> bool:
     if not (settings.get("telegram_bot_token") or "").strip() or not (settings.get("telegram_chat_id") or "").strip():
         return False
     interval = max(1, int(settings.get("backup_interval_hours") or 6)) * 3600
-    retry = max(RETRY_SECONDS, interval) if status.get("oversized") else RETRY_SECONDS
     return (
         now - (status.get("last_sent_at") or 0) >= interval
-        and now - (status.get("last_attempt_at") or 0) >= retry
+        and now - (status.get("last_attempt_at") or 0) >= RETRY_SECONDS
     )
 
 
