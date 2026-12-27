@@ -516,9 +516,9 @@ async def get_panel_inbounds(
         )
 
 
-@router.get("/backup", description="Download database backup")
+@router.get("/backup", description="Download a passwordless SQLite snapshot or ZIP database backup")
 async def download_backup(admin: dict = Depends(get_current_superadmin), format: str = "db"):
-    """Download a consistent SQLite snapshot, never the live database file."""
+    """Download a passwordless consistent SQLite snapshot, never the live database file."""
     db_path = SUPERADMIN_DB_PATH
     if not os.path.isfile(db_path):
         return JSONResponse(

@@ -320,7 +320,7 @@ export function SettingsPage() {
                     </CardHeader>
                     <CardContent>
                         <p className="text-sm text-muted-foreground mb-4">
-                            Download a backup of the current database.
+                            Download a passwordless ZIP backup of the current database. It contains panel secrets, so store the file securely. Import it with Install from backup on a fresh installation.
                         </p>
                         <Button
                             onClick={handleDownloadBackup}
@@ -343,7 +343,7 @@ export function SettingsPage() {
                     </CardHeader>
                     <CardContent>
                         <p className="text-sm text-muted-foreground mb-4">
-                            Import a recovery archive or database backup from the terminal installer before starting the panel.
+                            Use Install from backup in the terminal installer to import a database backup on a fresh installation.
                         </p>
                     </CardContent>
                 </Card>
@@ -552,7 +552,14 @@ export function SettingsPage() {
                         <div role="status" className="text-sm text-muted-foreground">
                             {backupStatus.last_sent_at
                                 ? `Last successful Telegram backup: ${new Date(backupStatus.last_sent_at * 1000).toLocaleString()}`
-                                : 'No successful encrypted Telegram backup recorded'}
+                                : 'No successful Telegram backup recorded'}
+                            {typeof backupStatus.size_bytes === 'number' && (
+                                <p>Latest archive size: {(backupStatus.size_bytes / 1_000_000).toFixed(1)} MB</p>
+                            )}
+                            {backupStatus.oversized && (
+                                <p>This archive exceeded the standard upload size and required the large-file upload method.</p>
+                            )}
+                            <p>Telegram ZIP backups are passwordless and contain panel secrets. Keep the backup and Telegram chat private.</p>
                             {backupStatus.message && <p>{backupStatus.message}</p>}
                         </div>
                         <Button

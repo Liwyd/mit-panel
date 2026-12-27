@@ -475,6 +475,9 @@ export interface BackupStatus {
     last_attempt_at?: number
     last_created_at?: number
     last_sent_at?: number
+    size_bytes?: number
+    oversized?: boolean
+    last_size_milestone_alerted?: number | null
     message?: string
     success?: boolean
 }
