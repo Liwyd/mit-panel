@@ -42,13 +42,23 @@ export function MyPanelPage() {
     )
     const setBranding = useCallback((branding: Branding) => setMe((prev) => (prev ? { ...prev, branding } : prev)), [])
 
+    // Level 1 only; an older server says nothing and every reseller is level 1.
+    const botFeatures = me?.has_bot_features !== false
+    const nested = me !== null && !botFeatures
+
     return (
         <PageLayout>
             <div dir="rtl" lang="fa" className="profit-page mx-auto w-full max-w-[1400px] space-y-5 p-4 md:space-y-6 md:p-6">
                 <div>
                     <h1 className="text-2xl font-black tracking-normal md:text-3xl">مدیریت پنلم</h1>
                     <p className="pf-body text-muted-foreground">
-                        برند، رنگ، ورود، شارژ از ربات، مناسبت و تخفیف‌های ادمین‌هایتان؛ و فاکتورهای هفتگی شما.
+                        {me === null
+                            ? 'تنظیمات پنل شما.'
+                            : nested
+                              ? 'برند، رنگ، لینک ورود و مناسبت‌های پنل ادمین‌هایتان.'
+                              : me.billing === 'prepaid'
+                                ? 'برند، رنگ، ورود، شارژ از ربات، مناسبت و تخفیف‌های ادمین‌هایتان؛ و فاکتورهای شما.'
+                                : 'برند، رنگ، ورود، شارژ از ربات، مناسبت و تخفیف‌های ادمین‌هایتان؛ و فاکتورهای هفتگی شما.'}
                     </p>
                 </div>
 
@@ -72,6 +82,7 @@ export function MyPanelPage() {
                             <BrandSection
                                 brandName={me.settings.brand_name}
                                 branding={me.branding}
+                                replaces={nested ? me.parent_brand || 'نماینده‌ی بالاتر' : 'MIT'}
                                 onSaved={setSettings}
                                 onBranding={setBranding}
                             />
@@ -81,12 +92,17 @@ export function MyPanelPage() {
                         <LoginLinkSection slug={me.reseller.slug} otherLinks={me.login_links} />
 
                         <div className="grid items-start gap-5 md:gap-6 lg:grid-cols-2">
-                            <BotSettingsSection settings={me.settings} bot={me.bot} onSaved={setSettings} />
-                            <OccasionSection settings={me.settings} onSaved={setSettings} onBranding={setBranding} />
+                            {botFeatures && <BotSettingsSection settings={me.settings} bot={me.bot} onSaved={setSettings} />}
+                            <OccasionSection
+                                settings={me.settings}
+                                parentBrand={nested ? me.parent_brand || 'نماینده‌ی بالاتر' : null}
+                                onSaved={setSettings}
+                                onBranding={setBranding}
+                            />
                         </div>
 
-                        <CodesSection />
-                        <InvoicesSection />
+                        {botFeatures && <CodesSection />}
+                        {botFeatures && <InvoicesSection billing={me.billing} />}
                     </>
                 )}
             </div>

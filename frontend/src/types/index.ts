@@ -388,6 +388,8 @@ export interface DashboardData {
     branding?: Branding
     /** The signed-in sub-admin is an active reseller. */
     reseller?: boolean
+    /** The signed-in sub-admin is under a reseller (a member or a nested reseller); absent otherwise. */
+    under_reseller?: boolean
     remaining_traffic?: number
     initial_traffic?: number
     expiry_time?: string
@@ -985,7 +987,19 @@ export interface ResellerMember {
     last_activity: string | null
     /** Users MIT Panel has accounted to the member. */
     users_count: number
+    // The multi-level fields; absent from an older server's answer.
+    parent_id?: number
+    parent_username?: string
+    /** 1 = the caller's own direct member. */
+    depth?: number
+    direct?: boolean
+    is_reseller?: boolean
+    /** A reseller above the caller locked or disabled it; only they can undo that. */
+    held_by_upper?: boolean
 }
+
+/** How handed-out volume is paid for (see GET /reseller/me). */
+export type ResellerBilling = 'metered' | 'prepaid' | 'billed_later'
 
 export interface ResellerSettings {
     brand_name: string
@@ -1027,6 +1041,16 @@ export interface ResellerMe {
     panels: string[]
     stats: ResellerStats
     login_links: string[]
+    // The multi-level fields; absent from an older server's answer.
+    level?: number
+    can_appoint?: boolean
+    /** Level 1 only: own bot, its payment settings, codes and invoices. */
+    has_bot_features?: boolean
+    under_reseller?: boolean
+    parent_brand?: string | null
+    billing?: ResellerBilling
+    /** Volume the reseller can still hand out; null unless prepaid. */
+    balance_bytes?: number | null
 }
 
 export interface ResellerCode {
@@ -1087,4 +1111,10 @@ export interface ResellerSummary {
     members: ResellerMember[]
     stats: ResellerStats
     login_links: string[]
+    // The multi-level fields; absent from an older server's answer.
+    level?: number
+    parent_id?: number | null
+    parent_username?: string | null
+    subtree_admins?: number
+    subtree_granted_gb?: number
 }

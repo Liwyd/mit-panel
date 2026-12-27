@@ -11,17 +11,20 @@ import { faDateTime } from './format'
 import { Chip, failure } from './parts'
 
 /**
- * One switch: do the main panel's occasions (themes and discounts such as
- * Christmas, Yalda or Black Friday) apply to this reseller's panel and bot too.
+ * One switch: do inherited Black Friday and financial offers apply to this
+ * reseller's panel and bot too. Christmas remains a global cosmetic setting.
  * When they do, members see exactly what the main panel shows, and nothing of
  * it otherwise. The reseller sets no dates of their own any more.
  */
 export function OccasionSection({
     settings,
+    parentBrand,
     onSaved,
     onBranding,
 }: {
     settings: ResellerSettings
+    /** Set for a nested reseller, who follows the reseller above and has no bot. */
+    parentBrand: string | null
     onSaved: (settings: ResellerSettings) => void
     onBranding: (branding: Branding) => void
 }) {
@@ -59,7 +62,11 @@ export function OccasionSection({
                     checked={enabled}
                     onChange={setEnabled}
                     label="آیا می‌خواهید مناسبت‌های تخفیفی روی پنل شما هم اعمال شود؟"
-                    hint="تم‌ها و تخفیف‌های مناسبتی مثل کریسمس، شب یلدا یا بلک فرایدی، اگر در پنل اصلی MIT VPN فعال باشند، برای پنل و ربات شما هم اعمال می‌شوند."
+                    hint={
+                        parentBrand
+                            ? `بلک‌فرایدی و تخفیف‌های مالی مناسبتی، اگر برای ${parentBrand} فعال باشند، برای پنل شما هم اعمال می‌شوند.`
+                            : 'بلک‌فرایدی و تخفیف‌های مالی مناسبتی، اگر در پنل اصلی MIT VPN فعال باشند، برای پنل و ربات شما هم اعمال می‌شوند.'
+                    }
                 />
                 <Button onClick={save} disabled={!dirty || saving}>
                     {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}

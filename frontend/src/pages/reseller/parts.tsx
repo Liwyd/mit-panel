@@ -15,7 +15,7 @@ import {
 import { cn } from '@/lib/utils'
 import { getUsername } from '@/lib/auth'
 import { applyResellerMe } from '@/lib/brand'
-import { copyText } from './format'
+import { copyText, gbOf } from './format'
 
 /** The message to show for a failed call. A server that no longer knows the caller as a reseller sends the store a "not a reseller", which the route guard turns into a redirect. */
 export function failure(err: unknown, fallback: string): string {
@@ -24,6 +24,52 @@ export function failure(err: unknown, fallback: string): string {
         applyResellerMe(getUsername() ?? '', null)
     }
     return e?.message || fallback
+}
+
+/** `failure`, saying how much is missing when the balance to hand out is too small. */
+export function volumeFailure(err: unknown, fallback: string): { message: string; insufficient: boolean } {
+    const data = (err as { response?: { data?: { code?: string; missing_bytes?: number } } })?.response?.data
+    if (data?.code !== 'insufficient') return { message: failure(err, fallback), insufficient: false }
+    // Rounded up, so a few missing bytes never read as «۰ گیگ».
+    const step = 1024 ** 3 / 100
+    const missing = data.missing_bytes && data.missing_bytes > 0 ? Math.ceil(data.missing_bytes / step) * step : 0
+    return {
+        message: `حجم قابل واگذاری شما کافی نیست${missing ? `؛ ${gbOf(missing)} گیگ کم دارید` : ''}.`,
+        insufficient: true,
+    }
+}
+
+/** Which panels a new (or edited) reseller may create admins on. */
+export function PanelChoice({
+    panels,
+    value,
+    onChange,
+}: {
+    panels: string[]
+    value: string[]
+    onChange: (panels: string[]) => void
+}) {
+    return (
+        <fieldset className="space-y-2">
+            <legend className="mb-2 text-sm font-bold">پنل‌های مجاز برای ساخت ادمین</legend>
+            {panels.length === 0 && <p className="text-sm text-muted-foreground">پنلی برای انتخاب وجود ندارد.</p>}
+            <div className="max-h-48 space-y-1.5 overflow-y-auto">
+                {panels.map((name) => (
+                    <label key={name} className="flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-sm">
+                        <input
+                            type="checkbox"
+                            className="h-4 w-4 shrink-0 accent-primary"
+                            checked={value.includes(name)}
+                            onChange={(e) => onChange(e.target.checked ? [...value, name] : value.filter((v) => v !== name))}
+                        />
+                        <span dir="auto" className="min-w-0 truncate">
+                            {name}
+                        </span>
+                    </label>
+                ))}
+            </div>
+        </fieldset>
+    )
 }
 
 const TONES = {

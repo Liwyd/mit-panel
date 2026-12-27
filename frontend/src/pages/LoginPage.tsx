@@ -197,7 +197,7 @@ export function LoginPage() {
             // A reseller's own look is known the moment they are in, so the
             // panel never shows MIT's colours while its first page loads.
             if (response.branding && decoded?.sub) {
-                applyDashboardBrand(decoded.sub, { branding: response.branding, reseller: true })
+                applyDashboardBrand(decoded.sub, { branding: response.branding, reseller: true }, true)
             }
             if (decoded?.role) {
                 navigate('/', { replace: true })

@@ -2,14 +2,12 @@ import { Lock, LifeBuoy } from 'lucide-react'
 import { buttonVariants } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { useBrand } from '@/lib/brand'
-import { PATH_SLUG } from '@/lib/base'
 
 const SUPPORT_URL = 'https://t.me/MITsupports'
 
 // What an admin without a bot sees: the section, blurred, behind a notice.
 export function LockedBots() {
-    const { reseller, member } = useBrand()
-    const underReseller = member || (PATH_SLUG !== null && !reseller)
+    const { underReseller } = useBrand()
     return (
         <div className="relative min-h-[560px] overflow-hidden rounded-2xl border border-border">
             {/* a blurred, inert picture of the section */}

@@ -10,11 +10,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { formatExpiryWithDays } from '@/lib/utils'
 import { lastOnlineInfo } from '@/lib/users'
-import type { ClientsOutput, ResellerMember } from '@/types'
+import type { ClientsOutput, ResellerBilling, ResellerMember } from '@/types'
 import { fa, parseNumber } from '../profit/format'
 import { Num } from '../profit/parts'
 import { copyText, faDate, gbOf, generatePassword } from './format'
-import { Chip, CopyRow, failure } from './parts'
+import { Chip, CopyRow, failure, PanelChoice, volumeFailure } from './parts'
+import { isDirect } from './tree'
 
 const HEADER = 'pe-8 text-start sm:text-start'
 const USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,49}$/
@@ -119,6 +120,16 @@ function PasswordField({ id, value, onChange }: { id: string; value: string; onC
     )
 }
 
+/** What a prepaid reseller still has to hand out; nothing for the others. */
+function Balance({ bytes }: { bytes: number | null }) {
+    if (bytes === null) return null
+    return (
+        <p className="pf-body rounded-lg bg-muted px-3 py-2">
+            حجم قابل واگذاری: <b><Num>{gbOf(bytes)}</Num> گیگ</b>
+        </p>
+    )
+}
+
 // ------------------------------------------------------------------ create
 
 export function CreateMemberDialog({
@@ -126,19 +137,32 @@ export function CreateMemberDialog({
     onOpenChange,
     panels,
     slug,
+    balance,
+    billing,
     onCreated,
 }: {
     open: boolean
     onOpenChange: (open: boolean) => void
     panels: string[]
     slug: string
+    balance: number | null
+    billing?: ResellerBilling
     onCreated: () => void
 }) {
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
             <DialogContent dir="rtl" lang="fa" className="profit-page max-w-md">
                 {/* Remounted on every open so a closed form never keeps old input. */}
-                {open && <CreateForm panels={panels} slug={slug} onClose={() => onOpenChange(false)} onCreated={onCreated} />}
+                {open && (
+                    <CreateForm
+                        panels={panels}
+                        slug={slug}
+                        balance={balance}
+                        billing={billing}
+                        onClose={() => onOpenChange(false)}
+                        onCreated={onCreated}
+                    />
+                )}
             </DialogContent>
         </Dialog>
     )
@@ -147,11 +171,15 @@ export function CreateMemberDialog({
 function CreateForm({
     panels,
     slug,
+    balance,
+    billing,
     onClose,
     onCreated,
 }: {
     panels: string[]
     slug: string
+    balance: number | null
+    billing?: ResellerBilling
     onClose: () => void
     onCreated: () => void
 }) {
@@ -194,7 +222,10 @@ function CreateForm({
             setCreated({ username: name, password, panel })
             onCreated()
         } catch (err) {
-            toast.error(failure(err, 'ساخت ادمین انجام نشد'))
+            const { message, insufficient } = volumeFailure(err, 'ساخت ادمین انجام نشد')
+            toast.error(message)
+            // Show what is really left.
+            if (insufficient) onCreated()
         } finally {
             setSaving(false)
         }
@@ -219,10 +250,16 @@ function CreateForm({
             <DialogHeader className={HEADER}>
                 <DialogTitle className="tracking-normal">ساخت ادمین جدید</DialogTitle>
                 <DialogDescription className="pf-body">
-                    ادمین روی پنلی که به شما اختصاص داده‌اند ساخته می‌شود و حجم اولیه‌اش به حساب شما ثبت می‌شود.
+                    ادمین روی پنلی که به شما اختصاص داده‌اند ساخته می‌شود
+                    {billing === 'prepaid'
+                        ? ' و حجم اولیه‌اش از حجم قابل واگذاری شما کم می‌شود.'
+                        : billing === 'metered'
+                          ? '؛ هزینه‌ی شما بر اساس مصرف واقعی حساب می‌شود.'
+                          : ' و حجم اولیه‌اش به حساب شما ثبت می‌شود.'}
                 </DialogDescription>
             </DialogHeader>
             <div className="space-y-4">
+                <Balance bytes={balance} />
                 <FieldBox id="rs-new-username" label="نام کاربری">
                     <Input
                         id="rs-new-username"
@@ -293,17 +330,30 @@ function CreateForm({
 
 export function GrantDialog({
     member,
+    balance,
+    billing,
     onClose,
     onDone,
 }: {
     member: ResellerMember | null
+    balance: number | null
+    billing?: ResellerBilling
     onClose: () => void
     onDone: () => void
 }) {
     return (
         <Dialog open={member !== null} onOpenChange={(open) => !open && onClose()}>
             <DialogContent dir="rtl" lang="fa" className="profit-page max-w-sm">
-                {member && <GrantForm key={member.admin_id} member={member} onClose={onClose} onDone={onDone} />}
+                {member && (
+                    <GrantForm
+                        key={member.admin_id}
+                        member={member}
+                        balance={balance}
+                        billing={billing}
+                        onClose={onClose}
+                        onDone={onDone}
+                    />
+                )}
             </DialogContent>
         </Dialog>
     )
@@ -311,7 +361,19 @@ export function GrantDialog({
 
 const QUICK_GB = [10, 50, 100, 500]
 
-function GrantForm({ member, onClose, onDone }: { member: ResellerMember; onClose: () => void; onDone: () => void }) {
+function GrantForm({
+    member,
+    balance,
+    billing,
+    onClose,
+    onDone,
+}: {
+    member: ResellerMember
+    balance: number | null
+    billing?: ResellerBilling
+    onClose: () => void
+    onDone: () => void
+}) {
     const [gb, setGb] = useState('')
     const [saving, setSaving] = useState(false)
 
@@ -328,7 +390,9 @@ function GrantForm({ member, onClose, onDone }: { member: ResellerMember; onClos
             onDone()
             onClose()
         } catch (err) {
-            toast.error(failure(err, 'افزودن حجم انجام نشد'))
+            const { message, insufficient } = volumeFailure(err, 'افزودن حجم انجام نشد')
+            toast.error(message)
+            if (insufficient) onDone()
         } finally {
             setSaving(false)
         }
@@ -344,6 +408,7 @@ function GrantForm({ member, onClose, onDone }: { member: ResellerMember; onClos
                 </DialogDescription>
             </DialogHeader>
             <div className="space-y-3">
+                <Balance bytes={balance} />
                 <FieldBox id="rs-grant-gb" label="حجم (گیگ)">
                     <Input
                         id="rs-grant-gb"
@@ -369,13 +434,102 @@ function GrantForm({ member, onClose, onDone }: { member: ResellerMember; onClos
                     ))}
                 </div>
                 <p className="pf-caption text-muted-foreground">
-                    این حجم همین حالا اضافه می‌شود و در صورتحساب هفتگی به حساب شما نوشته می‌شود.
+                    این حجم همین حالا اضافه می‌شود
+                    {billing === 'prepaid'
+                        ? ' و از حجم قابل واگذاری شما کم می‌شود.'
+                        : billing === 'metered'
+                          ? '؛ صورتحساب شما هفتگی و بر اساس مصرف واقعی است.'
+                          : billing === 'billed_later'
+                            ? ' و در صورتحساب هفتگی به حساب شما نوشته می‌شود.'
+                            : '.'}
                 </p>
             </div>
             <Buttons>
                 <Button onClick={submit} disabled={saving}>
                     {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
                     افزودن حجم
+                </Button>
+                <Button variant="outline" onClick={onClose} disabled={saving}>
+                    انصراف
+                </Button>
+            </Buttons>
+        </>
+    )
+}
+
+// ------------------------------------------------------------------ promote
+
+export function PromoteDialog({
+    member,
+    panels,
+    onClose,
+    onDone,
+}: {
+    member: ResellerMember | null
+    panels: string[]
+    onClose: () => void
+    onDone: () => void
+}) {
+    return (
+        <Dialog open={member !== null} onOpenChange={(open) => !open && onClose()}>
+            <DialogContent dir="rtl" lang="fa" className="profit-page max-h-[90vh] max-w-md overflow-y-auto">
+                {member && <PromoteForm key={member.admin_id} member={member} panels={panels} onClose={onClose} onDone={onDone} />}
+            </DialogContent>
+        </Dialog>
+    )
+}
+
+function PromoteForm({
+    member,
+    panels,
+    onClose,
+    onDone,
+}: {
+    member: ResellerMember
+    panels: string[]
+    onClose: () => void
+    onDone: () => void
+}) {
+    const [chosen, setChosen] = useState<string[]>(() => (panels.includes(member.panel) ? [member.panel] : []))
+    const [saving, setSaving] = useState(false)
+
+    const submit = async () => {
+        if (!chosen.length) {
+            toast.error('دست‌کم یک پنل را انتخاب کنید')
+            return
+        }
+        try {
+            setSaving(true)
+            await resellerAPI.promoteMember(member.admin_id, chosen)
+            toast.success(`${member.username} نماینده شد`)
+            onDone()
+            onClose()
+        } catch (err) {
+            toast.error(failure(err, 'تبدیل به نماینده انجام نشد'))
+        } finally {
+            setSaving(false)
+        }
+    }
+
+    return (
+        <>
+            <DialogHeader className={HEADER}>
+                <DialogTitle className="tracking-normal">تبدیل به نماینده</DialogTitle>
+                <DialogDescription className="pf-body">
+                    <bdi dir="ltr" className="font-mono">{member.username}</bdi> نماینده می‌شود:
+                </DialogDescription>
+            </DialogHeader>
+            <ul className="pf-body list-disc space-y-1 ps-5 text-muted-foreground">
+                <li>می‌تواند ادمین بسازد و از حجم خودش به آن‌ها بدهد.</li>
+                <li>برند، رنگ و لینک ورود خودش را خواهد داشت. ربات اختصاصی نمی‌گیرد.</li>
+                <li>همچنان زیرمجموعه‌ی شماست؛ او و ادمین‌هایش را می‌بینید و کنترل می‌کنید.</li>
+                <li>حجم، کاربران و تاریخ انقضایش تغییری نمی‌کند.</li>
+            </ul>
+            <PanelChoice panels={panels} value={chosen} onChange={setChosen} />
+            <Buttons>
+                <Button onClick={submit} disabled={saving || !chosen.length}>
+                    {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
+                    تبدیل به نماینده
                 </Button>
                 <Button variant="outline" onClick={onClose} disabled={saving}>
                     انصراف
@@ -451,9 +605,16 @@ function PasswordForm({ member, slug, onClose }: { member: ResellerMember; slug:
                     رمز تازه‌ای برای <bdi dir="ltr" className="font-mono">{member.username}</bdi> بگذارید یا بسازید. رمز قبلی از کار می‌افتد.
                 </DialogDescription>
             </DialogHeader>
+            {!isDirect(member) && (
+                <p className="pf-caption text-muted-foreground">
+                    این ادمین از لینک پنل نماینده‌ی خودش وارد می‌شود، نه لینک شما.
+                </p>
+            )}
             {blocked && (
                 <p className="pf-body rounded-lg bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-400">
-                    این ادمین قفل است. پیش از تغییر رمز، قفل را باز کنید.
+                    {member.held_by_upper
+                        ? 'این ادمین را نماینده‌ی بالاتر قفل کرده است؛ تا باز شدن قفل نمی‌توان رمز را تغییر داد.'
+                        : 'این ادمین قفل است. پیش از تغییر رمز، قفل را باز کنید.'}
                 </p>
             )}
             <FieldBox id="rs-pw" label="رمز جدید">

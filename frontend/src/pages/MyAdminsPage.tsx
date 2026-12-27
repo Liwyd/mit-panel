@@ -12,10 +12,11 @@ import { Num, Quiet, SectionCard, SkeletonCard } from './profit/parts'
 import { gbOf } from './reseller/format'
 import { ConfirmDialog, failure } from './reseller/parts'
 import { BotRequestsSection } from './reseller/BotRequestsSection'
-import { CreateMemberDialog, GrantDialog, MemberUsersDialog, PasswordDialog } from './reseller/MemberDialogs'
+import { CreateMemberDialog, GrantDialog, MemberUsersDialog, PasswordDialog, PromoteDialog } from './reseller/MemberDialogs'
 import { MemberCards, MemberTable, type MemberActions } from './reseller/MemberList'
+import { isDirect, matchesMember, memberRows } from './reseller/tree'
 
-type Pending = { kind: 'lock' | 'disable'; member: ResellerMember }
+type Pending = { kind: 'lock' | 'disable' | 'demote'; member: ResellerMember }
 
 function Tile({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
     return (
@@ -38,6 +39,8 @@ export function MyAdminsPage() {
     const [viewing, setViewing] = useState<ResellerMember | null>(null)
     const [pending, setPending] = useState<Pending | null>(null)
     const [busyId, setBusyId] = useState<number | null>(null)
+    const [promoting, setPromoting] = useState<ResellerMember | null>(null)
+    const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set())
 
     // The profile (panels, link, totals) and the member list arrive together.
     const load = useCallback(async () => {
@@ -72,6 +75,27 @@ export function MyAdminsPage() {
         [load]
     )
 
+    const demote = useCallback(
+        async (member: ResellerMember) => {
+            setBusyId(member.admin_id)
+            try {
+                await resellerAPI.demoteMember(member.admin_id)
+                toast.success(`نمایندگی ${member.username} لغو شد`)
+                await load()
+            } catch (err) {
+                toast.error(failure(err, 'لغو نمایندگی انجام نشد'))
+            } finally {
+                setBusyId(null)
+                setPending(null)
+            }
+        },
+        [load]
+    )
+
+    const canAppoint = me?.can_appoint === true
+    // null for everyone but a prepaid reseller (and against an older server).
+    const balance = me?.billing === 'prepaid' && typeof me.balance_bytes === 'number' ? me.balance_bytes : null
+
     const actions: MemberActions = {
         busyId,
         onGrant: setGranting,
@@ -80,15 +104,20 @@ export function MyAdminsPage() {
         onToggleLock: (m) => (m.locked ? runAction(m, 'unlock', `قفل ${m.username} باز شد`) : setPending({ kind: 'lock', member: m })),
         onToggleActive: (m) =>
             m.is_active ? setPending({ kind: 'disable', member: m }) : runAction(m, 'enable', `${m.username} فعال شد`),
+        canAppoint,
+        onPromote: setPromoting,
+        onDemote: (m) => setPending({ kind: 'demote', member: m }),
+        onToggleRow: (id) =>
+            setCollapsed((prev) => {
+                const next = new Set(prev)
+                if (!next.delete(id)) next.add(id)
+                return next
+            }),
     }
 
-    const shown = useMemo(() => {
-        const q = query.trim().toLowerCase()
-        if (!q || !members) return members ?? []
-        return members.filter((m) =>
-            [m.username, m.panel, m.telegram_id?.toString()].some((field) => field?.toLowerCase().includes(q))
-        )
-    }, [members, query])
+    const q = query.trim().toLowerCase()
+    const rows = useMemo(() => memberRows(members ?? [], collapsed, q), [members, collapsed, q])
+    const found = q ? (members ?? []).filter((m) => matchesMember(m, q)).length : 0
 
     const stats = me?.stats
 
@@ -131,10 +160,29 @@ export function MyAdminsPage() {
                                     <Num>{gbOf(stats.members_remaining_bytes)}</Num>{' '}
                                     <span className="text-sm font-normal text-muted-foreground">گیگ</span>
                                 </Tile>
-                                <Tile label="در انتظار صورتحساب هفتگی" hint="حجمی که داده‌اید و هنوز فاکتور نشده">
-                                    <Num>{gbOf(stats.uninvoiced_grant_bytes)}</Num>{' '}
-                                    <span className="text-sm font-normal text-muted-foreground">گیگ</span>
-                                </Tile>
+                                {balance !== null ? (
+                                    <Tile
+                                        label="حجم قابل واگذاری"
+                                        hint={
+                                            // Handed out under the old rule: still invoiced once.
+                                            stats.uninvoiced_grant_bytes > 0
+                                                ? `${gbOf(stats.uninvoiced_grant_bytes)} گیگِ قبلی در فاکتور هفتگی بعدی می‌آید`
+                                                : 'آنچه می‌دهید از همین کم می‌شود'
+                                        }
+                                    >
+                                        <Num>{gbOf(balance)}</Num>{' '}
+                                        <span className="text-sm font-normal text-muted-foreground">گیگ</span>
+                                    </Tile>
+                                ) : me?.billing === 'metered' && !stats.uninvoiced_grant_bytes ? (
+                                    <Tile label="صورتحساب" hint="هزینه بر اساس مصرف واقعی همه‌ی زیرمجموعه حساب می‌شود">
+                                        مصرفی
+                                    </Tile>
+                                ) : (
+                                    <Tile label="در انتظار صورتحساب هفتگی" hint="حجمی که داده‌اید و هنوز فاکتور نشده">
+                                        <Num>{gbOf(stats.uninvoiced_grant_bytes)}</Num>{' '}
+                                        <span className="text-sm font-normal text-muted-foreground">گیگ</span>
+                                    </Tile>
+                                )}
                             </div>
                         ) : (
                             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -144,7 +192,7 @@ export function MyAdminsPage() {
                             </div>
                         )}
 
-                        <BotRequestsSection />
+                        <BotRequestsSection nested={me?.has_bot_features === false} />
 
                         <SectionCard
                             title="ادمین‌ها"
@@ -152,7 +200,7 @@ export function MyAdminsPage() {
                                 members === null
                                     ? undefined
                                     : query
-                                      ? `${fa(shown.length)} از ${fa(members.length)} ادمین`
+                                      ? `${fa(found)} از ${fa(members.length)} ادمین`
                                       : `${fa(members.length)} ادمین`
                             }
                             action={
@@ -179,12 +227,12 @@ export function MyAdminsPage() {
                                         ساخت اولین ادمین
                                     </Button>
                                 </div>
-                            ) : shown.length === 0 ? (
+                            ) : rows.length === 0 ? (
                                 <Quiet>ادمینی با این مشخصات پیدا نشد.</Quiet>
                             ) : (
                                 <>
-                                    <MemberCards members={shown} actions={actions} />
-                                    <MemberTable members={shown} actions={actions} />
+                                    <MemberCards rows={rows} actions={actions} />
+                                    <MemberTable rows={rows} actions={actions} />
                                 </>
                             )}
                         </SectionCard>
@@ -197,18 +245,42 @@ export function MyAdminsPage() {
                 onOpenChange={setCreating}
                 panels={me?.panels ?? []}
                 slug={me?.reseller.slug ?? ''}
+                balance={balance}
+                billing={me?.billing}
                 onCreated={load}
             />
-            <GrantDialog member={granting} onClose={() => setGranting(null)} onDone={load} />
-            <PasswordDialog member={resetting} slug={me?.reseller.slug ?? ''} onClose={() => setResetting(null)} />
+            <GrantDialog
+                member={granting}
+                balance={balance}
+                billing={me?.billing}
+                onClose={() => setGranting(null)}
+                onDone={load}
+            />
+            <PasswordDialog
+                member={resetting}
+                // A deeper admin cannot sign in through this reseller's link.
+                slug={resetting && !isDirect(resetting) ? '' : (me?.reseller.slug ?? '')}
+                onClose={() => setResetting(null)}
+            />
+            <PromoteDialog member={promoting} panels={me?.panels ?? []} onClose={() => setPromoting(null)} onDone={load} />
             <MemberUsersDialog member={viewing} onClose={() => setViewing(null)} />
             <ConfirmDialog
                 open={pending !== null}
                 destructive
                 busy={pending !== null && busyId === pending.member.admin_id}
-                title={pending?.kind === 'lock' ? 'قفل کردن ادمین' : 'غیرفعال کردن ادمین'}
+                title={
+                    pending?.kind === 'demote'
+                        ? 'لغو نمایندگی'
+                        : pending?.kind === 'lock'
+                          ? 'قفل کردن ادمین'
+                          : 'غیرفعال کردن ادمین'
+                }
                 description={
-                    pending?.kind === 'lock' ? (
+                    pending?.kind === 'demote' ? (
+                        <>
+                            نمایندگی <bdi dir="ltr" className="font-mono">{pending.member.username}</bdi> لغو می‌شود و ادمین‌های زیرمجموعه‌اش به شما منتقل می‌شوند؛ از آن پس باید از لینک پنل شما وارد شوند. خودش همچنان ادمین شما می‌ماند.
+                        </>
+                    ) : pending?.kind === 'lock' ? (
                         <>
                             <bdi dir="ltr" className="font-mono">{pending.member.username}</bdi> دیگر نمی‌تواند وارد پنل شود تا قفلش را باز کنید. کاربرانش دست‌نخورده می‌مانند.
                         </>
@@ -218,11 +290,12 @@ export function MyAdminsPage() {
                         </>
                     )
                 }
-                confirm={pending?.kind === 'lock' ? 'قفل کن' : 'غیرفعال کن'}
+                confirm={pending?.kind === 'demote' ? 'لغو نمایندگی' : pending?.kind === 'lock' ? 'قفل کن' : 'غیرفعال کن'}
                 onCancel={() => setPending(null)}
                 onConfirm={() => {
                     if (!pending) return
-                    if (pending.kind === 'lock') runAction(pending.member, 'lock', `${pending.member.username} قفل شد`)
+                    if (pending.kind === 'demote') demote(pending.member)
+                    else if (pending.kind === 'lock') runAction(pending.member, 'lock', `${pending.member.username} قفل شد`)
                     else runAction(pending.member, 'disable', `${pending.member.username} غیرفعال شد`)
                 }}
             />

@@ -14,7 +14,9 @@ import { ConfirmDialog, failure } from './parts'
  * bot) for the reseller; approving passes one on to the superadmin, rejecting
  * closes it and tells the member.
  */
-export function BotRequestsSection() {
+export function BotRequestsSection({ nested = false }: { nested?: boolean }) {
+    // Where an approved request goes next.
+    const next = nested ? 'نماینده‌ی بالاتر' : 'پشتیبانی'
     const [requests, setRequests] = useState<ResellerBotRequest[] | null>(null)
     const [failed, setFailed] = useState<string | null>(null)
     const [busyId, setBusyId] = useState<number | null>(null)
@@ -37,7 +39,7 @@ export function BotRequestsSection() {
         setBusyId(request.id)
         try {
             await resellerAPI.decideBotRequest(request.id, decision)
-            toast.success(decision === 'approve' ? 'درخواست برای پشتیبانی فرستاده شد' : 'درخواست رد شد')
+            toast.success(decision === 'approve' ? `درخواست برای ${next} فرستاده شد` : 'درخواست رد شد')
         } catch (err) {
             toast.error(failure(err, 'پاسخ به درخواست انجام نشد'))
         } finally {
@@ -54,7 +56,7 @@ export function BotRequestsSection() {
         <>
             <SectionCard
                 title="درخواست‌های ربات فروش"
-                subtitle="ادمین‌هایتان برای ساخت ربات فروش درخواست داده‌اند. با تأیید شما درخواست به پشتیبانی می‌رسد."
+                subtitle={`ادمین‌هایتان برای ساخت ربات فروش درخواست داده‌اند. با تأیید شما درخواست به ${next} می‌رسد.`}
             >
                 {requests === null && !failed && <SkeletonCard height="5rem" />}
                 {failed && requests === null && (

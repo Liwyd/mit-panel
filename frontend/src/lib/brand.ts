@@ -61,6 +61,11 @@ export interface BrandView {
     reseller: boolean
     /** The signed-in admin belongs to a reseller. */
     member: boolean
+    /**
+     * A member or a nested reseller (or a reseller's address before anyone is
+     * known to be its reseller): MIT's own support is not theirs to see.
+     */
+    underReseller: boolean
     /** Set for a reseller and their members, null for everyone else. */
     branding: Branding | null
     /** Whether the server has said anything yet (a saved or fresh dashboard). */
@@ -138,6 +143,8 @@ interface Session {
     owner: string
     reseller: boolean
     member: boolean
+    /** A reseller that itself sits under one; null until a dashboard or profile has said. */
+    under: boolean | null
     branding: Branding | null
 }
 
@@ -151,7 +158,9 @@ function readSession(): Session | null {
         // never starts from another's (or from the main panel's) look.
         if ((typeof s.slug === 'string' ? s.slug : null) !== PATH_SLUG) return null
         const branding = parseBranding(s.branding)
-        return { owner: s.owner, reseller: s.reseller === true, member: s.member === true && !!branding, branding }
+        // A look saved before this field existed was never a nested reseller's.
+        const under = s.under === null ? null : s.under === true
+        return { owner: s.owner, reseller: s.reseller === true, member: s.member === true && !!branding, under, branding }
     } catch {
         return null
     }
@@ -197,6 +206,10 @@ function computeView(): BrandView {
     return {
         reseller: session?.reseller === true,
         member: session?.member === true,
+        underReseller:
+            session?.member === true ||
+            (session?.reseller === true && session.under !== false) ||
+            (PATH_SLUG !== null && session?.reseller !== true),
         branding: session?.branding ?? injected,
         known: session !== null,
         login: login?.branding ?? null,
@@ -289,21 +302,25 @@ export function scopedOccasion(): Occasion | null {
 interface DashboardBrand {
     branding?: unknown
     reseller?: boolean
+    under_reseller?: boolean
 }
 
 /**
  * Called with every fresh sub-admin dashboard payload. A payload that carries
  * no `branding` is an ordinary sub-admin: any saved brand is dropped.
+ * `provisional` is the login answer, which says nothing about `under_reseller`.
  */
-export function applyDashboardBrand(owner: string, data: DashboardBrand): void {
+export function applyDashboardBrand(owner: string, data: DashboardBrand, provisional = false): void {
     const branding = parseBranding(data.branding)
     const reseller = data.reseller === true && !!branding
-    const next: Session = { owner, reseller, member: !!branding && !reseller, branding }
+    const under = provisional ? null : data.under_reseller === true
+    const next: Session = { owner, reseller, member: !!branding && !reseller, under, branding }
     if (
         session &&
         session.owner === owner &&
         session.reseller === next.reseller &&
         session.member === next.member &&
+        session.under === next.under &&
         JSON.stringify(session.branding) === JSON.stringify(next.branding)
     ) {
         return
@@ -316,13 +333,15 @@ export function applyDashboardBrand(owner: string, data: DashboardBrand): void {
 }
 
 /** The reseller's own pages learned the account's reseller state first-hand. */
-export function applyResellerMe(owner: string, branding: unknown | null): void {
+export function applyResellerMe(owner: string, branding: unknown | null, underReseller?: boolean): void {
     const parsed = parseBranding(branding)
     if (parsed) {
-        session = { owner, reseller: true, member: false, branding: parsed }
+        session = { owner, reseller: true, member: false, under: underReseller === true, branding: parsed }
     } else {
-        // Not (or no longer) a reseller; a member keeps their reseller's look.
-        session = { owner, reseller: false, member: session?.member === true, branding: session?.member ? session.branding : null }
+        // Not (or no longer) a reseller; a member keeps their reseller's look,
+        // and a demoted nested reseller is still a member.
+        const member = session?.member === true || session?.under === true
+        session = { owner, reseller: false, member, under: member, branding: member ? (session?.branding ?? null) : null }
     }
     writeSession(session)
     commit()

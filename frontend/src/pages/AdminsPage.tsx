@@ -10,6 +10,10 @@ import {
     Search,
     Unlink,
     UserPlus,
+    BadgeCheck,
+    UserMinus,
+    Server,
+    type LucideIcon,
 } from 'lucide-react'
 import { adminAPI, dashboardAPI, superadminResellerAPI } from '@/lib/api'
 import { bytesToGB } from '@/lib/traffic-converter'
@@ -37,8 +41,23 @@ import {
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { AdminFormDialog } from './components/AdminFormDialog'
-import { AttachDialog, DetachDialog, TierBadge, type AdminTier } from './components/ResellerTierDialogs'
+import {
+    AttachDialog,
+    DetachDialog,
+    ResellerPanelsDialog,
+    RevokeDialog,
+    TierBadge,
+    type AdminTier,
+    type PanelsTarget,
+} from './components/ResellerTierDialogs'
 import { PageLayout } from '@/components/PageLayout'
+
+/** A reseller-tier button on an admin's row or card. */
+interface TierAction {
+    label: string
+    icon: LucideIcon
+    onClick: () => void
+}
 
 interface ExpandedRow {
     [key: string]: boolean
@@ -61,8 +80,11 @@ export function AdminsPage() {
     const [adminToDelete, setAdminToDelete] = useState<number | null>(null)
     const [searchQuery, setSearchQuery] = useState('')
     // The reseller («نماینده») tier: who is one and whose member each admin is.
-    // A failure here only hides the badges; the page works as it always did.
-    const [resellers, setResellers] = useState<ResellerSummary[]>([])
+    // Null until loaded, and after a failure: no badges and no tier buttons, so
+    // a reseller is never offered as a plain admin.
+    const [resellers, setResellers] = useState<ResellerSummary[] | null>(null)
+    const [panelsTarget, setPanelsTarget] = useState<PanelsTarget | null>(null)
+    const [revokeTarget, setRevokeTarget] = useState<{ reseller: ResellerSummary; parent: ResellerSummary | null } | null>(null)
     const [attachTarget, setAttachTarget] = useState<AdminOutput | null>(null)
     const [detachTarget, setDetachTarget] = useState<{ admin: AdminOutput; reseller: ResellerSummary } | null>(null)
 
@@ -70,23 +92,42 @@ export function AdminsPage() {
         fetchAdmins()
     }, [])
 
-    const tierOf = (admin: AdminOutput): AdminTier => {
-        if (resellers.some((r) => r.admin_id === admin.id)) return { kind: 'reseller' }
-        const parent = resellers.find((r) => r.members.some((m) => m.admin_id === admin.id))
-        return parent ? { kind: 'member', reseller: parent } : { kind: 'plain' }
-    }
+    // The reseller this admin sits directly under. Deeper rows of a subtree
+    // list name their own parent, so they are not mistaken for direct members.
+    const parentOf = (adminId: number) =>
+        resellers?.find((r) =>
+            r.members.some(
+                (m) => m.admin_id === adminId && (m.parent_id === undefined || m.parent_id === r.admin_id)
+            )
+        ) ?? null
 
-    const tierActions = (admin: AdminOutput) => {
-        const tier = tierOf(admin)
-        return {
-            tier,
-            onTier:
-                tier.kind === 'member'
-                    ? () => setDetachTarget({ admin, reseller: tier.reseller })
-                    : tier.kind === 'plain' && resellers.length > 0
-                      ? () => setAttachTarget(admin)
-                      : undefined,
+    const tierActions = (admin: AdminOutput): { tier?: AdminTier; actions: TierAction[] } => {
+        if (!resellers) return { actions: [] }
+        const own = resellers.find((r) => r.admin_id === admin.id)
+        const parent = own?.parent_id
+            ? (resellers.find((r) => r.admin_id === own.parent_id) ?? null)
+            : parentOf(admin.id)
+        const tier: AdminTier = own
+            ? { kind: 'reseller', reseller: own, parent }
+            : parent
+              ? { kind: 'member', reseller: parent }
+              : { kind: 'plain' }
+        const actions: TierAction[] = []
+        const target = { adminId: admin.id, username: admin.username, parent, ownPanel: admin.panel }
+        // A reseller must stay under its current parent when its tier is
+        // revoked. Detaching is for ordinary member admins only.
+        if (parent && !own) {
+            actions.push({ label: 'جداکردن از نماینده', icon: Unlink, onClick: () => setDetachTarget({ admin, reseller: parent }) })
+        } else if (!own && resellers.length > 0) {
+            actions.push({ label: 'افزودن به نماینده…', icon: UserPlus, onClick: () => setAttachTarget(admin) })
         }
+        if (own) {
+            actions.push({ label: 'پنل‌های نماینده', icon: Server, onClick: () => setPanelsTarget({ ...target, reseller: own }) })
+            actions.push({ label: 'لغو نمایندگی', icon: UserMinus, onClick: () => setRevokeTarget({ reseller: own, parent }) })
+        } else {
+            actions.push({ label: 'تبدیل به نماینده', icon: BadgeCheck, onClick: () => setPanelsTarget(target) })
+        }
+        return { tier, actions }
     }
 
     const fetchAdmins = async () => {
@@ -95,7 +136,7 @@ export function AdminsPage() {
             const data = await dashboardAPI.getAdmins()
             setAdmins(data)
             setError(null)
-            superadminResellerAPI.list().then(setResellers).catch(() => setResellers([]))
+            superadminResellerAPI.list().then(setResellers).catch(() => setResellers(null))
         } catch (err: any) {
             console.error('Failed to fetch admins:', err)
             setError(err?.message || 'Failed to fetch admins')
@@ -298,7 +339,7 @@ export function AdminsPage() {
 
             <AttachDialog
                 admin={attachTarget}
-                resellers={resellers}
+                resellers={resellers ?? []}
                 onClose={() => setAttachTarget(null)}
                 onDone={() => {
                     fetchAdmins()
@@ -311,6 +352,9 @@ export function AdminsPage() {
                     fetchAdmins()
                 }}
             />
+
+            <ResellerPanelsDialog target={panelsTarget} onClose={() => setPanelsTarget(null)} onDone={fetchAdmins} />
+            <RevokeDialog target={revokeTarget} onClose={() => setRevokeTarget(null)} onDone={fetchAdmins} />
 
             {/* Delete Confirmation Dialog */}
             <AlertDialog open={!!adminToDelete} onOpenChange={() => adminToDelete && setAdminToDelete(null)}>
@@ -343,8 +387,8 @@ interface AdminDetailsRowProps {
     onToggleStatus: () => void
     /** Where the admin stands in the reseller tier; absent until it has loaded. */
     tier?: AdminTier
-    /** Detach (for a member) or attach (for a plain admin); absent when neither applies. */
-    onTier?: () => void
+    /** The reseller-tier buttons for this admin. */
+    actions: TierAction[]
 }
 
 function AdminDetailsRow({
@@ -355,7 +399,7 @@ function AdminDetailsRow({
     onDelete,
     onToggleStatus,
     tier,
-    onTier,
+    actions,
 }: AdminDetailsRowProps) {
     const remainingDays = calculateRemainingDays(admin.expiry_date)
 
@@ -417,17 +461,11 @@ function AdminDetailsRow({
                     )}
                 </TableCell>
                 <TableCell className="text-right space-x-2">
-                    {tier && onTier && (
-                        <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={onTier}
-                            title={tier.kind === 'member' ? 'جداکردن از نماینده' : 'افزودن به نماینده…'}
-                            aria-label={tier.kind === 'member' ? 'جداکردن از نماینده' : 'افزودن به نماینده'}
-                        >
-                            {tier.kind === 'member' ? <Unlink className="h-4 w-4" /> : <UserPlus className="h-4 w-4" />}
+                    {actions.map(({ label, icon: Icon, onClick }) => (
+                        <Button key={label} size="sm" variant="ghost" onClick={onClick} title={label} aria-label={label}>
+                            <Icon className="h-4 w-4" />
                         </Button>
-                    )}
+                    ))}
                     <Button size="sm" variant="ghost" onClick={onToggleStatus}>
                         {admin.is_active ? (
                             <ToggleRight className="h-4 w-4 text-green-600" />
@@ -479,7 +517,7 @@ function MobileAdminCard({
     onDelete,
     onToggleStatus,
     tier,
-    onTier,
+    actions,
 }: AdminDetailsRowProps) {
     const remainingDays = calculateRemainingDays(admin.expiry_date)
 
@@ -571,20 +609,21 @@ function MobileAdminCard({
                     </div>
 
                     <div className="flex flex-wrap gap-2 pt-1">
-                        {tier && onTier && (
+                        {actions.map(({ label, icon: Icon, onClick }) => (
                             <Button
+                                key={label}
                                 size="sm"
                                 variant="outline"
                                 className="w-full"
                                 onClick={(e) => {
                                     e.stopPropagation()
-                                    onTier()
+                                    onClick()
                                 }}
                             >
-                                {tier.kind === 'member' ? <Unlink className="h-3 w-3 mr-1" /> : <UserPlus className="h-3 w-3 mr-1" />}
-                                {tier.kind === 'member' ? 'جداکردن از نماینده' : 'افزودن به نماینده…'}
+                                <Icon className="h-3 w-3 mr-1" />
+                                {label}
                             </Button>
-                        )}
+                        ))}
                         <Button
                             size="sm"
                             variant="outline"

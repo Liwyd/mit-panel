@@ -1,4 +1,4 @@
-import { Eye, KeyRound, Lock, MoreHorizontal, Plus, Power, Unlock } from 'lucide-react'
+import { ChevronDown, ChevronLeft, Eye, KeyRound, Lock, MoreHorizontal, Plus, Power, Unlock, UserMinus, UserPlus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
     DropdownMenu,
@@ -14,6 +14,7 @@ import { fa } from '../profit/format'
 import { Num } from '../profit/parts'
 import { faAgo, gbOf } from './format'
 import { Chip } from './parts'
+import { isDirect, type MemberRow } from './tree'
 
 export interface MemberActions {
     busyId: number | null
@@ -22,6 +23,11 @@ export interface MemberActions {
     onPassword: (m: ResellerMember) => void
     onToggleLock: (m: ResellerMember) => void
     onToggleActive: (m: ResellerMember) => void
+    /** The signed-in reseller may appoint (and remove) resellers among their direct members. */
+    canAppoint: boolean
+    onPromote: (m: ResellerMember) => void
+    onDemote: (m: ResellerMember) => void
+    onToggleRow: (adminId: number) => void
 }
 
 /** Active / disabled / locked, as pills; a member can be disabled and locked at once. */
@@ -32,9 +38,23 @@ export function MemberStatus({ member }: { member: ResellerMember }) {
             {member.is_active && !member.locked && <Chip tone="ok">فعال</Chip>}
             {!member.is_active && <Chip tone="bad">غیرفعال</Chip>}
             {member.locked && (
-                <Chip tone="warn" title={billingLock ? 'قفل مالی؛ فقط مدیر سیستم می‌تواند بازش کند' : 'شما قفلش کرده‌اید'}>
+                <Chip
+                    tone="warn"
+                    title={
+                        billingLock
+                            ? 'قفل مالی؛ فقط مدیر سیستم می‌تواند بازش کند'
+                            : isDirect(member) && !member.held_by_upper
+                              ? 'شما قفلش کرده‌اید'
+                              : undefined
+                    }
+                >
                     {billingLock ? 'قفل مالی' : 'قفل‌شده'}
                 </Chip>
+            )}
+            {member.held_by_upper && (member.locked || !member.is_active) && (
+                <span className="pf-caption text-muted-foreground">
+                    توسط نماینده‌ی بالاتر {member.locked ? 'قفل' : 'غیرفعال'} شده
+                </span>
             )}
         </div>
     )
@@ -72,6 +92,10 @@ function RowMenu({ member, actions }: { member: ResellerMember; actions: MemberA
     const busy = actions.busyId === member.admin_id
     // A lock the billing side set is not the reseller's to lift.
     const lockedByBilling = member.locked && member.lock_reason !== 'reseller'
+    // A lock or disable from higher up is not ours to undo.
+    const showLock = !(member.held_by_upper && member.locked)
+    const showActive = !(member.held_by_upper && !member.is_active)
+    const mayAppoint = actions.canAppoint && isDirect(member)
     return (
         <DropdownMenu dir="rtl">
             <DropdownMenuTrigger asChild>
@@ -94,22 +118,42 @@ function RowMenu({ member, actions }: { member: ResellerMember; actions: MemberA
                     <KeyRound className="h-4 w-4" />
                     تغییر رمز
                 </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                    className="gap-2"
-                    disabled={lockedByBilling}
-                    onSelect={() => actions.onToggleLock(member)}
-                >
-                    {member.locked ? <Unlock className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
-                    {member.locked ? (lockedByBilling ? 'باز کردن قفل (مالی)' : 'باز کردن قفل') : 'قفل کردن'}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                    className={cn('gap-2', member.is_active && 'text-destructive focus:text-destructive')}
-                    onSelect={() => actions.onToggleActive(member)}
-                >
-                    <Power className="h-4 w-4" />
-                    {member.is_active ? 'غیرفعال کردن' : 'فعال کردن'}
-                </DropdownMenuItem>
+                {(showLock || showActive) && <DropdownMenuSeparator />}
+                {showLock && (
+                    <DropdownMenuItem
+                        className="gap-2"
+                        disabled={lockedByBilling}
+                        onSelect={() => actions.onToggleLock(member)}
+                    >
+                        {member.locked ? <Unlock className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+                        {member.locked ? (lockedByBilling ? 'باز کردن قفل (مالی)' : 'باز کردن قفل') : 'قفل کردن'}
+                    </DropdownMenuItem>
+                )}
+                {showActive && (
+                    <DropdownMenuItem
+                        className={cn('gap-2', member.is_active && 'text-destructive focus:text-destructive')}
+                        onSelect={() => actions.onToggleActive(member)}
+                    >
+                        <Power className="h-4 w-4" />
+                        {member.is_active ? 'غیرفعال کردن' : 'فعال کردن'}
+                    </DropdownMenuItem>
+                )}
+                {mayAppoint && <DropdownMenuSeparator />}
+                {mayAppoint && !member.is_reseller && (
+                    <DropdownMenuItem className="gap-2" onSelect={() => actions.onPromote(member)}>
+                        <UserPlus className="h-4 w-4" />
+                        تبدیل به نماینده
+                    </DropdownMenuItem>
+                )}
+                {mayAppoint && member.is_reseller && (
+                    <DropdownMenuItem
+                        className="gap-2 text-destructive focus:text-destructive"
+                        onSelect={() => actions.onDemote(member)}
+                    >
+                        <UserMinus className="h-4 w-4" />
+                        لغو نمایندگی
+                    </DropdownMenuItem>
+                )}
             </DropdownMenuContent>
         </DropdownMenu>
     )
@@ -124,10 +168,43 @@ function GrantButton({ member, actions }: { member: ResellerMember; actions: Mem
     )
 }
 
+/** Name, «نماینده» badge and, for a reseller with admins, the fold button. */
+function MemberName({ row, actions }: { row: MemberRow; actions: MemberActions }) {
+    const { member, children, open } = row
+    return (
+        <div className="flex min-w-0 items-center gap-1.5">
+            {children > 0 && (
+                <button
+                    type="button"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-muted"
+                    aria-expanded={open}
+                    aria-label={`ادمین‌های ${member.username}`}
+                    onClick={() => actions.onToggleRow(member.admin_id)}
+                >
+                    {open ? <ChevronDown className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+                </button>
+            )}
+            <div className="min-w-0">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span dir="ltr" className="min-w-0 truncate font-mono text-sm font-semibold">
+                        {member.username}
+                    </span>
+                    {member.is_reseller && <Chip tone="info">نماینده</Chip>}
+                </div>
+                {!isDirect(member) && member.parent_username && (
+                    <div className="pf-caption text-muted-foreground">
+                        ادمینِ <bdi dir="ltr" className="font-mono">{member.parent_username}</bdi>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}
+
 const TH = 'h-11 px-3 text-start text-xs font-bold'
 const TD = 'px-3 py-3'
 
-export function MemberTable({ members, actions }: { members: ResellerMember[]; actions: MemberActions }) {
+export function MemberTable({ rows, actions }: { rows: MemberRow[]; actions: MemberActions }) {
     return (
         <div className="hidden md:block">
             <Table>
@@ -145,34 +222,37 @@ export function MemberTable({ members, actions }: { members: ResellerMember[]; a
                     </TableRow>
                 </TableHeader>
                 <TableBody>
-                    {members.map((m) => (
-                        <TableRow key={m.admin_id} className={cn(!m.is_active && 'opacity-80')}>
-                            <TableCell className={TD}>
-                                <span dir="ltr" className="font-mono text-sm font-semibold">
-                                    {m.username}
-                                </span>
-                            </TableCell>
-                            <TableCell className={cn(TD, 'text-sm text-muted-foreground')}>{m.panel}</TableCell>
-                            <TableCell className={TD}>
-                                <Usage member={m} />
-                            </TableCell>
-                            <TableCell className={cn(TD, 'text-sm')}>
-                                <Num>{fa(m.users_count)}</Num>
-                            </TableCell>
-                            <TableCell className={cn(TD, 'whitespace-nowrap text-sm text-muted-foreground')}>
-                                {faAgo(m.last_activity)}
-                            </TableCell>
-                            <TableCell className={TD}>
-                                <MemberStatus member={m} />
-                            </TableCell>
-                            <TableCell className={TD}>
-                                <div className="flex items-center justify-end gap-1">
-                                    <GrantButton member={m} actions={actions} />
-                                    <RowMenu member={m} actions={actions} />
-                                </div>
-                            </TableCell>
-                        </TableRow>
-                    ))}
+                    {rows.map((row) => {
+                        const m = row.member
+                        return (
+                            <TableRow key={m.admin_id} className={cn(!m.is_active && 'opacity-80')}>
+                                <TableCell className={TD}>
+                                    <div style={{ paddingInlineStart: `${row.indent * 1.5}rem` }}>
+                                        <MemberName row={row} actions={actions} />
+                                    </div>
+                                </TableCell>
+                                <TableCell className={cn(TD, 'text-sm text-muted-foreground')}>{m.panel}</TableCell>
+                                <TableCell className={TD}>
+                                    <Usage member={m} />
+                                </TableCell>
+                                <TableCell className={cn(TD, 'text-sm')}>
+                                    <Num>{fa(m.users_count)}</Num>
+                                </TableCell>
+                                <TableCell className={cn(TD, 'whitespace-nowrap text-sm text-muted-foreground')}>
+                                    {faAgo(m.last_activity)}
+                                </TableCell>
+                                <TableCell className={TD}>
+                                    <MemberStatus member={m} />
+                                </TableCell>
+                                <TableCell className={TD}>
+                                    <div className="flex items-center justify-end gap-1">
+                                        {isDirect(m) && <GrantButton member={m} actions={actions} />}
+                                        <RowMenu member={m} actions={actions} />
+                                    </div>
+                                </TableCell>
+                            </TableRow>
+                        )
+                    })}
                 </TableBody>
             </Table>
         </div>
@@ -180,49 +260,57 @@ export function MemberTable({ members, actions }: { members: ResellerMember[]; a
 }
 
 /** Phones get one card per member instead of a table. */
-export function MemberCards({ members, actions }: { members: ResellerMember[]; actions: MemberActions }) {
+export function MemberCards({ rows, actions }: { rows: MemberRow[]; actions: MemberActions }) {
     return (
         <div className="space-y-3 md:hidden">
-            {members.map((m) => (
-                <div key={m.admin_id} className={cn('space-y-3 rounded-xl border p-3.5', !m.is_active && 'opacity-80')}>
-                    <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1.5">
-                            <div dir="ltr" className="truncate text-start font-mono text-sm font-semibold">
-                                {m.username}
+            {rows.map((row) => {
+                const m = row.member
+                return (
+                    <div
+                        key={m.admin_id}
+                        className={cn('space-y-3 rounded-xl border p-3.5', !m.is_active && 'opacity-80')}
+                        // Capped, so a deep tree still fits a narrow phone.
+                        style={{ marginInlineStart: `${Math.min(row.indent, 3) * 0.875}rem` }}
+                    >
+                        <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1.5">
+                                <MemberName row={row} actions={actions} />
+                                <MemberStatus member={m} />
                             </div>
-                            <MemberStatus member={m} />
+                            <RowMenu member={m} actions={actions} />
                         </div>
-                        <RowMenu member={m} actions={actions} />
+                        <Usage member={m} compact />
+                        <dl className="grid grid-cols-3 gap-2 text-sm">
+                            <div className="min-w-0">
+                                <dt className="pf-caption text-muted-foreground">پنل</dt>
+                                <dd className="truncate">{m.panel}</dd>
+                            </div>
+                            <div>
+                                <dt className="pf-caption text-muted-foreground">کاربران</dt>
+                                <dd>
+                                    <Num>{fa(m.users_count)}</Num>
+                                </dd>
+                            </div>
+                            <div className="min-w-0">
+                                <dt className="pf-caption text-muted-foreground">فعالیت</dt>
+                                <dd className="truncate">{faAgo(m.last_activity)}</dd>
+                            </div>
+                        </dl>
+                        <div className="flex gap-2">
+                            {isDirect(m) && (
+                                <Button variant="outline" size="sm" className="flex-1 gap-1.5" onClick={() => actions.onGrant(m)}>
+                                    <Plus className="h-4 w-4" />
+                                    افزایش حجم
+                                </Button>
+                            )}
+                            <Button variant="outline" size="sm" className="flex-1 gap-1.5" onClick={() => actions.onUsers(m)}>
+                                <Eye className="h-4 w-4" />
+                                کاربران
+                            </Button>
+                        </div>
                     </div>
-                    <Usage member={m} compact />
-                    <dl className="grid grid-cols-3 gap-2 text-sm">
-                        <div className="min-w-0">
-                            <dt className="pf-caption text-muted-foreground">پنل</dt>
-                            <dd className="truncate">{m.panel}</dd>
-                        </div>
-                        <div>
-                            <dt className="pf-caption text-muted-foreground">کاربران</dt>
-                            <dd>
-                                <Num>{fa(m.users_count)}</Num>
-                            </dd>
-                        </div>
-                        <div className="min-w-0">
-                            <dt className="pf-caption text-muted-foreground">فعالیت</dt>
-                            <dd className="truncate">{faAgo(m.last_activity)}</dd>
-                        </div>
-                    </dl>
-                    <div className="flex gap-2">
-                        <Button variant="outline" size="sm" className="flex-1 gap-1.5" onClick={() => actions.onGrant(m)}>
-                            <Plus className="h-4 w-4" />
-                            افزایش حجم
-                        </Button>
-                        <Button variant="outline" size="sm" className="flex-1 gap-1.5" onClick={() => actions.onUsers(m)}>
-                            <Eye className="h-4 w-4" />
-                            کاربران
-                        </Button>
-                    </div>
-                </div>
-            ))}
+                )
+            })}
         </div>
     )
 }

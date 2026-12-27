@@ -1437,6 +1437,22 @@ export const resellerAPI = {
         }
     },
 
+    /** Make a direct member a reseller under the caller, on a choice of the caller's panels. */
+    promoteMember: async (memberId: number, panels: string[]): Promise<void> => {
+        const response = await api.post<ResponseModel<void>>(`/reseller/members/${memberId}/promote`, { panels })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to appoint the reseller')
+        }
+    },
+
+    /** End a direct member's tier; their members move up to the caller. */
+    demoteMember: async (memberId: number): Promise<void> => {
+        const response = await api.post<ResponseModel<void>>(`/reseller/members/${memberId}/demote`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to remove the reseller')
+        }
+    },
+
     memberUsers: async (memberId: number): Promise<ClientsOutput[]> => {
         const response = await api.get<ResponseModel<ClientsOutput[]>>(`/reseller/members/${memberId}/users`)
         if (!response.data.success) {
@@ -1502,8 +1518,9 @@ export const resellerAPI = {
     },
 }
 
-// Superadmin side of the reseller tier. Granting the tier stays in the bot (it
-// needs the BotFather token conversation); the panel lists, attaches, detaches.
+// Superadmin side of the reseller tier. A reseller's own bot stays in the
+// Telegram bot (it needs the BotFather token conversation); the panel lists,
+// promotes, sets panels, attaches, detaches and revokes.
 export const superadminResellerAPI = {
     list: async (): Promise<ResellerSummary[]> => {
         const response = await api.get<ResponseModel<ResellerSummary[]>>(`/superadmin/resellers`)
@@ -1528,6 +1545,27 @@ export const superadminResellerAPI = {
         })
         if (!response.data.success) {
             throw new Error(response.data.message || 'Failed to detach the admin')
+        }
+    },
+
+    promote: async (adminId: number, panels: string[]): Promise<void> => {
+        const response = await api.post<ResponseModel<unknown>>(`/superadmin/resellers`, { admin_id: adminId, panels })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to appoint the reseller')
+        }
+    },
+
+    setPanels: async (resellerId: number, panels: string[]): Promise<void> => {
+        const response = await api.put<ResponseModel<unknown>>(`/superadmin/resellers/${resellerId}/panels`, { panels })
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to save the panels')
+        }
+    },
+
+    revoke: async (resellerId: number): Promise<void> => {
+        const response = await api.post<ResponseModel<unknown>>(`/superadmin/resellers/${resellerId}/revoke`)
+        if (!response.data.success) {
+            throw new Error(response.data.message || 'Failed to revoke the reseller')
         }
     },
 }

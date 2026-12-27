@@ -17,11 +17,14 @@ const NAME_MAX = 40
 export function BrandSection({
     brandName,
     branding,
+    replaces,
     onSaved,
     onBranding,
 }: {
     brandName: string
     branding: Branding
+    /** Whose brand this one stands in for. */
+    replaces: string
     onSaved: (settings: ResellerSettings) => void
     onBranding: (branding: Branding) => void
 }) {
@@ -95,7 +98,7 @@ export function BrandSection({
     }
 
     return (
-        <SectionCard title="برند" subtitle="نام و لوگویی که ادمین‌هایتان به‌جای برند MIT می‌بینند">
+        <SectionCard title="برند" subtitle={`نام و لوگویی که ادمین‌هایتان به‌جای برند ${replaces} می‌بینند`}>
             <div className="space-y-5">
                 <div className="space-y-1.5">
                     <Label htmlFor="rs-brand-name" className="pf-body font-bold">

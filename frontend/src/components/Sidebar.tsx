@@ -27,7 +27,6 @@ import { cn } from '@/lib/utils'
 import { useTheme } from '@/hooks/useTheme'
 import { settingsAPI } from '@/lib/api'
 import { useBrand } from '@/lib/brand'
-import { PATH_SLUG } from '@/lib/base'
 
 interface SidebarProps {
     onItemClick?: () => void
@@ -171,10 +170,9 @@ export function Sidebar({ onItemClick }: SidebarProps) {
     const navigate = useNavigate()
     const userRole = getUserRole()
     const botLocked = useBotLocked(userRole)
-    const { reseller, member } = useBrand()
-    // A reseller's own admins deal with their reseller, never with MIT: no
-    // MIT support for them.
-    const underReseller = member || (PATH_SLUG !== null && !reseller)
+    // A reseller's own admins (and resellers under another) deal with their
+    // reseller, never with MIT: no MIT support for them.
+    const { reseller, underReseller } = useBrand()
     const [version, setVersion] = useState('')
 
     useEffect(() => {

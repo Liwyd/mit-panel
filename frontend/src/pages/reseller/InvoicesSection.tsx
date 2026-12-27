@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { resellerAPI } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import type { ResellerInvoice } from '@/types'
+import type { ResellerBilling, ResellerInvoice } from '@/types'
 import { fa, faDec } from '../profit/format'
 import { Money, Num, Quiet, SectionCard, SkeletonCard } from '../profit/parts'
 import { faDate, parseServerDate } from './format'
@@ -21,7 +21,13 @@ const gbOfInvoice = (i: ResellerInvoice) => i.usage_gb || i.traffic_gb || 0
 const TH = 'h-11 px-3 text-start text-xs font-bold'
 const TD = 'px-3 py-3 text-sm'
 
-export function InvoicesSection() {
+const SUBTITLES: Record<ResellerBilling, string> = {
+    billed_later: 'حجمی که به ادمین‌هایتان داده‌اید، هر هفته یک‌جا برایتان فاکتور می‌شود. پرداخت از طریق ربات تلگرام است.',
+    prepaid: 'حجمی که می‌دهید از حجم خودتان کم می‌شود و فاکتور تازه‌ای ندارد؛ حجم‌هایی که پیش‌تر داده‌اید یک بار فاکتور می‌شوند. پرداخت از طریق ربات تلگرام است.',
+    metered: 'صورتحساب شما هر هفته بر اساس مصرف واقعی صادر می‌شود. پرداخت از طریق ربات تلگرام است.',
+}
+
+export function InvoicesSection({ billing = 'billed_later' }: { billing?: ResellerBilling }) {
     const [invoices, setInvoices] = useState<ResellerInvoice[] | null>(null)
     const [failed, setFailed] = useState<string | null>(null)
     const [attempt, setAttempt] = useState(0)
@@ -44,7 +50,10 @@ export function InvoicesSection() {
     }, [attempt])
 
     return (
-        <SectionCard title="فاکتورهای هفتگی از MIT" subtitle="حجمی که به ادمین‌هایتان داده‌اید، هر هفته یک‌جا برایتان فاکتور می‌شود. پرداخت از طریق ربات تلگرام است.">
+        <SectionCard
+            title={billing === 'prepaid' ? 'فاکتورهای شما از MIT' : 'فاکتورهای هفتگی از MIT'}
+            subtitle={SUBTITLES[billing] ?? SUBTITLES.billed_later}
+        >
             {invoices === null && !failed && <SkeletonCard height="8rem" />}
             {failed && invoices === null && (
                 <>
