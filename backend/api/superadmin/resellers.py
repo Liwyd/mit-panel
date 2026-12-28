@@ -28,6 +28,10 @@ class MemberRef(BaseModel):
     admin_id: int = Field(ge=1)
 
 
+class AttachInput(MemberRef):
+    confirm_transfer: bool = Field(default=False, strict=True)
+
+
 class PromoteInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     admin_id: int = Field(ge=1)
@@ -86,10 +90,19 @@ def set_reseller_panels(reseller_id: int, body: PanelsInput):
     return ResponseModel(success=True, message="Panels saved", data={"panels": panels})
 
 
-@router.post("/{reseller_id}/attach", description="Attach an existing sub-admin to a reseller")
-async def attach_member(reseller_id: int, body: MemberRef, admin: dict = Depends(get_current_superadmin)):
+@router.post("/{reseller_id}/attach-preview", description="Review quota and transfer restrictions")
+def preview_member(reseller_id: int, body: MemberRef):
     try:
-        member = await reseller.attach(reseller_id, body.admin_id)
+        plan = reseller.preview_attach(reseller_id, body.admin_id)
+    except ResellerError as exc:
+        return _fail(exc)
+    return ResponseModel(success=True, message="Transfer preview", data=plan)
+
+
+@router.post("/{reseller_id}/attach", description="Attach an existing sub-admin to a reseller")
+async def attach_member(reseller_id: int, body: AttachInput):
+    try:
+        member = await reseller.attach(reseller_id, body.admin_id, confirm_transfer=body.confirm_transfer)
     except ResellerError as exc:
         return _fail(exc)
     logger.info("admin %s attached to reseller %s", body.admin_id, reseller_id)

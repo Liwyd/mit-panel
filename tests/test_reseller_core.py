@@ -407,14 +407,21 @@ def _invoices():
         return [dict(r) for r in conn.execute("SELECT * FROM invoices ORDER BY id")]
 
 
+def _legacy_grant(rs, reseller_id, member_id, gb=10):
+    rs.execute(
+        "INSERT INTO reseller_grants (reseller_id, admin_id, bytes, source, at, invoice_id) "
+        "VALUES (?, ?, ?, 'grant', ?, NULL)",
+        (reseller_id, member_id, int(gb * GB), "2026-11-01T00:00:00+00:00"),
+    )
+
+
 def test_the_weekly_invoice_is_exactly_gb_times_price_and_marks_the_rows(priced):
-    # A reseller on consumption billing is `billed_later`: the weekly invoice
-    # is still theirs, exactly as before the prepaid rule.
+    # Legacy unpaid rows still receive one weekly invoice.
     boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     m1, m2 = priced.make_member(boss, "m1"), priced.make_member(boss, "m2")
-    reseller.grant_volume(boss, m1, 10)
-    reseller.grant_volume(boss, m2, 2.5)
-    reseller.grant_volume(boss, m1, 7.5)
+    _legacy_grant(priced, boss, m1, 10)
+    _legacy_grant(priced, boss, m2, 2.5)
+    _legacy_grant(priced, boss, m1, 7.5)
     bot = FakeBot()
     assert run(reseller_billing.run_weekly(bot, STAMP, NOW)) == 1
     [invoice] = _invoices()
@@ -429,17 +436,17 @@ def test_the_weekly_invoice_is_exactly_gb_times_price_and_marks_the_rows(priced)
 def test_the_weekly_invoice_is_idempotent_and_later_grants_wait_for_the_next_week(priced):
     boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     member = priced.make_member(boss, "m1")
-    reseller.grant_volume(boss, member, 10)
+    _legacy_grant(priced, boss, member, 10)
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))  # a second run the same Friday
     assert len(_invoices()) == 1
-    reseller.grant_volume(boss, member, 4)  # after the invoice
+    reseller.grant_volume(boss, member, 4)  # new grants are paid from balance, not deferred
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))  # same stamp again: still one invoice
     assert len(_invoices()) == 1
-    assert priced.one("SELECT COUNT(*) AS n FROM reseller_grants WHERE invoice_id IS NULL")["n"] == 1
+    assert priced.one("SELECT COUNT(*) AS n FROM reseller_grants WHERE invoice_id IS NULL")["n"] == 0
     run(reseller_billing.run_weekly(FakeBot(), "2026-51", NOW + timedelta(days=7)))
     invoices = _invoices()
-    assert [i["amount"] for i in invoices] == [30000, 12000]
+    assert [i["amount"] for i in invoices] == [30000]
     assert priced.one("SELECT COUNT(*) AS n FROM reseller_grants WHERE invoice_id IS NULL")["n"] == 0
 
 
@@ -454,7 +461,7 @@ def test_no_grants_means_no_invoice_and_no_message(priced):
 def test_a_revoked_reseller_still_owes_what_they_handed_out(priced):
     boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     member = priced.make_member(boss, "m1")
-    reseller.grant_volume(boss, member, 10)
+    _legacy_grant(priced, boss, member, 10)
     run(reseller.revoke(boss))
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
     assert [i["amount"] for i in _invoices()] == [30000]
@@ -463,7 +470,7 @@ def test_a_revoked_reseller_still_owes_what_they_handed_out(priced):
 def test_a_reseller_without_a_telegram_id_is_skipped_and_the_grants_wait(priced):
     no_tg = priced.make_reseller("notg", billing="billed_later")
     member = priced.make_member(no_tg, "m1")
-    reseller.grant_volume(no_tg, member, 10)
+    _legacy_grant(priced, no_tg, member, 10)
     bot = FakeBot()
     run(reseller_billing.run_weekly(bot, STAMP, NOW))
     assert _invoices() == []
@@ -475,7 +482,7 @@ def test_a_reseller_without_a_telegram_id_is_skipped_and_the_grants_wait(priced)
 
 def test_with_no_price_set_nothing_is_invoiced_and_the_grants_wait(rs):
     boss = rs.make_reseller("boss", telegram_id=900, billing="billed_later")
-    reseller.grant_volume(boss, rs.make_member(boss, "m1"), 10)
+    _legacy_grant(rs, boss, rs.make_member(boss, "m1"), 10)
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
     assert _invoices() == []
     assert rs.one("SELECT COUNT(*) AS n FROM reseller_grants WHERE invoice_id IS NULL")["n"] == 1
@@ -483,7 +490,7 @@ def test_with_no_price_set_nothing_is_invoiced_and_the_grants_wait(rs):
 
 def test_an_observer_reseller_is_never_invoiced(priced):
     boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
-    reseller.grant_volume(boss, priced.make_member(boss, "m1"), 10)
+    _legacy_grant(priced, boss, priced.make_member(boss, "m1"), 10)
     db.mark_observer_admin("boss")
     assert db.is_observer_admin("boss")
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
@@ -529,7 +536,7 @@ def test_the_weekly_tick_bills_resellers_once_per_week(priced, monkeypatch):
     monkeypatch.setattr(weekly, "datetime", Clock)
     boss = priced.make_reseller("boss", telegram_id=900, billing="billed_later")
     member = priced.make_member(boss, "m1")
-    reseller.grant_volume(boss, member, 10)
+    _legacy_grant(priced, boss, member, 10)
     bot = FakeBot()
     run(weekly.tick(bot))
     run(weekly.tick(bot))
@@ -588,6 +595,21 @@ def test_a_metered_reseller_is_not_invoiced_for_grants_and_counts_all_member_usa
     run(reseller_billing.run_weekly(FakeBot(), STAMP, NOW))
     assert [i for i in _invoices() if i["week_stamp"] == "r:" + STAMP] == []
     assert marz.one("SELECT invoice_id FROM reseller_grants")["invoice_id"] == 0  # covered by metering, not billed
+
+
+def test_metered_reseller_enable_does_not_create_quota_credit(marz, monkeypatch):
+    boss = marz.make_reseller("boss", panels=["p1"], telegram_id=900)
+    FakeMarzban.counters = {"http://p1.test": {"boss": 0}}
+
+    async def outstanding_quota(*_args):
+        return [{"data_limit": 80 * GB, "used_traffic": 0}]
+
+    monkeypatch.setattr(metering, "_owned_users", outstanding_quota)
+    assert run(metering.preview_enable(boss))["credit_bytes"] == 0
+    info = run(metering.enable(boss, by=1, now=NOW))
+    assert info["credit_bytes"] == 0
+    with db._connect() as conn:
+        assert metering.account(conn, boss)["credit"] == 0
 
 
 def test_a_member_counter_reset_is_counted_from_zero_not_subtracted(marz):

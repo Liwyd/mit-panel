@@ -94,6 +94,7 @@ class PasswordInput(_Strict):
 class SettingsInput(_Strict):
     brand_name: str | None = Field(None, min_length=1, max_length=reseller.BRAND_MAX)
     theme: Literal["purple", "green", "blue", "gray"] | None = None
+    branding_enabled: bool | None = None
     bf_enabled: bool | None = None
     bf_ends_at: str | None = Field(None, max_length=40)
     inherit_occasions: bool | None = None
@@ -142,10 +143,12 @@ def read_me(me: dict = Depends(get_current_reseller)):
         },
         "settings": reseller.get_settings(rid),
         "branding": reseller.branding_of(me),
+        "branding_enabled": bool(me.get("branding_enabled", 1)),
         "bot": {"enabled": bool(me["bot_enabled"]), "username": me["bot_username"]},
         "panels": reseller.allowed_panels(rid),
         "stats": reseller.stats(rid),
         "login_links": reseller.login_links(me["slug"]),
+        "main_login_links": reseller.main_login_links(),
         "level": level,
         "can_appoint": level == 1,
         "has_bot_features": level == 1,
@@ -361,7 +364,7 @@ def delete_code(code: str, me: dict = Depends(get_top_level_reseller)):
 
 @router.get("/invoices", description="The weekly invoices the superadmin sent you")
 def list_invoices(me: dict = Depends(get_top_level_reseller)):
-    return _ok("ok", reseller.invoices_for(me["telegram_id"]))
+    return _ok("ok", reseller.invoices_for(me["telegram_id"], me["username"]))
 
 
 # ------------------------------------------------------------------ mit-seller bot requests

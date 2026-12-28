@@ -17,7 +17,9 @@ take back to normal mode is paid for. Their paid position is their balance
 (`admins.traffic`) plus the quota their live users still have left
 (Σ max(data_limit − used, 0)), and both switches keep it exact:
 
-* enabling turns the live users' remaining quota into `credit`. Usage is
+* standalone activation turns live users' remaining quota into `credit`.
+  Reseller activation starts with zero credit, since allocation limits are
+  independent of the subtree's actual usage. Usage is
   covered by that credit first, then by the balance, and only the rest is
   invoiced — so a config sold before the mode is not billed a second time as
   its user consumes it;
@@ -399,8 +401,11 @@ async def preview_enable(admin_id: int) -> dict:
     """What enabling would start from, from fresh Marzban reads."""
     with db._connect() as conn:
         admin, panel = _check_can_enable(conn, admin_id)
+        is_reseller = conn.execute(
+            "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (admin_id,)
+        ).fetchone() is not None
     raw = _counter_for(await read_counters(panel), admin["username"])
-    credit = outstanding(await _owned_users(panel, admin["username"]))
+    credit = 0 if is_reseller else outstanding(await _owned_users(panel, admin["username"]))
     return {
         "username": admin["username"],
         "panel": panel["name"],
@@ -434,6 +439,11 @@ async def enable(admin_id: int, by: int | None, now: datetime | None = None) -> 
         admin, _ = _check_can_enable(conn, admin_id)
         _check_meter_members(conn, admin_id, member_counters)
         raw = info["counter_bytes"]
+        is_reseller = conn.execute(
+            "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (admin_id,)
+        ).fetchone() is not None
+        # Recheck the role under the write lock. Keep standalone metering unchanged.
+        credit = 0 if is_reseller else int(info["credit_bytes"])
         conn.execute(
             """INSERT INTO metered_accounts
                    (admin_id, username, panel, enabled, enabled_at, enabled_by, disabled_at,
@@ -447,13 +457,14 @@ async def enable(admin_id: int, by: int | None, now: datetime | None = None) -> 
                    billed_through = excluded.billed_through, credit = excluded.credit,
                    alert_reset_at = NULL""",
             (admin_id, admin["username"], admin["panel"], _iso(now), by, raw, raw, _iso(now), raw,
-             info["credit_bytes"]),
+             credit),
         )
-        _event(conn, admin_id, "enable", now, bytes_=raw, note=f"by {by}; credit {info['credit_bytes']}")
+        _event(conn, admin_id, "enable", now, bytes_=raw, note=f"by {by}; credit {credit}")
         if member_counters:
             reseller_metering.init_parts(conn, admin_id, member_counters)
     logger.info("metered billing enabled for %s at counter %s, credit %s",
-                info["username"], info["counter_bytes"], info["credit_bytes"])
+                info["username"], info["counter_bytes"], credit)
+    info["credit_bytes"] = credit
     return info
 
 

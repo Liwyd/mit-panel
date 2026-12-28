@@ -353,18 +353,28 @@ def _issue_invoice(admin, charged_bytes: int, debt_bytes: int) -> int | None:
     if amount <= 0:
         return None
 
-    return db.create_invoice(
-        telegram_id=admin.telegram_id,
-        amount=amount,
-        description=texts.USAGE_SYNC_INVOICE.format(
-            extra_gb=f"{bytes_to_gb(charged_bytes):.1f}",
-            debt_gb=f"{bytes_to_gb(debt_bytes):.1f}",
-        ),
-        due_at=due_at_for("today"),
-        admin_username=admin.username,
-        traffic_gb=bytes_to_gb(debt_bytes),
-        billing_kind="usage_traffic",
-    )
+    # A member's negative balance still prevents new users. Their parent
+    # replenishes it through a transfer, or pays for actual usage on the meter.
+    # Serialise against attach so the sweep cannot open a second payment path.
+    from backend.bot.consumption_ledger import transaction
+
+    with transaction() as conn:
+        if db._table_exists(conn, "admins") and conn.execute(
+            "SELECT 1 FROM admins a JOIN reseller_members m ON m.admin_id=a.id "
+            "WHERE a.username=?", (admin.username,)
+        ).fetchone():
+            return None
+        return db.insert_invoice(
+            conn, telegram_id=admin.telegram_id, amount=amount,
+            description=texts.USAGE_SYNC_INVOICE.format(
+                extra_gb=f"{bytes_to_gb(charged_bytes):.1f}",
+                debt_gb=f"{bytes_to_gb(debt_bytes):.1f}",
+            ),
+            due_at=due_at_for("today"),
+            admin_username=admin.username,
+            traffic_gb=bytes_to_gb(debt_bytes),
+            billing_kind="usage_traffic",
+        )
 
 
 def _slot_stamp(now: datetime) -> str:

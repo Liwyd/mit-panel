@@ -3,11 +3,12 @@
 import asyncio
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import text
 
-from backend.bot import db, panel_client, reseller, reseller_metering
+from backend.bot import db, panel_client, reseller, reseller_billing, reseller_metering
 from backend.bot.metering import MeteringError
 from backend.bot.reseller import GB, ResellerError
 from backend.bot.reseller_bots import sales
@@ -100,6 +101,33 @@ def test_recovery_scan_leaves_an_in_flight_create_alone(rs, monkeypatch):
     assert not worker.is_alive()
     assert outcome["row"]["username"] == "waiting"
     assert rs.one("SELECT traffic FROM admins WHERE id = ?", (root,))["traffic"] == 6 * GB
+
+
+def test_legacy_null_grants_in_metered_period_are_not_weekly_billed(rs):
+    root = rs.make_reseller("root", telegram_id=900)
+    member = rs.make_member(root, "member")
+    rs.execute(
+        "INSERT INTO metered_accounts (admin_id, username, panel, enabled, enabled_at) "
+        "VALUES (?, 'root', 'p1', 1, '2026-11-10T00:00:00+00:00')", (root,),
+    )
+    rs.execute(
+        "INSERT INTO metered_events (admin_id, kind, at) VALUES (?, 'enable', '2026-11-10T00:00:00+00:00')",
+        (root,),
+    )
+    rs.execute(
+        "INSERT INTO reseller_grants (reseller_id, admin_id, bytes, source, at, invoice_id) "
+        "VALUES (?, ?, ?, 'grant', '2026-11-01T00:00:00+00:00', NULL), "
+        "       (?, ?, ?, 'grant', '2026-11-15T00:00:00+00:00', NULL)",
+        (root, member, 10 * GB, root, member, 20 * GB),
+    )
+    result = reseller_billing.bill_one(
+        {"reseller_id": root, "username": "root", "telegram_id": 900},
+        "r:2026-51", datetime(2026, 12, 18, tzinfo=timezone.utc), 3000,
+    )
+    assert result.gb == 10
+    grants = rs.query("SELECT bytes, invoice_id FROM reseller_grants ORDER BY id")
+    assert grants[0]["invoice_id"] == result.invoice_id
+    assert grants[1]["invoice_id"] == reseller.METERED_COVERED
 
 
 def test_sale_reopens_with_password_if_balance_is_spent_during_username_check(rs, monkeypatch):

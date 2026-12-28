@@ -8,9 +8,9 @@ amount, consumption over a window is recoverable as:
 
 Daily snapshots of both numbers are taken by the hourly warning scan.
 
-A prepaid reseller passes volume down out of their own balance: those bytes
-drop `remaining` without raising the granted total, so they are taken out of
-the window too, using the cumulative transfers at each snapshot.
+Every non-metered reseller passes volume down out of their own balance: those
+bytes drop `remaining` without raising the granted total, so they are taken
+out of the window too, using cumulative transfers at each snapshot.
 """
 
 from __future__ import annotations
@@ -59,9 +59,9 @@ def forecast_for(username: str, remaining_bytes: int) -> dict | None:
     used = (first["traffic_bytes"] - last["traffic_bytes"]) + (
         last["initial_bytes"] - first["initial_bytes"]
     )
-    # A prepaid reseller's own balance drops by what they handed to their admins:
-    # that is a sale they already made, not their consumption. (Metered grants
-    # move no balance, so they never appear here.)
+    # A non-metered reseller's own balance drops by what they handed to their
+    # admins: that is a sale they already made, not their consumption. Metered
+    # grants move no balance, so they never appear here.
     used -= last["prepaid_bytes"] - first["prepaid_bytes"]
     # Returned traffic from deleted users can push this negative; that isn't
     # consumption, it's a refund.

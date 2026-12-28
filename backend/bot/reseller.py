@@ -12,13 +12,12 @@ Resellers form a tree: a member who is also an active reseller is a nested
 reseller, and `reseller_members.reseller_id` is the only parent link. Level 1
 is a reseller with no reseller above them.
 
-Billing (`billing_mode`): by default a reseller is prepaid, so handing out GB
-moves the same bytes out of their own `admins.traffic` in the same
-transaction. A metered reseller is billed for real usage of their whole
-subtree instead (backend/bot/reseller_metering.py), and one who is on
-consumption or weekly credit is invoiced weekly
-(backend/bot/reseller_billing.py). Every GB handed out is recorded in
-`reseller_grants` either way.
+Billing (`billing_mode`): every non-metered reseller pays from ordinary
+`admins.traffic` when handing out GB, including resellers enrolled in delayed
+or consumption billing. Metered resellers are billed for real usage across
+their whole subtree instead (backend/bot/reseller_metering.py). Every grant is
+recorded in `reseller_grants`; weekly invoices only settle legacy grants that
+predate the balance debit rule.
 
 The safety rule of this module: with no reseller rows, nothing here changes
 what any other code does. Every function the rest of the panel calls from a
@@ -61,7 +60,7 @@ MAX_CODES = 200
 # any more (`inherit_occasions` replaced it) and no screen sets them, but they
 # are still accepted so a client that predates the change does not break.
 SETTING_KEYS = (
-    "brand_name", "theme", "bf_enabled", "bf_ends_at", "inherit_occasions",
+    "brand_name", "theme", "branding_enabled", "bf_enabled", "bf_ends_at", "inherit_occasions",
     "card_number", "card_holder", "min_gb", "max_gb", "price_per_gb",
 )
 # reseller_grants.invoice_id of a grant that metered billing already covers.
@@ -70,7 +69,6 @@ METERED_COVERED = 0
 PREPAID_COVERED = -1
 
 BILLING_METERED = "metered"
-BILLING_LATER = "billed_later"
 BILLING_PREPAID = "prepaid"
 
 # The tree walks. UNION (not UNION ALL) is what makes them end even if the rows
@@ -268,6 +266,16 @@ def is_member(admin) -> bool:
     return reseller_of_admin(admin) is not None
 
 
+def requires_branded_login(username: str) -> bool:
+    """Whether this admin must use their reseller's login address.
+
+    Membership and billing remain unchanged when branding is switched off; the
+    setting only lets direct members use the main MIT address as well.
+    """
+    owner = reseller_of_admin(username)
+    return bool(owner and owner.get("branding_enabled", 1))
+
+
 def may_use_slug(username: str, slug: str) -> bool:
     """Whether this panel login belongs under `/r/<slug>/`: the reseller who
     owns that slug, or one of that reseller's direct members (a nested reseller
@@ -452,12 +460,17 @@ def subtree_member(reseller_id: int, admin_id: int) -> dict | None:
 
 
 def subtree_totals(reseller_id: int) -> dict:
-    """Admins below this reseller and the GB handed out anywhere in their tree."""
+    """Admins below this reseller and its own outbound allocations.
+
+    A nested reseller's later grants are separate allocations from that
+    reseller. Counting them in an ancestor's total would count the same
+    volume twice, and historical totals must not change when roles change.
+    """
     row = _read(
         DESCENDANTS_CTE +
-        "SELECT (SELECT COUNT(*) - 1 FROM down) AS n, COALESCE(SUM(g.bytes), 0) AS b "
-        "FROM reseller_grants g JOIN down ON g.reseller_id = down.id",
-        (reseller_id,), one=True,
+        "SELECT (SELECT COUNT(*) - 1 FROM down) AS n, "
+        "COALESCE((SELECT SUM(g.bytes) FROM reseller_grants g WHERE g.reseller_id = ?), 0) AS b",
+        (reseller_id, reseller_id), one=True,
     )
     return {"subtree_admins": row["n"] if row else 0,
             "subtree_granted_gb": round((row["b"] if row else 0) / GB, 2)}
@@ -532,16 +545,15 @@ def stats(reseller_id: int) -> dict:
     }
 
 
-def invoices_for(telegram_id: int | None, limit: int = 100) -> list[dict]:
-    """Invoices addressed to a Telegram id, newest first: what the superadmin
-    billed a reseller (the weekly grant invoices among them)."""
+def invoices_for(telegram_id: int | None, username: str, limit: int = 100) -> list[dict]:
+    """Only this panel’s bills. A Telegram identity may own several accounts."""
     if not telegram_id:
         return []
     rows = _read(
         "SELECT id, amount, description, due_at, status, created_at, paid_at, week_stamp, "
         "admin_username, usage_gb, traffic_gb FROM invoices WHERE telegram_id = ? "
-        "ORDER BY id DESC LIMIT ?",
-        (int(telegram_id), int(limit)),
+        "AND admin_username = ? ORDER BY id DESC LIMIT ?",
+        (int(telegram_id), username, int(limit)),
     )
     return [dict(r) for r in rows]
 
@@ -625,17 +637,28 @@ def billing_mode(conn, admin) -> str:
     mode = _other_billing_mode(conn, admin)
     if mode == "metered":
         return BILLING_METERED
-    return BILLING_LATER if mode else BILLING_PREPAID
+    # Delayed/consumption enrollment does not make reseller grants a new
+    # deferred sale. Every non-metered transfer is paid from ordinary balance.
+    return BILLING_PREPAID
+
+
+def _transferable_balance(conn, reseller_id: int) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(a.traffic, 0) - COALESCE(c.available_bytes, 0) AS t "
+        "FROM admins a LEFT JOIN consumption_accounts c ON c.admin_id = a.id WHERE a.id = ?",
+        (reseller_id,),
+    ).fetchone()
+    return max(int(row["t"]), 0) if row else 0
 
 
 def billing_info(reseller_id: int) -> tuple[str, int | None]:
-    """(mode, balance in bytes when prepaid else None), for the screens."""
+    """(mode, transferable bytes when non-metered; None when metered)."""
     with closing(db._connect()) as conn:
         mode = billing_mode(conn, reseller_id)
-        if mode != BILLING_PREPAID:
+        if mode == BILLING_METERED:
             return mode, None
-        row = conn.execute("SELECT COALESCE(traffic, 0) AS t FROM admins WHERE id = ?", (reseller_id,)).fetchone()
-    return mode, int(row["t"]) if row else 0
+        balance = _transferable_balance(conn, reseller_id)
+    return mode, balance
 
 
 def _insufficient(amount: int, balance: int) -> ResellerError:
@@ -646,37 +669,36 @@ def _insufficient(amount: int, balance: int) -> ResellerError:
 
 
 def ensure_balance(reseller_id: int, amount: int) -> None:
-    """Refuse early when a prepaid reseller cannot cover `amount`. Only a
+    """Refuse early when a non-metered reseller cannot cover `amount`. Only a
     courtesy: the debit itself checks again inside its own transaction."""
     mode, balance = billing_info(reseller_id)
-    if mode == BILLING_PREPAID and amount > 0 and balance < amount:
+    if mode != BILLING_METERED and amount > 0 and balance < amount:
         raise _insufficient(amount, balance)
 
 
 def check_balance(conn, reseller_id: int, amount: int) -> None:
     """The same refusal, but read inside the caller's own transaction, so a
     decision taken here cannot be overtaken by a grant in flight. Nothing is
-    moved; a non-prepaid reseller always passes."""
-    if amount <= 0 or billing_mode(conn, reseller_id) != BILLING_PREPAID:
+    moved; a metered reseller always passes."""
+    if amount <= 0 or billing_mode(conn, reseller_id) == BILLING_METERED:
         return
-    row = conn.execute(
-        "SELECT COALESCE(traffic, 0) AS t FROM admins WHERE id = ?", (reseller_id,)
-    ).fetchone()
-    balance = int(row["t"]) if row else 0
+    balance = _transferable_balance(conn, reseller_id)
     if balance < amount:
         raise _insufficient(amount, balance)
 
 
 def _debit(conn, reseller_id: int, amount: int) -> None:
-    """Take bytes out of a prepaid reseller's balance, inside the caller's
-    transaction; all of it or nothing. `initial_traffic` is left alone."""
+    """Take ordinary bytes out of a non-metered reseller's balance, inside
+    the caller's transaction; all of it or nothing. Consumption-credit bytes
+    are reserved, and `initial_traffic` is left alone."""
     done = conn.execute(
-        "UPDATE admins SET traffic = COALESCE(traffic, 0) - ? WHERE id = ? AND COALESCE(traffic, 0) >= ?",
-        (amount, reseller_id, amount),
+        "UPDATE admins SET traffic = COALESCE(traffic, 0) - ? "
+        "WHERE id = ? AND COALESCE(traffic, 0) - COALESCE((SELECT available_bytes "
+        "FROM consumption_accounts WHERE admin_id = ?), 0) >= ?",
+        (amount, reseller_id, reseller_id, amount),
     )
     if done.rowcount != 1:
-        row = conn.execute("SELECT COALESCE(traffic, 0) AS t FROM admins WHERE id = ?", (reseller_id,)).fetchone()
-        raise _insufficient(amount, int(row["t"]) if row else 0)
+        raise _insufficient(amount, _transferable_balance(conn, reseller_id))
 
 
 def _sweep_holds(conn) -> list[str]:
@@ -792,7 +814,7 @@ def branding_of(reseller: dict) -> dict:
 
 def branding_for_slug(slug: str) -> dict | None:
     row = get_by_slug(slug)
-    return _branding(row) if row else None
+    return _branding(row) if row and row.get("branding_enabled", 1) else None
 
 
 def branding_for_admin(admin) -> dict | None:
@@ -801,8 +823,10 @@ def branding_for_admin(admin) -> dict | None:
     clause, params = _admin_clause(admin)
     row = _reseller(_read(
         _RESELLER_SELECT + f"WHERE r.status = 'active' AND {clause}", params, one=True
-    )) or reseller_of_admin(admin)
-    return _branding(row) if row else None
+    ))
+    if row is None:
+        row = reseller_of_admin(admin)
+    return _branding(row) if row and row.get("branding_enabled", 1) else None
 
 
 def dashboard_context(admin_id: int) -> dict | None:
@@ -811,13 +835,15 @@ def dashboard_context(admin_id: int) -> dict | None:
     nested reseller is both, in their own branding."""
     owner = reseller_of_admin(admin_id)
     own = get_active(admin_id)
+    effective = own or owner
+    brand = _branding(effective) if effective and effective.get("branding_enabled", 1) else None
     if owner is not None:
-        out = {"member": True, "under_reseller": True, "branding": _branding(own or owner)}
+        out = {"member": True, "under_reseller": True, "branding": brand}
         if own is not None:
             out["reseller"] = True
         return out
     if own is not None:
-        return {"reseller": True, "branding": _branding(own)}
+        return {"reseller": True, "branding": brand}
     return None
 
 
@@ -855,11 +881,32 @@ def login_links(slug: str) -> list[str]:
     return links
 
 
+def _main_login_buttons() -> list[tuple[str, str]]:
+    from backend.bot import texts
+    from backend.utils.settings_store import DEFAULTS, get_settings
+
+    settings = get_settings()
+    buttons = []
+    for label, key in (
+        (texts.BTN_PANEL_LOGIN_VPN, "bot_panel_login_vpn_url"),
+        (texts.BTN_PANEL_LOGIN_DIRECT, "bot_panel_login_direct_url"),
+    ):
+        url = str(settings.get(key) or DEFAULTS.get(key) or "").strip()
+        if url.startswith(("https://", "http://")) and all(url != existing for _, existing in buttons):
+            buttons.append((label, url))
+    return buttons
+
+
+def main_login_links() -> list[str]:
+    """The configured main MIT panel login URLs, including configured paths."""
+    return [url for _, url in _main_login_buttons()]
+
+
 def login_buttons(slug: str) -> list[tuple[str, str]]:
     """The login addresses of `login_links` as (label, url) for the link
     buttons of a reseller's bot, labelled and ordered like the main bot's
-    `panel_login_kb` (VPN first, then direct). The address is always the
-    reseller's `/r/<slug>/login`, never the panel's own path.
+    `panel_login_kb` (VPN first, then direct). Only an explicit opt-out
+    from branding exposes the main login paths.
 
     Identical addresses are offered once. When neither of the two settings
     gives an address, the general panel link is used, under one generic label.
@@ -867,6 +914,10 @@ def login_buttons(slug: str) -> list[tuple[str, str]]:
     from backend.bot import texts
     from backend.bot.config import bot_config
     from backend.utils.settings_store import DEFAULTS, get_settings
+
+    reseller_row = get_by_slug(slug)
+    if reseller_row is not None and not reseller_row.get("branding_enabled", 1):
+        return _main_login_buttons()
 
     settings = get_settings()
 
@@ -1168,61 +1219,120 @@ def disable_bot(reseller_id: int, token: str) -> bool:
 # ------------------------------------------------------------------ members
 
 
-async def attach(reseller_id: int, admin_id: int, by: int | None = None) -> dict:
-    """Make an existing sub-admin a member. Refused when it would break a
-    billing rule: members are prepaid volume only, never metered, on
-    consumption or weekly credit, and a reseller can't be someone's member."""
+def _transfer_plan(conn, reseller_id: int, admin_id: int) -> dict:
+    """Use the same checks for the read-only preview and the final write."""
+    def one(sql, *args):
+        return conn.execute(sql, args).fetchone()
+
+    owner = one("SELECT a.telegram_id FROM resellers r JOIN admins a ON a.id=r.admin_id "
+                "WHERE r.admin_id=? AND r.status='active'", reseller_id)
+    if owner is None:
+        raise ResellerError("not_found", "No such active reseller")
+    member = one("SELECT * FROM admins WHERE id=?", admin_id)
+    if not member:
+        raise ResellerError("not_found", "No such admin")
+    if admin_id == reseller_id:
+        raise ResellerError("invalid", "A reseller cannot be their own member")
+    username = member["username"]
+    blockers = []
+    if one("SELECT 1 FROM resellers WHERE admin_id=? AND status='active'", admin_id):
+        blockers.append("این ادمین نمایندهٔ فعال است.")
+    if one("SELECT 1 FROM reseller_members WHERE admin_id=?", admin_id):
+        blockers.append("این ادمین از قبل زیرمجموعهٔ یک نماینده است.")
+    if one("SELECT 1 FROM reseller_reservations WHERE username=?", username):
+        blockers.append("ساخت این پنل هنوز تمام نشده است.")
+    if not one("SELECT 1 FROM panels WHERE name=? AND panel_type='marzban' AND is_active=1 "
+               "AND username<>?", member["panel"], username):
+        blockers.append("پنل مرزبان غیرفعال، نامعتبر یا متعلق به حساب سرویس است.")
+
+    weekly = one("SELECT mode FROM weekly_payment WHERE username=? AND enabled=1", username)
+    debt = one("SELECT amount FROM debts WHERE username=?", username)
+    invoices = one("SELECT COALESCE(SUM(amount),0), SUM(CASE WHEN traffic_gb>0 THEN amount ELSE 0 END) "
+                   "FROM invoices WHERE admin_username=? AND status='pending'", username)
+    # Old obligations stay with their original owner. An outstanding sale that
+    # delivers new quota on payment could bypass the parent after transfer.
+    if invoices[1]:
+        blockers.append(f"فاکتور باز با تحویل حجم به مبلغ {invoices[1]:,} تومان باید تعیین تکلیف شود.")
+    pending = one("SELECT COUNT(*), SUM(toman_amount) FROM topup_requests "
+                  "WHERE admin_username=? AND status='pending' AND kind='topup'", username)
+    if pending[0]:
+        blockers.append(f"{pending[0]} رسید شارژ به مبلغ {pending[1]:,} تومان در انتظار بررسی است.")
+    traffic = int(member["traffic"] or 0)
+
+    def estimate(amount_bytes):
+        try:
+            price = db.get_effective_price(username)
+        except (ValueError, TypeError):
+            price = 0
+        if not math.isfinite(price) or price <= 0:
+            return " نرخ معتبر برای محاسبهٔ مبلغ ثبت نشده است."
+        return f" برآورد با نرخ فعلی {round(max(0, amount_bytes) / GB * price):,} تومان."
+
+    meter = one('SELECT credit, last_raw + "offset" - billed_through FROM metered_accounts '
+                'WHERE admin_id=? AND enabled=1', admin_id)
+    if meter:
+        blockers.append(
+            f"ابتدا مصرف ویژه را تسویه کنید. مصرف ثبت‌شدهٔ دوره {max(0, meter[1]) / GB:,.3f} "
+            f"گیگ و اعتبار {meter[0] / GB:,.3f} گیگ است. مبلغ قطعی به خواندن مرزبان وابسته است."
+            + estimate(meter[1] - meter[0] - max(0, traffic))
+        )
+    account = one("SELECT available_bytes, unbilled_deficit_bytes FROM consumption_accounts WHERE admin_id=?", admin_id)
+    if account:
+        allocated = one("SELECT COALESCE(SUM(billable_bytes),0) FROM consumption_allocations "
+                        "WHERE admin_id=? AND state='open'", admin_id)[0]
+        returns = one("SELECT COALESCE(SUM(r.available_bytes),0) FROM consumption_returns r "
+                      "LEFT JOIN invoices i ON i.id=r.invoice_id WHERE r.admin_id=? "
+                      "AND (r.invoice_id IS NULL OR i.status='paid')", admin_id)[0]
+        blockers.append(
+            f"دفتر مصرف اعتباری باید جداگانه بسته شود. اعتبار {account[0] / GB:,.3f}، "
+            f"کسری {account[1] / GB:,.3f} و تخصیص تسویه‌نشده {allocated / GB:,.3f} گیگ."
+            + estimate(allocated - returns)
+        )
+    if traffic < 0:
+        blockers.append(f"کسری سهمیهٔ قبلی {-traffic / GB:,.3f} گیگ باید پیش از انتقال تعیین تکلیف شود."
+                        + estimate(-traffic))
+    return {
+        "admin_id": admin_id, "username": username, "panel": member["panel"],
+        "traffic_bytes": traffic, "initial_bytes": int(member["initial_traffic"] or 0),
+        "weekly_mode": weekly[0] if weekly else None,
+        "debt_toman": int(debt[0]) if debt else 0, "pending_invoices_toman": invoices[0],
+        "shared_telegram": bool(owner[0] and owner[0] == member["telegram_id"]),
+        "billing": billing_mode(conn, reseller_id),
+        "blockers": blockers, "can_attach": not blockers,
+    }
+
+
+def preview_attach(reseller_id: int, admin_id: int) -> dict:
+    with closing(db._connect()) as conn:
+        conn.execute("BEGIN")
+        return _transfer_plan(conn, reseller_id, admin_id)
+
+
+async def attach(reseller_id: int, admin_id: int, by: int | None = None, *, confirm_transfer: bool = False) -> dict:
+    """Move an account without selling or reclassifying its existing quota."""
     from backend.bot import reseller_metering
 
-    with closing(db._connect()) as conn:
-        owner = conn.execute(
-            "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (reseller_id,)
-        ).fetchone()
-        if owner is None:
-            raise ResellerError("not_found", "No such reseller")
-        admin = conn.execute("SELECT * FROM admins WHERE id = ?", (admin_id,)).fetchone()
-        if admin is None:
-            raise ResellerError("not_found", "No such admin")
-        if admin_id == reseller_id:
-            raise ResellerError("invalid", "A reseller cannot be their own member")
-        if conn.execute(
-            "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (admin_id,)
-        ).fetchone():
-            raise ResellerError("conflict", "A reseller cannot be attached to another reseller")
-        if conn.execute("SELECT 1 FROM reseller_members WHERE admin_id = ?", (admin_id,)).fetchone():
-            raise ResellerError("conflict", "This admin already belongs to a reseller")
-        mode = _other_billing_mode(conn, admin)
-        if mode:
-            raise ResellerError("conflict", f"This admin is on {mode} billing; turn it off first")
-        member = {"admin_id": admin["id"], "username": admin["username"], "panel": admin["panel"]}
-
+    plan = preview_attach(reseller_id, admin_id)
+    if plan["blockers"]:
+        raise ResellerError("conflict", " ".join(plan["blockers"]))
+    if plan["weekly_mode"] and not confirm_transfer:
+        raise ResellerError("conflict", "برای توقف خرید اعتباری مستقیم، انتقال را تأیید کنید.")
     root = root_of(reseller_id)
-    baseline = await reseller_metering.baseline_for_attach(root, member)
+    baseline = await reseller_metering.baseline_for_attach(root, plan)
     try:
         with transaction() as conn:
-            # Again, inside the write: the awaited read left room for a change.
-            if not conn.execute(
-                "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (reseller_id,)
-            ).fetchone() or root_of(reseller_id) != root:
-                raise ResellerError("conflict", "The reseller changed meanwhile; try again")
-            if conn.execute(
-                "SELECT 1 FROM resellers WHERE admin_id = ? AND status = 'active'", (admin_id,)
-            ).fetchone():
-                raise ResellerError("conflict", "A reseller cannot be attached to another reseller")
-            if (billing_mode(conn, root) == BILLING_METERED) != (baseline is not None):
-                raise ResellerError("conflict", "Metered billing changed during attachment; try again")
-            current = conn.execute("SELECT * FROM admins WHERE id = ?", (admin_id,)).fetchone()
-            if conn.execute(
-                "SELECT 1 FROM reseller_reservations WHERE username = ?", (member["username"],)
-            ).fetchone():
-                raise ResellerError("conflict", "This member is still being created")
-            if (not current or current["username"] != member["username"]
-                    or current["panel"] != member["panel"] or _other_billing_mode(conn, current)):
-                raise ResellerError("conflict", "The member or billing mode changed; try again")
+            current = _transfer_plan(conn, reseller_id, admin_id)
+            if current["blockers"]:
+                raise ResellerError("conflict", " ".join(current["blockers"]))
+            if (root_of(reseller_id) != root
+                    or (billing_mode(conn, root) == BILLING_METERED) != (baseline is not None)
+                    or any(current[k] != plan[k] for k in ("username", "panel", "weekly_mode", "billing"))):
+                raise ResellerError("conflict", "وضعیت پنل یا نماینده تغییر کرد. دوباره بررسی کنید.")
+            if current["weekly_mode"]:
+                conn.execute("UPDATE weekly_payment SET enabled=0 WHERE username=?", (plan["username"],))
             conn.execute(
                 "INSERT INTO reseller_members (admin_id, reseller_id, attached_at, attached_by) "
-                "VALUES (?, ?, ?, ?)",
-                (admin_id, reseller_id, _now(), by),
+                "VALUES (?, ?, ?, ?)", (admin_id, reseller_id, _now(), by),
             )
             reseller_metering.add_part(conn, root, admin_id, baseline)
     except sqlite3.IntegrityError:
@@ -1445,7 +1555,7 @@ def grant_volume(
         if claim is not None:
             claim(conn)
         mode = billing_mode(conn, reseller_id)
-        prepaid = mode == BILLING_PREPAID
+        prepaid = mode != BILLING_METERED
         if prepaid:
             _debit(conn, reseller_id, amount)
         conn.execute(
@@ -1453,11 +1563,7 @@ def grant_volume(
             "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
             (amount, amount, member_id),
         )
-        covered = (
-            PREPAID_COVERED if prepaid
-            else METERED_COVERED if mode == BILLING_METERED
-            else None
-        )
+        covered = PREPAID_COVERED if prepaid else METERED_COVERED
         record_grant(conn, reseller_id, member_id, amount, source, covered)
         new_traffic = int(member["traffic"] or 0) + amount
     try:
@@ -1519,7 +1625,7 @@ async def create_member(
                 raise ResellerError("conflict", "Member limit reached")
             if panel not in allowed_panels(reseller_id, conn=conn):
                 raise ResellerError("forbidden", "That panel is not assigned to you")
-            debited = amount if billing_mode(conn, reseller_id) == BILLING_PREPAID else 0
+            debited = amount if billing_mode(conn, reseller_id) != BILLING_METERED else 0
             if debited:
                 _debit(conn, reseller_id, debited)
             reservation = conn.execute(
@@ -1640,7 +1746,7 @@ def _settle_reservation(reservation_id: int, *, ours: bool = False) -> int | Non
         covered = (
             PREPAID_COVERED if found["debited"]
             else METERED_COVERED if billing_mode(conn, reseller_id) == BILLING_METERED
-            else None
+            else None  # legacy, interrupted credit sale with no balance debit
         )
         record_grant(conn, reseller_id, admin["id"], found["bytes"], "create", covered)
         conn.execute("DELETE FROM reseller_reservations WHERE id = ?", (reservation_id,))
@@ -1830,6 +1936,7 @@ def get_settings(reseller_id: int) -> dict:
     return {
         "brand_name": row["brand_name"] or row["username"],
         "theme": row["theme"],
+        "branding_enabled": bool(row.get("branding_enabled", 1)),
         "bf_enabled": bool(row["bf_enabled"]),
         "bf_ends_at": row["bf_ends_at"],
         "inherit_occasions": bool(row.get("inherit_occasions")),
@@ -1858,6 +1965,10 @@ def update_settings(reseller_id: int, patch: dict) -> dict:
             if value not in THEMES:
                 raise ResellerError("invalid", f"theme must be one of {', '.join(THEMES)}")
             merged[key] = value
+        elif key == "branding_enabled":
+            if not isinstance(value, bool):
+                raise ResellerError("invalid", "branding_enabled must be true or false")
+            merged[key] = value
         elif key == "bf_enabled":
             if not isinstance(value, bool):
                 raise ResellerError("invalid", "bf_enabled must be true or false")
@@ -1885,10 +1996,11 @@ def update_settings(reseller_id: int, patch: dict) -> dict:
     with transaction() as conn:
         conn.execute(
             "UPDATE resellers SET brand_name = ?, theme = ?, bf_enabled = ?, bf_ends_at = ?, "
-            "inherit_occasions = ?, "
+            "branding_enabled = ?, inherit_occasions = ?, "
             "card_number = ?, card_holder = ?, min_gb = ?, max_gb = ?, price_per_gb = ?, updated_at = ? "
             "WHERE admin_id = ?",
             (merged["brand_name"], merged["theme"], 1 if merged["bf_enabled"] else 0, merged["bf_ends_at"],
+             1 if merged["branding_enabled"] else 0,
              1 if merged["inherit_occasions"] else 0,
              merged["card_number"], merged["card_holder"], merged["min_gb"], merged["max_gb"],
              merged["price_per_gb"], _now(), reseller_id),

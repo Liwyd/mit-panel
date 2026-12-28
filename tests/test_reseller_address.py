@@ -404,3 +404,15 @@ def test_with_no_resellers_every_login_and_token_works_on_the_main_address(clien
     assert login(client, P, "solo").status_code == 200
     assert banner(client, P, "solo").status_code == 404
     assert banner(client, P, "root", "superadmin").status_code == 404
+
+
+def test_main_brand_preserves_old_bookmarks_and_member_passwords(built, tier):
+    reseller.update_settings(tier["boss"], {"branding_enabled": False})
+    page = built.get("/r/boss/login")
+    assert page.status_code == 200 and "window.__BRAND__" not in page.text
+    assert built.get("/r/boss/manifest.webmanifest").json()["name"] == "mit panel"
+    for base in (P, "/r/boss"):
+        assert login(built, base, "mine").status_code == 200
+    assert login(built, "/r/boss", "theirs").status_code == 401
+    reseller.update_settings(tier["boss"], {"branding_enabled": True})
+    assert login(built, P, "mine").status_code == 403

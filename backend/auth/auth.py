@@ -99,13 +99,13 @@ def reseller_link_required() -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="reseller_link")
 
 
-def _is_member_safely(username: str) -> bool:
-    """Membership for the main-path rule. Fails open: a hiccup reading the
-    reseller tables must never lock an ordinary admin out of the main panel."""
+def _requires_reseller_brand_safely(username: str) -> bool:
+    """Whether this account must use its reseller's address. Fails open on a
+    reseller-table hiccup so ordinary admins are not locked out of MIT."""
     try:
         from backend.bot import reseller
 
-        return reseller.is_member(username)
+        return reseller.requires_branded_login(username)
     except Exception:
         logger.exception("reseller membership lookup failed; allowing main-path access")
         return False
@@ -133,7 +133,7 @@ def get_current_admin(
         # gets the same 401 as any other stranger, so the path reveals nothing).
         slug = reseller_slug_of(request)
         if slug is None:
-            if payload.get("role") == "admin" and _is_member_safely(username):
+            if payload.get("role") == "admin" and _requires_reseller_brand_safely(username):
                 raise reseller_link_required()
         else:
             from backend.bot import reseller
@@ -271,7 +271,7 @@ async def login_for_access_token(
     # The password is right, so it is safe to say where this login belongs: a
     # reseller's member signs in on their reseller's own address, never here.
     if slug is None:
-        if _is_member_safely(admin.username):
+        if _requires_reseller_brand_safely(admin.username):
             logger.info(f"Member login on the main address refused: {admin.username}")
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -319,7 +319,9 @@ async def login_for_access_token(
 
         own = reseller.active_by_username(admin.username)
         if own is not None:
-            data["branding"] = reseller.branding_of(own)
+            branding = reseller.branding_for_admin(admin.id)
+            if branding is not None:
+                data["branding"] = branding
     except Exception:
         logger.exception("could not attach the reseller's branding to the login")
     return JSONResponse(

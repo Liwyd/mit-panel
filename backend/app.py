@@ -229,6 +229,12 @@ def _render_index(slug: str | None, brand: dict | None) -> str | None:
     return page
 
 
+def _uses_main_brand(slug: str) -> bool:
+    # A disabled brand retains its old address. Revoked addresses still 404.
+    row = reseller.get_by_slug(slug)
+    return bool(row and not row.get("branding_enabled", 1))
+
+
 def _not_found() -> JSONResponse:
     return JSONResponse({"detail": "Not Found"}, status_code=404)
 
@@ -243,6 +249,8 @@ async def serve_frontend(request: Request, path_name: str = ""):
             # An installed app is named after the reseller, not after MIT.
             brand = await run_in_threadpool(reseller.branding_for_slug, slug)
             if brand is None:
+                if await run_in_threadpool(_uses_main_brand, slug):
+                    return FileResponse(public_file, media_type=_PUBLIC_MEDIA_TYPES[".webmanifest"])
                 return _not_found()
             try:
                 manifest = json.loads(public_file.read_text(encoding="utf-8"))
@@ -261,7 +269,7 @@ async def serve_frontend(request: Request, path_name: str = ""):
         brand = None
         if slug is not None:
             brand = await run_in_threadpool(reseller.branding_for_slug, slug)
-            if brand is None:  # revoked between the middleware's check and now
+            if brand is None and not await run_in_threadpool(_uses_main_brand, slug):
                 return _not_found()
         page = _render_index(slug, brand)
         if page is not None:

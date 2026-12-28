@@ -310,9 +310,8 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (reseller_id, panel_name)
         );
         CREATE TABLE IF NOT EXISTS reseller_grants (
-            -- Every GB a reseller hands out, billed to them later in one
-            -- weekly invoice. invoice_id: NULL = not invoiced yet, 0 = covered
-            -- by metered billing (never invoiced), anything else = the invoice.
+            -- invoice_id: NULL = legacy unbilled, 0 = covered by metering,
+            -- -1 = debited at transfer, positive = historical invoice id.
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             reseller_id INTEGER NOT NULL,
             admin_id INTEGER NOT NULL,
@@ -425,6 +424,7 @@ def _init_reseller_schema(conn: sqlite3.Connection) -> None:
     # discounts). bf_enabled / bf_ends_at above are the old per-reseller switch,
     # kept in the table but no longer read.
     _ensure_column(conn, "resellers", "inherit_occasions", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "resellers", "branding_enabled", "INTEGER NOT NULL DEFAULT 1")
 
 
 def init_db() -> None:
@@ -1394,6 +1394,27 @@ def approve_invoice_receipt(request_id: int, reviewer_id: int) -> dict | None:
         return result
 
 
+def _main_bot_purchase_blocked_for_reseller_member(
+    conn: sqlite3.Connection, admin_id: int
+) -> bool:
+    """Block all attached members' main-bot top-ups.
+
+    Receipt and wallet/weekly paths share this transaction guard, so a stale
+    keyboard or delayed approval cannot bypass the reseller's billing route.
+    Root resellers have no parent membership and can buy personally; nested
+    resellers are members of their parent and use that parent's route.
+    """
+    # A root reseller is not a member, so their personal panel remains usable
+    # from the main bot. A nested reseller is also a member of its parent and
+    # therefore follows the parent's billing route, including on their own ID.
+    return conn.execute(
+        "SELECT 1 FROM reseller_members m "
+        "JOIN resellers r ON r.admin_id = m.reseller_id AND r.status = 'active' "
+        "WHERE m.admin_id = ? LIMIT 1",
+        (admin_id,),
+    ).fetchone() is not None
+
+
 def approve_topup_receipt(request_id: int, reviewer_id: int) -> dict | None:
     """Approve a card top-up and commit local quota, ledger, and cash together."""
     now = datetime.now(timezone.utc).isoformat()
@@ -1414,6 +1435,8 @@ def approve_topup_receipt(request_id: int, reviewer_id: int) -> dict | None:
         ).fetchone()
         if not admin:
             raise ValueError("panel is not owned by the receipt account")
+        if _main_bot_purchase_blocked_for_reseller_member(conn, admin["id"]):
+            raise ValueError("reseller members must purchase through their reseller")
         if conn.execute(
             "SELECT 1 FROM metered_accounts WHERE admin_id = ? AND enabled = 1 LIMIT 1",
             (admin["id"],),
@@ -3675,6 +3698,7 @@ SETTLEMENT_METHOD = "settlement"
 WALLET_CHARGE_METHOD = "wallet_charge"
 # Traffic the superadmin handed over without charging: part of a panel's
 # history, but not a sale.
+METERED_CAPACITY_METHOD = "metered_capacity"
 GRANT_METHOD = "grant"
 GRANT_REVERSAL_METHOD = "grant_reversal"
 # Black Friday purchases: real takings, kept apart from "card"/"wallet" so the
@@ -3690,7 +3714,7 @@ DEBT_WAIVER_METHOD = "debt_waiver"
 # Ledger entries that are payments rather than sales, kept out of the takings.
 PAYMENT_METHODS = (SETTLEMENT_METHOD, WALLET_CHARGE_METHOD)
 # Everything in the ledger that isn't takings.
-NOT_SALES = (GRANT_METHOD, GRANT_REVERSAL_METHOD, *PAYMENT_METHODS, BF_DISCOUNT_METHOD, DEBT_WAIVER_METHOD)
+NOT_SALES = (METERED_CAPACITY_METHOD, GRANT_METHOD, GRANT_REVERSAL_METHOD, *PAYMENT_METHODS, BF_DISCOUNT_METHOD, DEBT_WAIVER_METHOD)
 
 
 @dataclass
@@ -3928,6 +3952,8 @@ def complete_topup_purchase(
         ).fetchone()
         if admin is None:
             raise ValueError("panel is not owned by this Telegram account")
+        if _main_bot_purchase_blocked_for_reseller_member(conn, admin["id"]):
+            raise ValueError("reseller members must purchase through their reseller")
         if conn.execute(
             "SELECT 1 FROM metered_accounts WHERE admin_id = ? AND enabled = 1 LIMIT 1",
             (admin["id"],),
@@ -4030,7 +4056,7 @@ def grant_admin_traffic(
     allocate_invoice_id: int | None = None, allocate_outstanding: bool = False,
     expected_telegram_id: int | None = None, expected_outstanding: list[dict] | None = None,
 ) -> dict:
-    """Grant manual traffic and record its free-volume ledger row atomically."""
+    """Record manual traffic as a gift or metered capacity in the same transaction."""
     try:
         amount_gb = float(amount_gb)
     except (TypeError, ValueError):
@@ -4090,9 +4116,16 @@ def grant_admin_traffic(
             "initial_traffic = COALESCE(initial_traffic, 0) + ? WHERE id = ?",
             (bytes_to_grant, bytes_to_grant, admin["id"]),
         )
+        # A manual limit increase under a usage meter is capacity. Counting
+        # it as a free gift would cost the same traffic again on settlement.
+        capacity = allocate_invoice_id is None and not allocate_outstanding and conn.execute(
+            "SELECT 1 FROM reseller_meter_parts p JOIN metered_accounts m "
+            "ON m.admin_id=p.reseller_id AND m.enabled=1 WHERE p.admin_id=?",
+            (admin["id"],),
+        ).fetchone() is not None
         _record_sale_conn(
             conn, telegram_id=admin["telegram_id"], username=username, gb=amount_gb,
-            amount=0, method=GRANT_METHOD, source_type=source_type,
+            amount=0, method=METERED_CAPACITY_METHOD if capacity else GRANT_METHOD, source_type=source_type,
             source_id=source_id, created_at=now, source_event_at=now,
             revenue_class="adjustment",
         )

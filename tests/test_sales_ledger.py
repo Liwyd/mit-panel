@@ -136,7 +136,7 @@ def test_settlements_are_recorded_but_stay_out_of_a_panels_history(ledger):
     everything = ledger.list_sales_since("1970-01-01T00:00:00+00:00")
     assert {s.method for s in everything} == {"weekly", "settlement"}
     assert ledger.NOT_SALES == (
-        "grant", "grant_reversal", "settlement", "wallet_charge", "bf_discount", "debt_waiver"
+        "metered_capacity", "grant", "grant_reversal", "settlement", "wallet_charge", "bf_discount", "debt_waiver"
     )
 
 
@@ -209,6 +209,30 @@ def test_weekly_credit_grant_and_receivable_are_atomic_and_idempotent(ledger):
     with ledger._connect() as conn:
         admin = conn.execute("SELECT traffic, initial_traffic FROM admins WHERE username='alice'").fetchone()
     assert tuple(admin) == (1000 * 1024**3, 1000 * 1024**3)
+
+
+def test_reseller_members_cannot_bypass_parent_billing_in_main_bot(ledger):
+    _create_admin(ledger)
+    _create_admin(ledger, telegram_id=222, username="boss")
+    with ledger._connect() as conn:
+        conn.execute("INSERT INTO resellers (admin_id, status) VALUES (2, 'active')")
+        conn.execute(
+            "INSERT INTO reseller_members (admin_id, reseller_id) VALUES (1, 2)"
+        )
+
+    with pytest.raises(ValueError, match="reseller members"):
+        ledger.complete_topup_purchase(
+            telegram_id=111, username="alice", paid_gb=1, amount=1000,
+            method="wallet", source_type="wallet_offer", source_id="member-offer",
+            wallet_debit=True,
+        )
+    request_id = ledger.create_request(
+        admin_telegram_id=111, admin_username="alice", requested_gb=1,
+        toman_amount=1000, receipt_path="receipt.jpg",
+    )
+    with pytest.raises(ValueError, match="reseller members"):
+        ledger.approve_topup_receipt(request_id, 999)
+    assert ledger.get_request(request_id).status == "pending"
 
 
 def test_wallet_topup_rolls_back_every_local_change_on_insufficient_wallet(ledger):

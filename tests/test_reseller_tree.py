@@ -517,14 +517,16 @@ def test_the_web_api_promotes_and_demotes_only_direct_members(client, tree):
 
 def test_the_superadmin_list_carries_the_tree_and_the_subtree_totals(client, tree):
     reseller.grant_volume(tree.alpha, tree.alpha2, 40)
+    reseller.grant_volume(tree.alpha, tree.bravo, 10)
+    reseller.grant_volume(tree.bravo, tree.charlie, 5)
     body = client.get(f"{P}/superadmin/resellers", headers=auth("root", "superadmin")).json()["data"]
     by_name = {r["username"]: r for r in body}
     assert by_name["alpha"]["level"] == 1 and by_name["alpha"]["parent_id"] is None
     assert by_name["alpha"]["parent_username"] is None
-    assert by_name["alpha"]["subtree_admins"] == 3 and by_name["alpha"]["subtree_granted_gb"] == 40.0
+    assert by_name["alpha"]["subtree_admins"] == 3 and by_name["alpha"]["subtree_granted_gb"] == 50.0
     assert by_name["bravo"]["level"] == 2 and by_name["bravo"]["parent_id"] == tree.alpha
     assert by_name["bravo"]["parent_username"] == "alpha"
-    assert by_name["bravo"]["subtree_admins"] == 1 and by_name["bravo"]["subtree_granted_gb"] == 0.0
+    assert by_name["bravo"]["subtree_admins"] == 1 and by_name["bravo"]["subtree_granted_gb"] == 5.0
     assert by_name["delta"]["level"] == 1 and by_name["delta"]["subtree_admins"] == 1
 
 
@@ -571,10 +573,31 @@ def test_the_billing_mode_of_every_kind_of_reseller(rs):
     with rs.db._connect() as conn:
         assert reseller.billing_mode(conn, plain) == reseller.BILLING_PREPAID
         assert reseller.billing_mode(conn, metered) == reseller.BILLING_METERED
-        assert reseller.billing_mode(conn, later) == reseller.BILLING_LATER
-        assert reseller.billing_mode(conn, weekly) == reseller.BILLING_LATER
+        assert reseller.billing_mode(conn, later) == reseller.BILLING_PREPAID
+        assert reseller.billing_mode(conn, weekly) == reseller.BILLING_PREPAID
     assert reseller.billing_info(plain) == (reseller.BILLING_PREPAID, 1_000_000 * GB)
     assert reseller.billing_info(metered) == (reseller.BILLING_METERED, None)
+    assert reseller.billing_info(later) == (reseller.BILLING_PREPAID, 1_000_000 * GB)
+
+
+def test_delayed_reseller_grants_debit_balance_and_are_not_deferred(rs):
+    boss = rs.make_reseller("boss", traffic=20 * GB, billing="billed_later")
+    member = rs.make_member(boss, "mem")
+    reseller.grant_volume(boss, member, 8)
+    assert rs.one("SELECT traffic FROM admins WHERE id = ?", (boss,))["traffic"] == 12 * GB
+    assert rs.one("SELECT invoice_id FROM reseller_grants")["invoice_id"] == reseller.PREPAID_COVERED
+
+
+def test_reseller_grants_cannot_spend_consumption_reserved_bytes(rs):
+    boss = rs.make_reseller("boss", traffic=10 * GB, billing="billed_later")
+    member = rs.make_member(boss, "mem")
+    rs.execute("UPDATE consumption_accounts SET available_bytes = ? WHERE admin_id = ?", (4 * GB, boss))
+    reseller.grant_volume(boss, member, 6)
+    assert rs.one("SELECT traffic FROM admins WHERE id = ?", (boss,))["traffic"] == 4 * GB
+    assert rs.one("SELECT available_bytes FROM consumption_accounts WHERE admin_id = ?", (boss,))["available_bytes"] == 4 * GB
+    with pytest.raises(ResellerError) as refused:
+        reseller.grant_volume(boss, member, 1)
+    assert refused.value.missing_bytes == 1 * GB
 
 
 def test_a_prepaid_grant_moves_exactly_the_same_bytes(rs):

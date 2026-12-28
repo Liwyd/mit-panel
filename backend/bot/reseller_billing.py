@@ -1,11 +1,17 @@
-"""Weekly invoice for the GB a reseller handed out («billed later»).
+"""Weekly invoice for legacy reseller grants that were not balance-debited.
 
-Every Friday (the cadence of backend/bot/weekly.py) each reseller gets ONE
-ordinary invoice for the GB recorded in `reseller_grants` since the last one,
-at their effective price per GB, addressed to their Telegram id. It is a
-`usage_traffic` invoice: the volume was handed out before it was billed, so
-paying it grants nothing, but the profit report still books and costs its GB.
-The existing lock, reminders and receipt flow then treat it like any other.
+Every Friday (the cadence of backend/bot/weekly.py), legacy NULL rows in
+`reseller_grants` receive one ordinary invoice at the effective price per GB,
+addressed to the reseller's Telegram id. Current non-metered grants are
+debited from ordinary balance when handed out, and metered reseller grants are
+covered by actual subtree usage, so neither creates a weekly grant invoice.
+Legacy metered grants are recognized from their enable/disable event history
+and marked covered to avoid charging for the same usage twice.
+
+The invoice is a `usage_traffic` invoice: the volume was handed out before it
+was billed, so paying it grants nothing, but the profit report still books and
+costs its GB. The existing lock, reminders and receipt flow then treat it like
+any other.
 
 Only grants whose `invoice_id` is NULL are still owed a weekly invoice. A
 prepaid or metered grant is written with a sentinel there (PREPAID_COVERED /
@@ -30,12 +36,45 @@ from html import escape
 
 from backend.bot import db, texts
 from backend.bot.consumption_ledger import transaction
-from backend.bot.reseller import GB
+from backend.bot.reseller import GB, METERED_COVERED
 
 logger = logging.getLogger(__name__)
 
 WEEK_PREFIX = "r:"
 DUE_DAYS = 7
+
+
+def _cover_legacy_metered_grants(conn, reseller_id: int) -> None:
+    """Mark old NULL rows that were handed out during metered periods.
+
+    Early metered reseller releases could leave these rows NULL, which would
+    make the weekly grant invoice charge for volume already covered by actual
+    usage settlement. Rows from non-metered periods stay NULL and are billed
+    once as legacy unpaid grants.
+    """
+    grants = conn.execute(
+        "SELECT id, at FROM reseller_grants WHERE reseller_id = ? AND invoice_id IS NULL",
+        (reseller_id,),
+    ).fetchall()
+    if not grants:
+        return
+    account = conn.execute(
+        'SELECT enabled, enabled_at FROM metered_accounts WHERE admin_id = ?', (reseller_id,)
+    ).fetchone()
+    for grant in grants:
+        event = conn.execute(
+            "SELECT kind FROM metered_events WHERE admin_id = ? AND kind IN ('enable', 'disable') "
+            "AND at <= ? ORDER BY at DESC, id DESC LIMIT 1",
+            (reseller_id, grant["at"]),
+        ).fetchone()
+        metered_at_grant = event["kind"] == "enable" if event else bool(
+            account and account["enabled"] and account["enabled_at"] and account["enabled_at"] <= grant["at"]
+        )
+        if metered_at_grant:
+            conn.execute(
+                "UPDATE reseller_grants SET invoice_id = ? WHERE id = ? AND invoice_id IS NULL",
+                (METERED_COVERED, grant["id"]),
+            )
 
 
 @dataclass
@@ -71,6 +110,7 @@ def bill_one(row: dict, stamp: str, now: datetime, price: float) -> Billed:
     work, one transaction; the caller notifies afterwards."""
     result = Billed(row["reseller_id"], row["username"], telegram_id=row["telegram_id"])
     with transaction() as conn:
+        _cover_legacy_metered_grants(conn, row["reseller_id"])
         pending = conn.execute(
             "SELECT COALESCE(SUM(bytes), 0) AS total FROM reseller_grants "
             "WHERE reseller_id = ? AND invoice_id IS NULL",

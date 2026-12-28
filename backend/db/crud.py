@@ -215,7 +215,10 @@ def remove_admin(db: Session, admin_id: int) -> bool:
         # erase the identity behind an in-flight create or an unpaid grant.
         checks = (
             ("metered_accounts", "SELECT 1 FROM metered_accounts WHERE admin_id = :id AND enabled = 1"),
-            ("reseller_meter_parts", "SELECT 1 FROM reseller_meter_parts WHERE admin_id = :id OR reseller_id = :id"),
+            # Older releases created a zero part even for ordinary resellers.
+            # Only a live meter requires a final reading.
+            ("reseller_meter_parts", "SELECT 1 FROM reseller_meter_parts p JOIN metered_accounts m "
+             "ON m.admin_id = p.reseller_id AND m.enabled=1 WHERE p.admin_id=:id OR p.reseller_id=:id"),
             ("reseller_reservations", "SELECT 1 FROM reseller_reservations WHERE reseller_id = :id"),
         )
         for table, query in checks:
@@ -224,7 +227,10 @@ def remove_admin(db: Session, admin_id: int) -> bool:
         is_reseller = _table_exists(db, "resellers") and db.execute(
             text("SELECT 1 FROM resellers WHERE admin_id = :id"), {"id": admin_id}
         ).first()
-        if is_reseller:
+        is_member = _table_exists(db, "reseller_members") and db.execute(
+            text("SELECT 1 FROM reseller_members WHERE admin_id = :id"), {"id": admin_id}
+        ).first()
+        if is_reseller or is_member:
             if _table_exists(db, "reseller_grants") and db.execute(
                 text("SELECT 1 FROM reseller_grants WHERE reseller_id = :id AND invoice_id IS NULL LIMIT 1"),
                 {"id": admin_id},
