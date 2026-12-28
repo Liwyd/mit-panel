@@ -24,6 +24,7 @@ import {
     ResellerMemberInput,
     ResellerSettings,
     ResellerSummary,
+    ResellerAttachPreview,
 } from '@/types'
 import type { Branding } from '@/lib/brand'
 import type {
@@ -1530,9 +1531,20 @@ export const superadminResellerAPI = {
         return response.data.data || []
     },
 
-    attach: async (resellerId: number, adminId: number): Promise<void> => {
+    attachPreview: async (resellerId: number, adminId: number): Promise<ResellerAttachPreview> => {
+        const response = await api.post<ResponseModel<ResellerAttachPreview>>(
+            `/superadmin/resellers/${resellerId}/attach-preview`, { admin_id: adminId }
+        )
+        if (!response.data.success || !response.data.data) {
+            throw new Error(response.data.message || 'Failed to preview the transfer')
+        }
+        return response.data.data
+    },
+
+    attach: async (resellerId: number, adminId: number, confirmTransfer = false): Promise<void> => {
         const response = await api.post<ResponseModel<unknown>>(`/superadmin/resellers/${resellerId}/attach`, {
             admin_id: adminId,
+            ...(confirmTransfer ? { confirm_transfer: true } : {}),
         })
         if (!response.data.success) {
             throw new Error(response.data.message || 'Failed to attach the admin')

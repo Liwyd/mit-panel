@@ -14,7 +14,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import type { AdminOutput, ResellerSummary } from '@/types'
+import type { AdminOutput, ResellerAttachPreview, ResellerSummary } from '@/types'
 import { fa } from '../profit/format'
 import { PanelChoice } from '../reseller/parts'
 
@@ -45,6 +45,11 @@ export function TierBadge({ tier, className }: { tier: AdminTier; className?: st
             className={`inline-flex items-center rounded-full border border-transparent bg-primary/10 px-2 py-0.5 text-xs font-bold text-primary ${className ?? ''}`}
         >
             {tier.kind === 'member' ? `زیرمجموعه‌ی ${resellerLabel(tier.reseller)}` : resellerTierText(tier)}
+            {tier.kind === 'reseller' && typeof tier.reseller.subtree_admins === 'number' && (
+                <span className="ms-2 font-normal text-muted-foreground">
+                    {fa(tier.reseller.subtree_admins)} ادمین · {fa(Number((tier.reseller.subtree_granted_gb ?? 0).toFixed(2)))} GB اعطاشده از این نماینده
+                </span>
+            )}
         </span>
     )
 }
@@ -62,7 +67,7 @@ export function AttachDialog({
 }) {
     return (
         <Dialog open={admin !== null} onOpenChange={(open) => !open && onClose()}>
-            <DialogContent dir="rtl" lang="fa" className="max-w-sm">
+            <DialogContent dir="rtl" lang="fa" className="max-h-[90dvh] max-w-sm overflow-y-auto">
                 {admin && <AttachForm key={admin.id} admin={admin} resellers={resellers} onClose={onClose} onDone={onDone} />}
             </DialogContent>
         </Dialog>
@@ -82,12 +87,32 @@ function AttachForm({
 }) {
     const [target, setTarget] = useState('')
     const [saving, setSaving] = useState(false)
+    const [preview, setPreview] = useState<ResellerAttachPreview | null>(null)
+    const [previewError, setPreviewError] = useState<string | null>(null)
+    const [loadingPreview, setLoadingPreview] = useState(false)
+
+    useEffect(() => {
+        if (!target) {
+            setPreview(null)
+            setPreviewError(null)
+            return
+        }
+        let live = true
+        setLoadingPreview(true)
+        setPreview(null)
+        setPreviewError(null)
+        superadminResellerAPI.attachPreview(Number(target), admin.id)
+            .then((result) => live && setPreview(result))
+            .catch((err) => live && setPreviewError(err instanceof Error ? err.message : 'پیش‌نمایش انتقال بارگذاری نشد'))
+            .finally(() => live && setLoadingPreview(false))
+        return () => { live = false }
+    }, [target, admin.id])
 
     const submit = async () => {
-        if (!target) return
+        if (!target || !preview?.can_attach || loadingPreview) return
         try {
             setSaving(true)
-            await superadminResellerAPI.attach(Number(target), admin.id)
+            await superadminResellerAPI.attach(Number(target), admin.id, Boolean(preview?.weekly_mode))
             toast.success(`${admin.username} به نماینده افزوده شد`)
             onDone()
             onClose()
@@ -103,10 +128,10 @@ function AttachForm({
             <DialogHeader className="pe-8 text-start sm:text-start">
                 <DialogTitle>افزودن به نماینده</DialogTitle>
                 <DialogDescription>
-                    <bdi dir="ltr" className="font-mono">{admin.username}</bdi> زیرمجموعه‌ی نماینده‌ی انتخابی می‌شود و پنلش با برند او دیده می‌شود. حجم و کاربرانش تغییری نمی‌کنند.
+                    <bdi dir="ltr" className="font-mono">{admin.username}</bdi> با حفظ حجم و کاربرانش به نماینده منتقل می‌شود. پس از انتقال، شارژ جدید فقط از مسیر نماینده انجام می‌شود.
                 </DialogDescription>
             </DialogHeader>
-            <Select value={target} onValueChange={setTarget} dir="rtl">
+            <Select value={target} disabled={saving} onValueChange={setTarget} dir="rtl">
                 <SelectTrigger aria-label="نماینده">
                     <SelectValue placeholder="انتخاب نماینده…" />
                 </SelectTrigger>
@@ -119,8 +144,28 @@ function AttachForm({
                     ))}
                 </SelectContent>
             </Select>
+            {target && (
+                <div className="space-y-2 rounded-xl border bg-muted/30 p-3 text-sm" aria-live="polite">
+                    {loadingPreview && <p className="text-muted-foreground">در حال بررسی انتقال…</p>}
+                    {previewError && <p className="text-destructive">{previewError}</p>}
+                    {preview && (
+                        <>
+                            <p>حجم اولیه: <bdi dir="ltr">{fa(Number((preview.initial_bytes / 2 ** 30).toFixed(2)))} GB</bdi></p>
+                            <p>حجم ماندهٔ قابل استفاده: <bdi dir="ltr">{fa(Number((preview.traffic_bytes / 2 ** 30).toFixed(2)))} GB</bdi></p>
+                            <p>{preview.billing === 'metered' ? 'مصرف واقعی این پنل در فاکتور هفتگی نماینده محاسبه می‌شود.' : 'شارژهای بعدی از ماندهٔ نماینده کم می‌شود.'}</p>
+                            {preview.weekly_mode && <p>با تأیید انتقال، خرید اعتباری مستقیم این پنل متوقف می‌شود.</p>}
+                            {(preview.debt_toman > 0 || preview.pending_invoices_toman > 0) && (
+                                <p>بدهی و فاکتورهای قبلی (مجموع {fa(preview.debt_toman + preview.pending_invoices_toman)} تومان) نزد MIT می‌مانند و به نماینده منتقل نمی‌شوند.</p>
+                            )}
+                            {preview.shared_telegram && <p>این ادمین و نماینده از یک حساب تلگرام استفاده می‌کنند؛ این مورد مجاز است.</p>}
+                            {preview.blockers.length > 0 && <ul className="list-inside list-disc text-destructive">{preview.blockers.map((reason) => <li key={reason}>{reason}</li>)}</ul>}
+                            {!preview.can_attach && <p className="font-bold text-destructive">تا رفع موارد بالا انتقال ممکن نیست.</p>}
+                        </>
+                    )}
+                </div>
+            )}
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-start">
-                <Button onClick={submit} disabled={!target || saving}>
+                <Button onClick={submit} disabled={!target || saving || loadingPreview || !preview?.can_attach}>
                     {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
                     افزودن
                 </Button>

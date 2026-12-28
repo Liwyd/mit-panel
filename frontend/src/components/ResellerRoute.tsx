@@ -21,7 +21,7 @@ export function ResellerRoute({ children }: { children: React.ReactNode }) {
             .me()
             .then((me) => {
                 if (!live) return
-                applyResellerMe(getUsername() ?? '', me.branding, me.under_reseller)
+                applyResellerMe(getUsername() ?? '', me.branding, me.under_reseller, me.branding_enabled !== false)
                 setState('ok')
             })
             .catch(() => live && setState('denied'))

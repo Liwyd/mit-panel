@@ -160,7 +160,7 @@ function readSession(): Session | null {
         const branding = parseBranding(s.branding)
         // A look saved before this field existed was never a nested reseller's.
         const under = s.under === null ? null : s.under === true
-        return { owner: s.owner, reseller: s.reseller === true, member: s.member === true && !!branding, under, branding }
+        return { owner: s.owner, reseller: s.reseller === true, member: s.member === true, under, branding }
     } catch {
         return null
     }
@@ -178,7 +178,7 @@ function writeSession(next: Session | null) {
 function readLogin(): { slug: string; branding: Branding } | null {
     // On a reseller's address the page's own brand is the login brand; what
     // this browser remembered from another link is of no interest there.
-    if (PATH_SLUG && injected) return { slug: PATH_SLUG, branding: injected }
+    if (PATH_SLUG) return injected ? { slug: PATH_SLUG, branding: injected } : null
     try {
         const raw = localStorage.getItem(LOGIN_KEY)
         if (!raw) return null
@@ -207,10 +207,10 @@ function computeView(): BrandView {
         reseller: session?.reseller === true,
         member: session?.member === true,
         underReseller:
-            session?.member === true ||
+        session?.member === true ||
             (session?.reseller === true && session.under !== false) ||
             (PATH_SLUG !== null && session?.reseller !== true),
-        branding: session?.branding ?? injected,
+        branding: session ? session.branding : injected,
         known: session !== null,
         login: login?.branding ?? null,
         loginPending,
@@ -219,7 +219,7 @@ function computeView(): BrandView {
 
 /** The brand whose look is on screen right now. */
 function activeBranding(): Branding | null {
-    return (loginActive ? login?.branding : session?.branding) ?? injected
+    return loginActive ? login?.branding ?? injected : session ? session.branding : injected
 }
 
 function syncDom() {
@@ -294,7 +294,7 @@ export function scopedOccasion(): Occasion | null {
         if (login) return login.branding.bf
         return loginPending ? { enabled: false, ends_at: null } : null
     }
-    return session?.member && session.branding ? session.branding.bf : null
+    return session?.member ? session.branding?.bf ?? { enabled: false, ends_at: null } : null
 }
 
 // ---------------------------------------------------------------- session
@@ -312,9 +312,9 @@ interface DashboardBrand {
  */
 export function applyDashboardBrand(owner: string, data: DashboardBrand, provisional = false): void {
     const branding = parseBranding(data.branding)
-    const reseller = data.reseller === true && !!branding
+    const reseller = data.reseller === true
     const under = provisional ? null : data.under_reseller === true
-    const next: Session = { owner, reseller, member: !!branding && !reseller, under, branding }
+    const next: Session = { owner, reseller, member: !!under && !reseller, under, branding }
     if (
         session &&
         session.owner === owner &&
@@ -333,13 +333,19 @@ export function applyDashboardBrand(owner: string, data: DashboardBrand, provisi
 }
 
 /** The reseller's own pages learned the account's reseller state first-hand. */
-export function applyResellerMe(owner: string, branding: unknown | null, underReseller?: boolean): void {
+export function applyResellerMe(owner: string, branding: unknown | null, underReseller?: boolean, enabled = true): void {
     const parsed = parseBranding(branding)
-    if (parsed) {
-        session = { owner, reseller: true, member: false, under: underReseller === true, branding: parsed }
+    if (parsed || !enabled) {
+        session = {
+            owner,
+            reseller: true,
+            member: false,
+            under: underReseller === true,
+            branding: enabled ? parsed : null,
+        }
     } else {
-        // Not (or no longer) a reseller; a member keeps their reseller's look,
-        // and a demoted nested reseller is still a member.
+        // Not (or no longer) a reseller; a member keeps the reseller state
+        // learned from the dashboard, and a demoted nested reseller is still a member.
         const member = session?.member === true || session?.under === true
         session = { owner, reseller: false, member, under: member, branding: member ? (session?.branding ?? null) : null }
     }
@@ -348,10 +354,10 @@ export function applyResellerMe(owner: string, branding: unknown | null, underRe
 }
 
 /** The reseller saved their brand: the sidebar and the theme follow at once. */
-export function updateOwnBranding(branding: unknown): void {
+export function updateOwnBranding(branding: unknown, enabled = true): void {
     const parsed = parseBranding(branding)
     if (!parsed || !session?.reseller) return
-    session = { ...session, branding: parsed }
+    session = { ...session, branding: enabled ? parsed : null }
     writeSession(session)
     preview = null
     commit()

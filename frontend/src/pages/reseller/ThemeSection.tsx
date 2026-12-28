@@ -31,10 +31,12 @@ function asTheme(value: string): BrandTheme {
 
 export function ThemeSection({
     theme,
+    brandingEnabled = true,
     onSaved,
     onBranding,
 }: {
     theme: string
+    brandingEnabled?: boolean
     onSaved: (settings: ResellerSettings) => void
     onBranding: (branding: Branding) => void
 }) {
@@ -49,7 +51,7 @@ export function ThemeSection({
 
     const choose = (next: BrandTheme) => {
         setSelected(next)
-        previewTheme(next === saved ? null : next)
+        previewTheme(brandingEnabled && next !== saved ? next : null)
     }
 
     const save = async () => {
@@ -58,7 +60,7 @@ export function ThemeSection({
             const result = await resellerAPI.saveSettings({ theme: selected })
             onSaved(result.settings)
             onBranding(result.branding)
-            updateOwnBranding(result.branding)
+            updateOwnBranding(result.branding, result.settings.branding_enabled)
             toast.success('رنگ برند ذخیره شد')
         } catch (err) {
             toast.error(failure(err, 'ذخیره‌ی رنگ انجام نشد'))
@@ -80,6 +82,7 @@ export function ThemeSection({
                                 role="radio"
                                 aria-checked={on}
                                 onClick={() => choose(t)}
+                                disabled={!brandingEnabled}
                                 className={cn(
                                     'group flex w-[4.5rem] flex-col items-center gap-2 rounded-xl p-2 text-xs font-bold outline-none transition-colors',
                                     'focus-visible:ring-2 focus-visible:ring-ring',
@@ -102,7 +105,9 @@ export function ThemeSection({
                 </div>
 
                 <div className="rounded-xl border border-dashed p-4">
-                    <div className="pf-caption mb-3 text-muted-foreground">پیش‌نمایش زنده؛ همین صفحه با رنگ انتخابی دیده می‌شود</div>
+                    <div className="pf-caption mb-3 text-muted-foreground">
+                        {brandingEnabled ? 'پیش‌نمایش زنده؛ همین صفحه با رنگ انتخابی دیده می‌شود' : 'این رنگ برای زمانی ذخیره می‌شود که ورود با برند شما فعال باشد.'}
+                    </div>
                     <div className="flex flex-wrap items-center gap-2">
                         <Button size="sm" type="button">
                             دکمه‌ی اصلی
@@ -117,7 +122,7 @@ export function ThemeSection({
                     </div>
                 </div>
 
-                <Button onClick={save} disabled={saving || selected === saved}>
+                <Button onClick={save} disabled={!brandingEnabled || saving || selected === saved}>
                     {saving && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
                     ذخیره‌ی رنگ
                 </Button>

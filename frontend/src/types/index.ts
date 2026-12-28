@@ -1004,6 +1004,8 @@ export type ResellerBilling = 'metered' | 'prepaid' | 'billed_later'
 export interface ResellerSettings {
     brand_name: string
     theme: string
+    /** Whether this reseller's members use its branded address and appearance. */
+    branding_enabled: boolean
     /** Whether members get the main panel's occasions (themes and discounts). */
     inherit_occasions: boolean
     /** The main panel's occasion right now, whether or not this reseller follows it. */
@@ -1036,11 +1038,13 @@ export interface ResellerMe {
     }
     settings: ResellerSettings
     branding: Branding
+    branding_enabled?: boolean
     bot: { enabled: boolean; username: string | null }
     /** Panels the reseller may create sub-admins on. */
     panels: string[]
     stats: ResellerStats
     login_links: string[]
+    main_login_links?: string[]
     // The multi-level fields; absent from an older server's answer.
     level?: number
     can_appoint?: boolean
@@ -1117,4 +1121,17 @@ export interface ResellerSummary {
     parent_username?: string | null
     subtree_admins?: number
     subtree_granted_gb?: number
+}
+
+export interface ResellerAttachPreview {
+    username: string
+    initial_bytes: number
+    traffic_bytes: number
+    weekly_mode: string | null
+    debt_toman: number
+    pending_invoices_toman: number
+    blockers: string[]
+    can_attach: boolean
+    billing: string
+    shared_telegram: boolean
 }

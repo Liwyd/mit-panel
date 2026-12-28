@@ -27,7 +27,7 @@ const SUBTITLES: Record<ResellerBilling, string> = {
     metered: 'صورتحساب شما هر هفته بر اساس مصرف واقعی صادر می‌شود. پرداخت از طریق ربات تلگرام است.',
 }
 
-export function InvoicesSection({ billing = 'billed_later' }: { billing?: ResellerBilling }) {
+export function InvoicesSection({ billing = 'prepaid' }: { billing?: ResellerBilling }) {
     const [invoices, setInvoices] = useState<ResellerInvoice[] | null>(null)
     const [failed, setFailed] = useState<string | null>(null)
     const [attempt, setAttempt] = useState(0)

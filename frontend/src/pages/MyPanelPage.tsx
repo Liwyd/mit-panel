@@ -82,14 +82,15 @@ export function MyPanelPage() {
                             <BrandSection
                                 brandName={me.settings.brand_name}
                                 branding={me.branding}
+                                brandingEnabled={me.settings.branding_enabled !== false}
                                 replaces={nested ? me.parent_brand || 'نماینده‌ی بالاتر' : 'MIT'}
                                 onSaved={setSettings}
                                 onBranding={setBranding}
                             />
-                            <ThemeSection theme={me.settings.theme} onSaved={setSettings} onBranding={setBranding} />
+                            <ThemeSection theme={me.settings.theme} brandingEnabled={me.settings.branding_enabled !== false} onSaved={setSettings} onBranding={setBranding} />
                         </div>
 
-                        <LoginLinkSection slug={me.reseller.slug} otherLinks={me.login_links} />
+                        <LoginLinkSection slug={me.reseller.slug} otherLinks={me.login_links} brandingEnabled={me.settings.branding_enabled !== false} mainLinks={me.main_login_links ?? []} />
 
                         <div className="grid items-start gap-5 md:gap-6 lg:grid-cols-2">
                             {botFeatures && <BotSettingsSection settings={me.settings} bot={me.bot} onSaved={setSettings} />}

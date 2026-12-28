@@ -3,18 +3,20 @@ import { SectionCard } from '../profit/parts'
 import { CopyRow } from './parts'
 
 /** The address to give members: the login page in the reseller's brand. */
-export function LoginLinkSection({ slug, otherLinks }: { slug: string; otherLinks: string[] }) {
+export function LoginLinkSection({ slug, otherLinks, brandingEnabled, mainLinks }: { slug: string; otherLinks: string[]; brandingEnabled: boolean; mainLinks: string[] }) {
     const link = loginLinkFor(slug)
     const extra = otherLinks.filter((l) => l !== link)
     return (
-        <SectionCard title="لینک ورود ادمین‌ها" subtitle="صفحه‌ی ورود با لوگو، نام و رنگ شما باز می‌شود">
+        <SectionCard title="لینک ورود ادمین‌ها" subtitle={brandingEnabled ? 'صفحه‌ی ورود با لوگو، نام و رنگ شما باز می‌شود' : 'ادمین‌ها می‌توانند از نشانی اصلی MIT با ظاهر استاندارد وارد شوند'}>
             <div className="space-y-3">
-                <CopyRow label="لینک ورود" value={link} />
+                {brandingEnabled ? <CopyRow label="لینک برند شما" value={link} /> : mainLinks.map((url) => <CopyRow key={url} label="نشانی اصلی MIT" value={url} />)}
                 {extra.map((l) => (
-                    <CopyRow key={l} label="لینک ورود (آدرس دیگر)" value={l} />
+                    <CopyRow key={l} label="لینک برند قدیمی (همچنان فعال)" value={l} />
                 ))}
                 <p className="pf-caption text-muted-foreground">
-                    این لینک را به ادمین‌هایتان بدهید. ادمین‌های شما فقط از همین لینک می‌توانند وارد شوند و برند شما از همان ابتدا دیده می‌شود.
+                    {brandingEnabled
+                        ? 'این لینک را به ادمین‌هایتان بدهید. لینک‌های قبلی هم فعال می‌مانند.'
+                        : 'ادمین‌ها با نشانی اصلی MIT وارد می‌شوند و ظاهر استاندارد MIT را می‌بینند. لینک‌های برند قبلی هم همچنان فعال می‌مانند.'}
                 </p>
             </div>
         </SectionCard>
