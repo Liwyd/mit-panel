@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 
 from backend.db import crud, engin
-from backend.services.monitoring import alerts, nodes, notify, rollup, store
+from backend.services.monitoring import alerts, nodes, notify, rollup, store, overhead
 from backend.utils.logger import logger
 
 ROLLUP_EVERY_S = 60
@@ -74,5 +74,11 @@ async def run_fleet_loop() -> None:
             raise
         except Exception:
             logger.exception("monitoring node pass failed")
+        try:
+            await overhead.poll_nodes()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("monitoring overhead node usage pass failed")
         await notify.flush()
         await asyncio.sleep(FLEET_EVERY_S)

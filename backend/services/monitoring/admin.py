@@ -166,9 +166,17 @@ def put_config(conn: sqlite3.Connection, server_id: int, data: ConfigIn) -> dict
 class NotifyIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: Optional[bool] = None
+    channel_id: Optional[int] = None
     severities: Optional[list[Literal["info", "warning", "critical"]]] = Field(default=None, max_length=3)
     cooldown_min: Optional[int] = Field(default=None, ge=1, le=1440)
     recovery: Optional[bool] = None
+
+    @field_validator("channel_id")
+    @classmethod
+    def _channel_id(cls, v):
+        if v is not None and v >= 0:
+            raise ValueError("monitoring notification channel_id must be negative")
+        return v
 
 
 class RetentionIn(BaseModel):

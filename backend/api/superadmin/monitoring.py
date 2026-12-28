@@ -11,14 +11,14 @@ from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
 from backend.auth.auth import get_current_superadmin
 from backend.db import crud
 from backend.db.engin import get_db
 from backend.services.monitoring import admin as mon_admin
-from backend.services.monitoring import alerts, commands, insights, renewals, store, views
+from backend.services.monitoring import alerts, commands, insights, renewals, store, views, overhead
 from backend.utils.logger import logger
 
 router = APIRouter(
@@ -43,6 +43,49 @@ class CertIgnoreIn(BaseModel):
 class CertRemoveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     domain: str = Field(min_length=1, max_length=253)
+
+
+class NetworkOverheadConfigIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    server_id: int = Field(ge=1)
+    roles: list[Literal["iran_ingress", "gateway", "node", "other"]] = Field(default_factory=list, max_length=8)
+    route_ids: list[str] = Field(default_factory=list, max_length=16)
+    route_mode: Literal["shared", "multi_node"] = "shared"
+    cost_per_gb: float | None = Field(default=None, ge=0, le=1_000_000_000)
+    cost_currency: Literal["toman", "usd", "eur"] = "toman"
+    rx_weight: float = Field(default=1, ge=0, le=100)
+    tx_weight: float = Field(default=0, ge=0, le=100)
+    node_coefficients: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("route_ids")
+    @classmethod
+    def clean_routes(cls, value):
+        return list(dict.fromkeys(x.strip() for x in value if x.strip()))
+
+    @field_validator("node_coefficients")
+    @classmethod
+    def clean_coefficients(cls, value):
+        if len(value) > 200 or any(not 0 <= v <= 100 for v in value.values()):
+            raise ValueError("node coefficients must be between 0 and 100")
+        return value
+
+
+class NetworkOverheadSnapshotIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["parsabr", "backpack"]
+    server_id: int | None = Field(default=None, ge=1)
+    quota_gb: float | None = Field(default=None, ge=0)
+    package_gb: float | None = Field(default=None, ge=0)
+    counter_gb: float | None = Field(default=None, ge=0)
+    at: str | None = Field(default=None, max_length=40)
+
+    @model_validator(mode="after")
+    def require_reading(self):
+        if self.source == "parsabr" and self.quota_gb is None and self.package_gb is None:
+            raise ValueError("Parsabr snapshots need quota_gb or package_gb")
+        if self.source == "backpack" and self.counter_gb is None:
+            raise ValueError("BackPack snapshots need counter_gb")
+        return self
 
 
 def _domain_or_400(domain: str) -> str:
@@ -179,6 +222,50 @@ def get_traffic(
     ids = _ids(server_ids, limit=100) or [s.id for s in crud.get_all_servers(db)]
     with store.connect() as conn:
         return views.traffic(conn, ids, range_, store.now())
+
+
+@router.get("/network-overhead", description="Read-only infrastructure and Marzban traffic comparison")
+def get_network_overhead(hours: int = Query(24, ge=1, le=48), db: Session = Depends(get_db)):
+    servers = [{"id": s.id, "name": s.name} for s in crud.get_all_servers(db)]
+    with store.connect() as conn:
+        return overhead.summary(conn, servers, hours, store.now())
+
+
+@router.get("/network-overhead/config", description="Server route and cost settings")
+def get_network_overhead_config(db: Session = Depends(get_db)):
+    servers = [{"id": s.id, "name": s.name} for s in crud.get_all_servers(db)]
+    with store.connect() as conn:
+        configs = {x["server_id"]: x for x in overhead.get_config(conn)}
+        nodes_by_key = {(r["panel_id"], r["node_id"]): dict(r) for r in conn.execute(
+            "SELECT panel_id,node_id,name,status FROM mon_nodes")}
+        for r in conn.execute("SELECT panel_id,node_id,MAX(name) name FROM mon_overhead_node_hourly GROUP BY panel_id,node_id"):
+            nodes_by_key.setdefault((r["panel_id"], r["node_id"]),
+                                    {"panel_id": r["panel_id"], "node_id": r["node_id"],
+                                     "name": r["name"], "status": "unknown"})
+        nodes = sorted(nodes_by_key.values(), key=lambda n: (n["panel_id"], n["node_id"]))
+    return {"nodes": [{**n, "key": f"{n['panel_id']}:{n['node_id']}"} for n in nodes],
+            "servers": [{"server_id": s["id"], "name": s["name"], **configs.get(s["id"], {
+        "roles": [], "route_ids": [], "route_mode": "shared", "cost_per_gb": None,
+        "cost_currency": "toman", "rx_weight": 1, "tx_weight": 0, "node_coefficients": {},
+    })} for s in servers]}
+
+
+@router.put("/network-overhead/config", description="Save server route and cost settings")
+def put_network_overhead_config(data: NetworkOverheadConfigIn, db: Session = Depends(get_db)):
+    _server_or_404(db, data.server_id)
+    with store.connect() as conn:
+        return overhead.put_config(conn, data.model_dump())
+
+
+@router.post("/network-overhead/snapshots", description="Record a manual Parsabr or BackPack reading")
+def post_network_overhead_snapshot(data: NetworkOverheadSnapshotIn, db: Session = Depends(get_db)):
+    if data.server_id is not None:
+        _server_or_404(db, data.server_id)
+    if data.at and store.parse_iso(data.at) is None:
+        raise HTTPException(status_code=400, detail="at must be an ISO timestamp")
+    with store.connect() as conn:
+        overhead.add_snapshot(conn, data.model_dump(), store.now())
+    return {"ok": True}
 
 
 @router.get("/processes/{server_id}", description="Top processes aggregated over a range")

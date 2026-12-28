@@ -239,6 +239,48 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
             marzban_node_ids_json TEXT
         );
 
+        -- Owner-entered network route/cost metadata and manual vendor readings.
+        -- Keep only recent hourly comparisons and bounded manual snapshots.
+        CREATE TABLE IF NOT EXISTS mon_overhead_config (
+            server_id INTEGER PRIMARY KEY,
+            role TEXT NOT NULL DEFAULT 'other',
+            route_id TEXT NOT NULL DEFAULT '',
+            route_mode TEXT NOT NULL DEFAULT 'shared',
+            cost_per_gb REAL,
+            cost_currency TEXT NOT NULL DEFAULT 'toman',
+            node_coefficients_json TEXT NOT NULL DEFAULT '{{}}',
+            roles_json TEXT NOT NULL DEFAULT '[]',
+            route_ids_json TEXT NOT NULL DEFAULT '[]',
+            rx_weight REAL NOT NULL DEFAULT 1,
+            tx_weight REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS mon_overhead_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            server_id INTEGER,
+            at TEXT NOT NULL,
+            quota_gb REAL,
+            package_gb REAL,
+            counter_gb REAL
+        );
+        CREATE INDEX IF NOT EXISTS ix_mon_overhead_snapshots_at
+            ON mon_overhead_snapshots(at);
+        CREATE TABLE IF NOT EXISTS mon_overhead_node_hourly (
+            panel_id INTEGER NOT NULL,
+            node_id INTEGER NOT NULL,
+            ts TEXT NOT NULL,
+            name TEXT,
+            rx_bytes INTEGER NOT NULL DEFAULT 0,
+            tx_bytes INTEGER NOT NULL DEFAULT 0,
+            user_rx_bytes INTEGER,
+            user_tx_bytes INTEGER,
+            user_used_bytes INTEGER,
+            mapped_coefficients_json TEXT NOT NULL DEFAULT '{{}}',
+            PRIMARY KEY(panel_id, node_id, ts)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS ix_mon_overhead_node_hourly_ts
+            ON mon_overhead_node_hourly(ts);
+
         CREATE TABLE IF NOT EXISTS mon_silences (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             server_id INTEGER,
@@ -262,6 +304,14 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    _ensure_column(conn, "mon_overhead_config", "roles_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "mon_overhead_config", "route_ids_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "mon_overhead_config", "rx_weight", "REAL NOT NULL DEFAULT 1")
+    _ensure_column(conn, "mon_overhead_config", "tx_weight", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "mon_overhead_node_hourly", "user_rx_bytes", "INTEGER")
+    _ensure_column(conn, "mon_overhead_node_hourly", "user_tx_bytes", "INTEGER")
+    _ensure_column(conn, "mon_overhead_node_hourly", "user_used_bytes", "INTEGER")
+    _ensure_column(conn, "mon_overhead_node_hourly", "mapped_coefficients_json", "TEXT NOT NULL DEFAULT '{}'")
 
 
 def _init_reseller_schema(conn: sqlite3.Connection) -> None:

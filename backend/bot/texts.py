@@ -1815,6 +1815,7 @@ MON_TITLES = {
     "disk_full": "پر شدن دیسک",
     "disk_growth": "رشد سریع مصرف دیسک",
     "net_errors": "خطای شبکه",
+    "traffic_discrepancy": "اختلاف مصرف شبکه با ترافیک سرور",
     "tcp_retrans": "ارسال مجدد بالای TCP",
     "conntrack": "جدول Conntrack رو به پر شدن است",
     "container_down": "کانتینر متوقف شد",

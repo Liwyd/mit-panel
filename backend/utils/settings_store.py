@@ -45,6 +45,7 @@ MONITORING_DEFAULTS = {
     "rev": 0,
     "notify": {
         "enabled": True,
+        "channel_id": -1005817026134,
         # Only these severities reach Telegram (events are recorded either way).
         "severities": ["warning", "critical"],
         # At most one message per (server, kind) in this many minutes.
