@@ -27,12 +27,14 @@ class FakeMessage:
         self.text = text
         self.from_user = SimpleNamespace(id=user)
         self.chat = SimpleNamespace(id=user)
+        self.message_id = 77
         self.answers: list[tuple[str, object]] = []
         self.edits: list[tuple[str, object]] = []
         self.deleted = False
 
     async def answer(self, text, reply_markup=None, **kw):
         self.answers.append((text, reply_markup))
+        return SimpleNamespace(message_id=99)
 
     async def edit_text(self, text, reply_markup=None, **kw):
         self.edits.append((text, reply_markup))
@@ -325,7 +327,7 @@ def test_the_list_and_detail_screens(managed):
     run(flow.list_resellers(message, state))
     text, markup = message.answers[-1]
     assert text == texts.RS_LIST_TITLE.format(count=2)
-    assert ("boss (1)", f"rsl_open:{managed}") in _buttons(markup)
+    assert ("boss (1 ادمین · 0.00 GB مستقیم)", f"rsl_open:{managed}") in _buttons(markup)
     call = FakeCall(f"rsl_open:{managed}")
     run(flow.open_reseller(call, state))
     detail, actions = call.message.edits[-1]
@@ -340,7 +342,7 @@ def test_attach_and_detach_from_the_members_screen(managed, world):
     offered = [label for label, _ in _buttons(markup)]
     assert "alice" in offered and "kid" not in offered and "taken-member" not in offered
     attach = FakeCall(_pick(markup, "alice"))
-    run(flow.attach_member(attach))
+    run(flow.attach_member(attach, _state()))
     assert reseller.is_member("alice")
     assert any("alice" in text for text in attach.shown)
     alice_id = world.one("SELECT id FROM admins WHERE username = 'alice'")["id"]
@@ -354,9 +356,26 @@ def test_attaching_refused_by_a_guard_shows_the_reason(managed, world):
         "SELECT id, username, panel, 1 FROM admins WHERE username = 'alice'"
     )
     attach = FakeCall(f"rsl_att:{managed}:{world.one('SELECT id FROM admins WHERE username = ?', ('alice',))['id']}")
-    run(flow.attach_member(attach))
+    run(flow.attach_member(attach, _state()))
     assert not reseller.is_member("alice")
-    assert any("metered" in text for text in attach.shown)
+    assert attach.shown and attach.shown[0].startswith("❌ ")
+    assert "مصرف ویژه" in attach.shown[0]
+
+
+def test_weekly_attach_requires_explicit_confirmation(managed, world):
+    db.set_weekly_mode("alice", "delayed")
+    admin_id = world.one("SELECT id FROM admins WHERE username = 'alice'")["id"]
+    state = _state()
+    attach = FakeCall(f"rsl_att:{managed}:{admin_id}")
+    run(flow.attach_member(attach, state))
+    assert not reseller.is_member("alice")
+    prompt, markup = attach.message.answers[-1]
+    assert "انتقال" in prompt and "خرید اعتباری" in prompt
+    confirm = next(data for label, data in _buttons(markup) if "تأیید" in label)
+    confirm_call = FakeCall(confirm)
+    confirm_call.message.message_id = 99
+    run(flow.attach_member_confirm(confirm_call, state))
+    assert reseller.is_member("alice")
 
 
 def test_editing_the_panels(managed, world):

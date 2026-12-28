@@ -218,7 +218,7 @@ def _reseller_items() -> list[tuple[int, str]]:
     items = []
     for r in reseller.list_resellers():
         totals = reseller.subtree_totals(r["admin_id"])
-        name = f"{r['username']} ({totals['subtree_admins']})"
+        name = f"{r['username']} ({totals['subtree_admins']} ادمین · {totals['subtree_granted_gb']:.2f} GB مستقیم)"
         level = reseller.level_of(r["admin_id"])
         if level > 1:
             above = reseller.parent_of(r["admin_id"])
@@ -226,7 +226,7 @@ def _reseller_items() -> list[tuple[int, str]]:
             if parent:
                 name = (
                     f"{r['username']} ← {parent['username']} · سطح {level} "
-                    f"({totals['subtree_admins']} ادمین، {totals['subtree_granted_gb']:.2f} GB)"
+                    f"({totals['subtree_admins']} ادمین، {totals['subtree_granted_gb']:.2f} GB مستقیم)"
                 )
         items.append((r["admin_id"], name))
     return items
@@ -361,18 +361,101 @@ async def attach_page(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("rsl_att:"))
-async def attach_member(call: CallbackQuery) -> None:
+async def attach_member(call: CallbackQuery, state: FSMContext) -> None:
     _, reseller_id, admin_id = call.data.split(":")
+    reseller_id, admin_id = int(reseller_id), int(admin_id)
     await call.answer()
     try:
-        member = await reseller.attach(int(reseller_id), int(admin_id), by=call.from_user.id)
+        preview = reseller.preview_attach(reseller_id, admin_id)
     except ResellerError as exc:
         await call.message.answer(_failure(exc))
         return
-    owner = reseller.get_active(int(reseller_id))
+    if not preview.get("can_attach"):
+        await call.message.answer(_failure(ResellerError(
+            "conflict", " · ".join(preview.get("blockers") or ["امکان انتقال وجود ندارد"])
+        )))
+        return
+    if preview.get("weekly_mode"):
+        owner = reseller.get_active(reseller_id)
+        prompt = await call.message.answer(
+            texts.RS_ATTACH_WEEKLY_CONFIRM.format(
+                member=html.escape(preview["username"]),
+                username=html.escape(owner["username"] if owner else ""),
+                weekly_mode=html.escape(str(preview["weekly_mode"])),
+                debt=int(preview.get("debt_toman") or 0),
+                invoices=int(preview.get("pending_invoices_toman") or 0),
+            ),
+            reply_markup=keyboards.reseller_attach_confirm_kb(reseller_id, admin_id),
+        )
+        # Bind the confirmation to this exact prompt so old buttons cannot
+        # approve a later transfer with the same IDs.
+        await state.update_data(
+            rs_attach_reseller_id=reseller_id,
+            rs_attach_admin_id=admin_id,
+            rs_attach_prompt_id=prompt.message_id,
+        )
+        return
+    try:
+        member = await reseller.attach(reseller_id, admin_id, by=call.from_user.id)
+    except ResellerError as exc:
+        await call.message.answer(_failure(exc))
+        return
+    owner = reseller.get_active(reseller_id)
     await call.message.answer(texts.RS_ATTACHED.format(
         member=html.escape(member["username"]), username=html.escape(owner["username"]) if owner else ""))
-    await _show_members(call, int(reseller_id))
+    await _show_members(call, reseller_id)
+
+
+@router.callback_query(F.data.startswith("rsl_attok:"))
+async def attach_member_confirm(call: CallbackQuery, state: FSMContext) -> None:
+    _, raw_reseller_id, raw_admin_id = call.data.split(":")
+    reseller_id, admin_id = int(raw_reseller_id), int(raw_admin_id)
+    data = await state.get_data()
+    if (data.get("rs_attach_reseller_id") != reseller_id
+            or data.get("rs_attach_admin_id") != admin_id
+            or data.get("rs_attach_prompt_id") != getattr(call.message, "message_id", None)):
+        await call.answer(texts.STALE_ACTION, show_alert=True)
+        return
+    try:
+        preview = reseller.preview_attach(reseller_id, admin_id)
+    except ResellerError as exc:
+        await state.clear()
+        await call.answer(texts.STALE_ACTION, show_alert=True)
+        await call.message.answer(_failure(exc))
+        return
+    if not preview.get("can_attach") or not preview.get("weekly_mode"):
+        await state.clear()
+        await call.answer(texts.STALE_ACTION, show_alert=True)
+        return
+    await call.answer()
+    try:
+        member = await reseller.attach(
+            reseller_id, admin_id, by=call.from_user.id, confirm_transfer=True
+        )
+    except ResellerError as exc:
+        await state.clear()
+        await call.message.answer(_failure(exc))
+        return
+    await state.clear()
+    owner = reseller.get_active(reseller_id)
+    await call.message.edit_text(texts.RS_ATTACHED.format(
+        member=html.escape(member["username"]),
+        username=html.escape(owner["username"] if owner else ""),
+    ))
+
+
+@router.callback_query(F.data.startswith("rsl_attno:"))
+async def attach_member_cancel(call: CallbackQuery, state: FSMContext) -> None:
+    _, raw_reseller_id, raw_admin_id = call.data.split(":")
+    data = await state.get_data()
+    if (data.get("rs_attach_reseller_id") != int(raw_reseller_id)
+            or data.get("rs_attach_admin_id") != int(raw_admin_id)
+            or data.get("rs_attach_prompt_id") != getattr(call.message, "message_id", None)):
+        await call.answer(texts.STALE_ACTION, show_alert=True)
+        return
+    await state.clear()
+    await call.answer()
+    await call.message.edit_text(texts.RS_CANCELLED)
 
 
 # panels ---------------------------------------------------------------------------

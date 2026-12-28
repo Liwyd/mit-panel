@@ -27,7 +27,7 @@ from backend.bot.reseller_bots.common import (
     Guard, brand, buyer_label, delete_quietly, discount_lines, esc, price_text, send_sale_receipt,
 )
 from backend.bot.reseller_bots.keyboards import MENU_TEXTS
-from backend.bot.reseller_bots.middleware import HasRole
+from backend.bot.reseller_bots.middleware import HasRole, financially_locked
 from backend.bot.reseller_bots.states import Buy
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,9 @@ def build(guard: Guard) -> Router:
     @router.message(F.text == texts.BTN_RB_BUY)
     async def buy_start(message: Message, state: FSMContext, reseller: dict, role: str) -> None:
         await state.clear()
+        if financially_locked(reseller):
+            await message.answer(texts.RB_FINANCIAL_LOCKED, reply_markup=keyboards.menu_for(role))
+            return
         if await not_ready(message, reseller, state, role):
             return
         low, high = topups.limits(reseller)
@@ -145,6 +148,10 @@ def build(guard: Guard) -> Router:
 
     async def quote_and_pay(message: Message, state: FSMContext, row: dict, role: str) -> None:
         if await not_ready(message, row, state, role):
+            return
+        if financially_locked(row):
+            await state.clear()
+            await message.answer(texts.RB_FINANCIAL_LOCKED, reply_markup=keyboards.menu_for(role))
             return
         data = await state.get_data()
         if data.get("gb") is None or not data.get("username") or not data.get("password"):

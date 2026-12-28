@@ -17,6 +17,7 @@ so a half-finished release leaves the lock in place to be retried.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -59,6 +60,14 @@ RESELLER_REASON = "reseller"
 
 def is_reseller_lock(row: dict | None) -> bool:
     return bool(row) and row.get("reason") == RESELLER_REASON
+
+
+def financial_unlock_token(row: dict) -> str:
+    """Compact version marker for the exact lock represented by a notice."""
+    raw = "\0".join(str(row.get(key, "")) for key in (
+        "admin_username", "locked_at", "reason"
+    ))
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 
 def _age_reached(stamp: str | None) -> bool:
@@ -123,10 +132,10 @@ def _obligated() -> dict[str, str]:
     return obligated
 
 
-async def _notify_superadmins(bot: Bot, text: str) -> None:
+async def _notify_superadmins(bot: Bot, text: str, reply_markup=None) -> None:
     for admin_id in bot_config.superadmin_id_list:
         try:
-            await bot.send_message(admin_id, text)
+            await bot.send_message(admin_id, text, reply_markup=reply_markup)
         except Exception:
             pass
 
@@ -159,6 +168,7 @@ async def lock_admin(
         admin = crud.get_admin_by_username(session, admin_username)
         if admin is None:
             return False
+        admin_id = admin.id
         if not admin.hashed_password:
             logger.error(
                 "cannot lock %s: no stored login hash to lock or restore",
@@ -216,11 +226,20 @@ async def lock_admin(
         )
     if reason == RESELLER_REASON:
         return True
+    current_lock = db.get_admin_lock(admin_username)
+    markup = None
+    if current_lock is not None and not is_reseller_lock(current_lock):
+        from backend.bot.keyboards import financial_lock_unlock_kb
+
+        markup = financial_lock_unlock_kb(
+            admin_id, financial_unlock_token(current_lock)
+        )
     await _notify_superadmins(
         bot,
         texts.ACCESS_LOCKED_SUPERADMIN.format(
             username=admin_username, reason=_REASON_FA.get(reason, reason)
         ),
+        reply_markup=markup,
     )
     await _notify_admin(bot, admin_username, texts.ACCESS_LOCKED_ADMIN)
     return True
@@ -337,6 +356,18 @@ async def manual_unlock(bot: Bot, admin_username: str) -> str:
     db.set_lock_exempt(admin_username)
     logger.info("manually unlocked admin %s (re-lock suppressed until clean)", admin_username)
     return "unlocked"
+
+
+async def unlock_notified_financial_lock(
+    bot: Bot, admin_username: str, token: str
+) -> str:
+    """Unlock only the current financial lock named by its notification."""
+    row = db.get_admin_lock(admin_username)
+    if row is None or is_reseller_lock(row):
+        return "stale"
+    if not token or financial_unlock_token(row) != token:
+        return "stale"
+    return await manual_unlock(bot, admin_username)
 
 
 async def tick(bot: Bot) -> None:

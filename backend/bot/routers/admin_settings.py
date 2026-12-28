@@ -55,6 +55,41 @@ logger = logging.getLogger(__name__)
 _recent_invoice_keys = deque(maxlen=2048)
 
 
+@router.callback_query(F.data.startswith("finunlock:"))
+async def unlock_from_lock_notice(call: CallbackQuery, bot: Bot) -> None:
+    """One-tap override is scoped to the exact current financial lock."""
+    if call.from_user.id not in settings.superadmin_id_list:
+        await call.answer(texts.FINANCIAL_UNLOCK_DENIED, show_alert=True)
+        return
+    parts = (call.data or "").split(":")
+    if len(parts) != 3 or not parts[1] or not parts[2]:
+        await call.answer(texts.FINANCIAL_UNLOCK_STALE, show_alert=True)
+        return
+    _, raw_admin_id, token = parts
+    try:
+        admin_id = int(raw_admin_id)
+        if not 0 < admin_id < 2**63:
+            raise ValueError
+    except ValueError:
+        await call.answer(texts.FINANCIAL_UNLOCK_STALE, show_alert=True)
+        return
+    with sessionLocal() as session:
+        admin_obj = crud.get_admin_by_id(session, admin_id)
+    if admin_obj is None:
+        await call.answer(texts.FINANCIAL_UNLOCK_STALE, show_alert=True)
+        return
+    username = admin_obj.username
+    status = await access_lock.unlock_notified_financial_lock(bot, username, token)
+    if status == "unlocked":
+        await call.answer(texts.FINANCIAL_UNLOCK_DONE.format(username=username))
+        try:
+            await call.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    else:
+        await call.answer(texts.FINANCIAL_UNLOCK_STALE, show_alert=True)
+
+
 async def _prompt(state, message, text, **kwargs):
     sent = await message.answer(text, **kwargs)
     if sent is not None:

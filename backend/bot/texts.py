@@ -166,7 +166,12 @@ ACCESS_LOCKED_ADMIN = (
 )
 ACCESS_UNLOCKED_ADMIN = "✅ دسترسی پنل شما بازیابی شد."
 ACCESS_LOCKED_SUPERADMIN = "🔒 دسترسی پنل «{username}» به دلیل {reason} قفل شد."
+BTN_FINANCIAL_UNLOCK = "🔓 باز کردن قفل مالی"
+FINANCIAL_UNLOCK_DONE = "✅ قفل مالی پنل «{username}» باز شد."
+FINANCIAL_UNLOCK_STALE = "این قفل دیگر فعال نیست یا این اعلان قدیمی است."
+FINANCIAL_UNLOCK_DENIED = "این عملیات فقط برای سوپرادمین‌ها مجاز است."
 ACCESS_UNLOCKED_SUPERADMIN = "🔓 دسترسی پنل «{username}» پس از تسویه بازیابی شد."
+RB_FINANCIAL_LOCKED = "🔒 به‌دلیل قفل مالی نماینده، ثبت یا تأیید خرید در این ربات موقتاً متوقف است. برای پیگیری با پشتیبانی تماس بگیرید."
 BTN_UNLOCK_ADMIN = "🔓 باز کردن قفل پنل"
 ASK_UNLOCK_ADMIN = "🔓 نام پنل (ادمین) را برای باز کردن قفل وارد کنید:"
 UNLOCK_ADMIN_DONE = (
@@ -1911,10 +1916,10 @@ RS_REVOKED = (
 RS_NONE_YET = "هنوز نماینده‌ای ندارید. با «🤝 دادن نمایندگی» شروع کنید."
 RS_LIST_TITLE = "👥 <b>نماینده‌ها</b> ({count}) — یکی را انتخاب کنید:"
 # Appended to RS_DETAIL: where this reseller sits in the tree and what its
-# whole subtree (not just its own direct members) has been given.
+# all descendant admins and this reseller's own direct grants.
 RS_DETAIL_TREE = (
     "🌳 سطح {level}{parent}\n"
-    "👥 کل زیرمجموعه: {admins} ادمین · {gb:.2f} گیگ واگذارشده"
+    "👥 کل زیرمجموعه: {admins} ادمین · حجم واگذارشدهٔ مستقیم: {gb:.2f} گیگ"
 )
 RS_DETAIL_PARENT = " · زیرمجموعهٔ {parent}"
 RS_ONLY_LEVEL_ONE_BOT = "ربات فقط برای نمایندهٔ سطح یک ساخته می‌شود."
@@ -1934,6 +1939,15 @@ RS_MEMBERS_NONE = "👥 <b>{username}</b> هنوز ساب‌ادمینی ندا�
 RS_ATTACH_PICK = "کدام ساب‌ادمین به <b>{username}</b> وصل شود؟"
 RS_ATTACH_NONE = "ساب‌ادمین آزادی برای وصل‌کردن نیست."
 RS_ATTACHED = "✅ <b>{member}</b> به <b>{username}</b> وصل شد."
+RS_ATTACH_WEEKLY_CONFIRM = (
+    "⚠️ انتقال پنل <b>{member}</b> به نمایندگی <b>{username}</b>\n"
+    "حالت هفتگی فعلی: {weekly_mode}\n"
+    "حجم و بدهی قبلی نزد MIT حفظ می‌شود. خرید اعتباری مستقیم متوقف می‌شود و شارژ بعدی از طریق نماینده انجام می‌گیرد.\n"
+    "بدهی فعلی: {debt:,} تومان · فاکتورهای باز: {invoices:,} تومان\n"
+    "تأیید می‌کنید؟"
+)
+BTN_RS_ATTACH_CONFIRM = "✅ بله، انتقال را تأیید می‌کنم"
+BTN_RS_ATTACH_CANCEL = "❌ لغو انتقال"
 RS_DETACHED = "✅ <b>{member}</b> از <b>{username}</b> جدا شد و به شما برگشت."
 RS_PANELS_SAVED = "✅ پنل‌های <b>{username}</b>: {panels}"
 RS_TOKEN_SAVED = "✅ ربات <b>{username}</b> روی @{bot} تنظیم شد."

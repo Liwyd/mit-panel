@@ -78,10 +78,10 @@ async def no_menu(_user_id):
 def test_main_topup_refuses_nested_before_trying_a_reseller_bot(monkeypatch):
     state = State({"stale": True})
     message = Message()
-    monkeypatch.setattr(topup.reseller, "under_nested_reseller", lambda _username: True)
+    monkeypatch.setattr(topup.reseller, "reseller_of_admin", lambda _username: {"admin_id": 12})
     monkeypatch.setattr(
         topup.reseller, "topup_redirect_bot",
-        lambda _username: pytest.fail("nested member must not be redirected to a nested bot"),
+        lambda _username: None,
     )
     monkeypatch.setattr(topup, "menu_kb_for", no_menu)
 
@@ -98,7 +98,7 @@ def test_main_wallet_topup_rechecks_nested_membership_before_debit(monkeypatch):
     })
     message = Message()
     call = Call(31, message)
-    monkeypatch.setattr(topup.reseller, "under_nested_reseller", lambda _username: True)
+    monkeypatch.setattr(topup.reseller, "reseller_of_admin", lambda _username: {"admin_id": 12})
     monkeypatch.setattr(topup, "menu_kb_for", no_menu)
     monkeypatch.setattr(
         topup.db, "complete_topup_purchase",
@@ -114,7 +114,7 @@ def test_main_wallet_topup_rechecks_nested_membership_before_debit(monkeypatch):
 def test_main_quote_rechecks_nested_membership_before_showing_an_invoice(monkeypatch):
     state = State({"panel_username": "leaf"})
     message = Message()
-    monkeypatch.setattr(topup.reseller, "under_nested_reseller", lambda _username: True)
+    monkeypatch.setattr(topup.reseller, "reseller_of_admin", lambda _username: {"admin_id": 12})
     monkeypatch.setattr(topup, "menu_kb_for", no_menu)
     monkeypatch.setattr(
         topup.db, "get_effective_price",
@@ -129,7 +129,7 @@ def test_main_quote_rechecks_nested_membership_before_showing_an_invoice(monkeyp
 def test_main_card_receipt_rechecks_nested_membership_before_request_creation(monkeypatch):
     state = State({"panel_username": "leaf", "amount_gb": 3, "total_price": 300})
     message = Message(photo=[object()])
-    monkeypatch.setattr(topup.reseller, "under_nested_reseller", lambda _username: True)
+    monkeypatch.setattr(topup.reseller, "reseller_of_admin", lambda _username: {"admin_id": 12})
     monkeypatch.setattr(topup, "menu_kb_for", no_menu)
 
     class NoDownload:
@@ -145,7 +145,7 @@ def test_black_friday_card_receipt_rechecks_before_submitting_existing_panel_top
     state = State({"bf": {"kind": "topup", "panel_username": "leaf"}})
     message = Message(photo=[object()])
     monkeypatch.setattr(black_friday.black_friday, "has_open_bills", lambda _user: False)
-    monkeypatch.setattr(black_friday.reseller, "under_nested_reseller", lambda _username: True)
+    monkeypatch.setattr(black_friday.reseller, "reseller_of_admin", lambda _username: {"admin_id": 12})
     monkeypatch.setattr(black_friday, "menu_kb_for", no_menu)
 
     class NoDownload:
@@ -167,6 +167,39 @@ def test_nested_reseller_runtime_is_never_started_from_a_legacy_enabled_row(rs, 
     run(reseller_runtime.apply(nested_tree.nested))
 
     assert nested_tree.nested not in reseller_runtime.running_ids()
+
+
+def test_financially_locked_reseller_bot_stops_receipts_and_owner_actions(monkeypatch):
+    from backend.bot.reseller_bots.middleware import ResellerContext
+
+    row = {"admin_id": 42, "username": "boss", "telegram_id": 900, "bot_enabled": True}
+    monkeypatch.setattr(reseller, "get_active", lambda _id: row)
+    monkeypatch.setattr(db, "get_admin_lock", lambda _username: {"reason": "unpaid_debt"})
+    event = SimpleNamespace(chat=SimpleNamespace(type="private"), answers=[])
+
+    async def answer(text, **kwargs):
+        event.answers.append((text, kwargs))
+
+    event.answer = answer
+    invoked = []
+
+    async def handler(_event, _data):
+        invoked.append(True)
+
+    result = run(ResellerContext(42)(handler, event, {"event_from_user": SimpleNamespace(id=900)}))
+    assert result is None and not invoked
+    assert event.answers[0][0] == texts.RB_FINANCIAL_LOCKED
+
+    monkeypatch.setattr(reseller, "members_of_telegram", lambda _rid, uid: [{"telegram_id": uid}])
+    member_event = SimpleNamespace(chat=SimpleNamespace(type="private"), answers=[])
+
+    async def member_answer(text, **kwargs):
+        member_event.answers.append((text, kwargs))
+
+    member_event.answer = member_answer
+    result = run(ResellerContext(42)(handler, member_event, {"event_from_user": SimpleNamespace(id=31)}))
+    assert invoked and result is None
+    assert not member_event.answers
 
 
 def test_start_all_only_schedules_level_one_reseller_bots(monkeypatch, nested_tree):
@@ -238,8 +271,9 @@ def test_main_bot_keeps_saved_reseller_request_when_its_notice_fails(nested_tree
 def test_superadmin_bot_reseller_list_names_nested_parent_and_subtree_totals(nested_tree):
     items = dict(reseller_admin._reseller_items())
 
-    assert items[nested_tree.root] == "top (2)"
+    assert items[nested_tree.root] == "top (2 ادمین · 0.00 GB مستقیم)"
     assert "middle" in items[nested_tree.nested]
     assert "top" in items[nested_tree.nested]
     assert "سطح 2" in items[nested_tree.nested]
     assert "1 ادمین" in items[nested_tree.nested]
+    assert "مستقیم" in items[nested_tree.nested]

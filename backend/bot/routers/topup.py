@@ -33,27 +33,26 @@ router = Router(name="topup")
 
 
 async def _refuse_nested_topup(message: Message, state: FSMContext, user_id: int, username: str) -> bool:
-    """Stop a nested reseller's member from buying volume in the main bot."""
-    if not reseller.under_nested_reseller(username):
+    """Keep reseller members on their owner's billing route.
+
+    Root reseller accounts have no parent membership and remain available in
+    the main bot. Nested resellers use their parent's billing route too.
+    """
+    owner = reseller.reseller_of_admin(username)
+    if owner is None:
         return False
     await state.clear()
-    await message.answer(texts.RS_ASK_OWN_RESELLER, reply_markup=await menu_kb_for(user_id))
+    bot_name = reseller.topup_redirect_bot(username)
+    if bot_name:
+        reply = texts.RS_USE_RESELLER_BOT.format(bot=html.escape(bot_name))
+    else:
+        reply = texts.RS_ASK_OWN_RESELLER
+    await message.answer(reply, reply_markup=await menu_kb_for(user_id))
     return True
 
 
 async def _ask_amount(message: Message, state: FSMContext, username: str) -> None:
-    # Check before redirect: a nested reseller cannot run their own bot.
     if await _refuse_nested_topup(message, state, message.chat.id, username):
-        return
-    # A reseller's member whose reseller runs a top-up bot of their own buys
-    # volume there, not here. Everyone else goes on exactly as before.
-    reseller_bot = reseller.topup_redirect_bot(username)
-    if reseller_bot:
-        await state.clear()
-        await message.answer(
-            texts.RS_USE_RESELLER_BOT.format(bot=html.escape(reseller_bot)),
-            reply_markup=await menu_kb_for(message.chat.id),
-        )
         return
     if metering.is_metered_username(username):
         # Billed for real usage: buying GB would only be paid for twice.

@@ -30,9 +30,11 @@ TELEGRAM_ID = 7531278023
 class FakeBot:
     def __init__(self):
         self.messages: list[tuple[int, str]] = []
+        self.markups = []
 
     async def send_message(self, chat_id, text, **kwargs):
         self.messages.append((chat_id, text))
+        self.markups.append(kwargs.get("reply_markup"))
 
 
 @pytest.fixture()
@@ -141,6 +143,88 @@ def test_lock_swaps_only_the_local_hash_and_keeps_the_original(
     assert TELEGRAM_ID in notified_ids
     for _, text in bot.messages:
         assert LOCK_PASSWORD not in text
+    assert bot.markups[0] is not None
+    button = bot.markups[0].inline_keyboard[0][0]
+    assert button.callback_data.split(":")[2] == access_lock.financial_unlock_token(
+        ledger.get_admin_lock("fuad")
+    )
+    assert int(button.callback_data.split(":")[1]) == crud.get_admin_by_username(
+        db_session, "fuad"
+    ).id
+    assert button.callback_data.startswith("finunlock:")
+    assert len(button.callback_data.encode()) <= 64
+
+
+def test_one_tap_unlock_is_current_financial_lock_only(
+    db_session, marzban_panel, ledger, bot_config_stub
+):
+    _make_admin(db_session, marzban_panel.name)
+    bot = FakeBot()
+    assert asyncio.run(access_lock.lock_admin(bot, "fuad", "unpaid_debt"))
+    row = ledger.get_admin_lock("fuad")
+    old_token = access_lock.financial_unlock_token(row)
+    assert asyncio.run(access_lock.unlock_notified_financial_lock(bot, "fuad", "stale")) == "stale"
+    assert ledger.get_admin_lock("fuad") is not None
+    assert asyncio.run(access_lock.unlock_notified_financial_lock(bot, "fuad", old_token)) == "unlocked"
+    assert ledger.get_admin_lock("fuad") is None, superadmin.answers
+    assert ledger.is_lock_exempt("fuad")
+
+
+def test_notification_callback_requires_superadmin_and_unlocks_by_admin_id(
+    db_session, marzban_panel, ledger, bot_config_stub, monkeypatch
+):
+    from types import SimpleNamespace
+    from backend.bot.routers import admin_settings
+    from backend.db import engin
+
+    _make_admin(db_session, marzban_panel.name)
+    bot = FakeBot()
+    assert asyncio.run(access_lock.lock_admin(bot, "fuad", "unpaid_invoice"))
+    button = bot.markups[0].inline_keyboard[0][0]
+
+    class Call:
+        message = SimpleNamespace(message_id=44, edit_reply_markup=None)
+
+        def __init__(self, user_id):
+            self.data = button.callback_data
+            self.from_user = SimpleNamespace(id=user_id)
+            self.answers = []
+
+        async def answer(self, text=None, **kwargs):
+            self.answers.append((text, kwargs))
+
+    monkeypatch.setattr(admin_settings, "settings", SimpleNamespace(superadmin_id_list=[999]))
+    monkeypatch.setattr(admin_settings, "sessionLocal", engin.sessionLocal)
+    unlock_calls = []
+    original_unlock = access_lock.unlock_notified_financial_lock
+
+    async def record_unlock(bot_arg, username_arg, token_arg):
+        unlock_calls.append((username_arg, token_arg))
+        return await original_unlock(bot_arg, username_arg, token_arg)
+
+    monkeypatch.setattr(access_lock, "unlock_notified_financial_lock", record_unlock)
+    outsider = Call(1000)
+    asyncio.run(admin_settings.unlock_from_lock_notice(outsider, bot))
+    assert ledger.get_admin_lock("fuad") is not None
+    assert outsider.answers[0][1]["show_alert"] is True
+
+    superadmin = Call(999)
+    asyncio.run(admin_settings.unlock_from_lock_notice(superadmin, bot))
+    assert unlock_calls == [("fuad", button.callback_data.split(":")[2])]
+    assert ledger.get_admin_lock("fuad") is None, superadmin.answers
+    assert superadmin.answers[0][0].startswith("✅")
+
+
+def test_one_tap_unlock_rejects_reseller_lock(
+    db_session, marzban_panel, ledger, bot_config_stub
+):
+    _make_admin(db_session, marzban_panel.name)
+    assert asyncio.run(access_lock.lock_admin(None, "fuad", access_lock.RESELLER_REASON))
+    row = ledger.get_admin_lock("fuad")
+    assert asyncio.run(access_lock.unlock_notified_financial_lock(
+        FakeBot(), "fuad", access_lock.financial_unlock_token(row)
+    )) == "stale"
+    assert ledger.get_admin_lock("fuad")["reason"] == access_lock.RESELLER_REASON
 
 
 def test_invoice_is_not_locked_before_its_due_date(

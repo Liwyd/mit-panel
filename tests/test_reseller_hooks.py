@@ -190,7 +190,7 @@ def test_no_redirect_when_the_resellers_bot_is_off_or_has_no_username(tier):
     assert reseller.topup_redirect_bot("mine") is None
     message = _message(MEMBER_TG)
     run(topup._ask_amount(message, _state(), "mine"))
-    assert message.answered[-1][0] == texts.ASK_AMOUNT_GB_CHOICE  # the ordinary flow
+    assert message.answered[-1][0] == texts.RS_ASK_OWN_RESELLER
 
 
 def test_the_redirect_never_applies_to_others_or_to_a_revoked_reseller(tier):

@@ -29,7 +29,7 @@ from backend.bot.filters import SuperadminFilter
 from backend.bot.nav import ALL_MENU_TEXTS, menu_kb_for, superadmin_kb
 from backend.bot.panel_client import PanelClientError
 from backend.bot.panels import owned_panel, safe_get_admins
-from backend.bot.routers.topup import _in_flight_payments
+from backend.bot.routers.topup import _in_flight_payments, _refuse_nested_topup
 from backend.bot.states import BlackFriday
 from backend.bot.units import bytes_to_gb
 
@@ -246,10 +246,10 @@ async def _show_quote(
             reply_markup=await menu_kb_for(message.chat.id),
         )
         return
-    if reseller.under_nested_reseller(username):
-        # Their volume comes down the reseller chain, never from here.
-        await state.clear()
-        await message.answer(texts.RS_ASK_OWN_RESELLER, reply_markup=await menu_kb_for(message.chat.id))
+    user_id = getattr(getattr(message, "chat", None), "id", None)
+    if user_id is None:
+        user_id = getattr(getattr(message, "from_user", None), "id", 0)
+    if await _refuse_nested_topup(message, state, user_id, username):
         return
     bf = {
         "kind": "topup", "panel_username": username, "quote": asdict(quote),
@@ -519,10 +519,7 @@ async def _revalidate(message: Message, state: FSMContext, user_id: int, bf: dic
                 reply_markup=await menu_kb_for(user_id),
             )
             return False
-        if reseller.under_nested_reseller(username):
-            # Checked again at the last point before money moves.
-            await state.clear()
-            await message.answer(texts.RS_ASK_OWN_RESELLER, reply_markup=await menu_kb_for(user_id))
+        if await _refuse_nested_topup(message, state, user_id, username):
             return False
         if not await owned_panel(user_id, username):
             await state.clear()
@@ -950,10 +947,7 @@ async def get_receipt(message: Message, state: FSMContext, bot: Bot) -> None:
         if black_friday.has_open_bills(user_id):
             await message.answer(texts.BF_RECEIPT_BLOCKED, reply_markup=await menu_kb_for(user_id))
             return
-        if reseller.under_nested_reseller(bf["panel_username"]):
-            # A member attached while card payment was in progress cannot
-            # submit a main-bot volume purchase for review.
-            await message.answer(texts.RS_ASK_OWN_RESELLER, reply_markup=await menu_kb_for(user_id))
+        if await _refuse_nested_topup(message, state, user_id, bf["panel_username"]):
             return
         if not await owned_panel(user_id, bf["panel_username"]):
             await message.answer(texts.NOT_LINKED_RETRY, reply_markup=await menu_kb_for(user_id))

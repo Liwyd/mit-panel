@@ -25,7 +25,7 @@ from backend.bot.reseller_bots.common import (
     Guard, brand, chunked, delete_quietly, discount_lines, esc, own_panel, price_text, send_receipt,
 )
 from backend.bot.reseller_bots.keyboards import MENU_TEXTS
-from backend.bot.reseller_bots.middleware import HasRole
+from backend.bot.reseller_bots.middleware import HasRole, financially_locked
 from backend.bot.reseller_bots.states import Buy, Password, TopUp
 from backend.bot.units import bytes_to_gb
 
@@ -154,6 +154,9 @@ def build(guard: Guard) -> Router:
     @router.message(F.text == texts.BTN_RB_TOPUP)
     async def topup_start(message: Message, state: FSMContext, reseller: dict) -> None:
         await state.clear()
+        if financially_locked(reseller):
+            await message.answer(texts.RB_FINANCIAL_LOCKED, reply_markup=menu())
+            return
         if await not_ready(message, reseller, state):
             return
         await choose_panel(message, state, reseller, "topup", begin_topup)
@@ -205,6 +208,10 @@ def build(guard: Guard) -> Router:
 
     async def quote_and_pay(message: Message, state: FSMContext, row: dict, code: dict | None) -> None:
         if await not_ready(message, row, state):
+            return
+        if financially_locked(row):
+            await state.clear()
+            await message.answer(texts.RB_FINANCIAL_LOCKED, reply_markup=menu())
             return
         data = await state.get_data()
         if data.get("gb") is None or own_panel(row, message.from_user.id, data.get("admin_id")) is None:

@@ -18,8 +18,9 @@ from __future__ import annotations
 
 from aiogram import BaseMiddleware
 from aiogram.filters import BaseFilter
+from aiogram.types import CallbackQuery
 
-from backend.bot import reseller
+from backend.bot import access_lock, db, reseller, texts
 
 
 def role_of(row: dict, telegram_id: int) -> str:
@@ -29,6 +30,11 @@ def role_of(row: dict, telegram_id: int) -> str:
     if reseller.members_of_telegram(row["admin_id"], telegram_id):
         return "member"
     return "guest"
+
+
+def financially_locked(row: dict) -> bool:
+    lock = db.get_admin_lock(row["username"])
+    return lock is not None and not access_lock.is_reseller_lock(lock)
 
 
 class ResellerContext(BaseMiddleware):
@@ -51,6 +57,13 @@ class ResellerContext(BaseMiddleware):
             return None  # revoked or switched off; the runtime is about to stop this bot
         data["reseller"] = row
         data["role"] = role_of(row, user.id)
+        if data["role"] == "owner" and financially_locked(row):
+            # Keep support and receipt uploads available for existing buyers.
+            if isinstance(event, CallbackQuery):
+                await event.answer(texts.RB_FINANCIAL_LOCKED, show_alert=True)
+            elif hasattr(event, "answer"):
+                await event.answer(texts.RB_FINANCIAL_LOCKED)
+            return None
         return await handler(event, data)
 
 

@@ -899,3 +899,26 @@ def reseller_revoke_kb(reseller_id: int) -> InlineKeyboardMarkup:
     kb.button(text=texts.BTN_RS_BACK, callback_data=f"rsl_open:{reseller_id}")
     kb.adjust(1)
     return kb.as_markup()
+
+
+def financial_lock_unlock_kb(admin_id: int, token: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text=texts.BTN_FINANCIAL_UNLOCK,
+        callback_data=f"finunlock:{admin_id}:{token}",
+    )
+    return kb.as_markup()
+
+
+def reseller_attach_confirm_kb(reseller_id: int, admin_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text=texts.BTN_RS_ATTACH_CONFIRM,
+        callback_data=f"rsl_attok:{reseller_id}:{admin_id}",
+    )
+    kb.button(
+        text=texts.BTN_RS_ATTACH_CANCEL,
+        callback_data=f"rsl_attno:{reseller_id}:{admin_id}",
+    )
+    kb.adjust(1)
+    return kb.as_markup()
