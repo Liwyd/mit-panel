@@ -22,6 +22,7 @@ import { useAsync, useHistory } from './monitoring/hooks'
 import { isRange, LIVE_POLL_MS, SLOW_POLL_MS } from './monitoring/meta'
 import { Banner, Empty, ErrorState, RangeControl, SeverityBadge } from './monitoring/parts'
 import { pointsOf, windowOf } from './monitoring/series'
+import NetworkOverheadPage from './NetworkOverheadPage'
 
 /** Only the first servers get a card sparkline: one request per eight of them. */
 const SPARK_LIMIT = 16
@@ -107,6 +108,7 @@ export function MonitoringPage() {
     }, [sparkHistory.data, sparkIds])
 
     if (serverId !== undefined && !Number.isInteger(openId)) return <Navigate to="/monitoring" replace />
+    if (openId === null && params.get('tab') === 'overhead') return <NetworkOverheadPage />
 
     const initial = data === null && !fleet.error
     const failedWhole = fleet.error !== null && data === null
@@ -138,6 +140,9 @@ export function MonitoringPage() {
                         <Button variant="outline" onClick={() => setManageOpen(true)} className="gap-2">
                             <ServerCog className="h-4 w-4" />
                             مدیریت سرورها
+                        </Button>
+                        <Button variant={params.get('tab') === 'overhead' ? 'default' : 'outline'} onClick={() => setParam('tab', params.get('tab') === 'overhead' ? null : 'overhead')} className="gap-2">
+                            تحلیل سربار شبکه
                         </Button>
                         <Button variant="outline" onClick={() => setSettingsOpen(true)} className="gap-2" title="آستانه‌ها، سطح پیام تلگرام و سکوت هشدارها">
                             <Settings2 className="h-4 w-4" />

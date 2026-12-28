@@ -935,6 +935,118 @@ export const monitoringAPI = {
         ),
 
     storage: () => monGet<MonStorage>('/superadmin/monitoring/storage', 'load the storage figures'),
+    networkOverhead: (hours = 24) =>
+        monGet<NetworkOverheadData>('/superadmin/monitoring/network-overhead', 'load network overhead', { hours }),
+    networkOverheadConfig: () =>
+        monGet<NetworkOverheadConfig>('/superadmin/monitoring/network-overhead/config', 'load network overhead config'),
+    saveNetworkOverheadConfig: (input: NetworkOverheadServerConfig) =>
+        monWrite<unknown>('put', '/superadmin/monitoring/network-overhead/config', 'save network overhead config', input),
+    addNetworkOverheadSnapshot: (input: NetworkOverheadSnapshotInput) =>
+        monWrite<unknown>('post', '/superadmin/monitoring/network-overhead/snapshots', 'save quota calibration', input),
+}
+
+export type NetworkOverheadRole = 'iran_ingress' | 'gateway' | 'node' | 'other'
+export type NetworkOverheadQuality = number | 'high' | 'medium' | 'low' | 'measured' | 'partial' | 'missing' | null
+export interface NetworkOverheadNode {
+    panel_id: number
+    node_id: number
+    name: string
+    status?: string
+    rx_bytes?: number | null
+    tx_bytes?: number | null
+    proxy_bytes?: number | null
+    user_bytes?: number | null
+    usage_bytes?: number | null
+    raw_user_bytes_estimate?: number | null
+    weighted_bytes?: number | null
+    coefficient?: number
+}
+export interface NetworkOverheadPoint {
+    ts: string
+    rx_bytes: number
+    tx_bytes: number
+    billed_bytes: number
+    weighted_bytes: number | null
+    raw_user_bytes?: number | null
+}
+export interface NetworkOverheadServer {
+    server_id: number
+    name: string
+    roles: NetworkOverheadRole[]
+    route_ids: string[]
+    route: string
+    route_mode: 'shared' | 'multi_node'
+    rx_bytes: number | null
+    tx_bytes: number | null
+    billed_bytes: number | null
+    weighted_bytes: number | null
+    raw_proxy_bytes: number | null
+    raw_user_bytes?: number | null
+    overhead_factor?: number | null
+    overhead_pct?: number | null
+    weighted_vs_billed_ratio?: number | null
+    user_usage_coverage?: NetworkOverheadQuality
+    cost_toman: number | null
+    cost_amount?: number | null
+    cost_currency: string
+    confidence: NetworkOverheadQuality
+    coverage: NetworkOverheadQuality
+    nodes: NetworkOverheadNode[]
+    hourly: NetworkOverheadPoint[]
+}
+export interface NetworkOverheadSnapshot {
+    source: 'parsabr' | 'backpack'
+    server_id: number | null
+    at: string
+    quota_gb: number | null
+    package_gb: number | null
+    counter_gb: number | null
+    counter_delta_gb?: number | null
+    estimated_usage_gb?: number | null
+    matched_billed_bytes?: number | null
+    quota_interval_start?: string | null
+    reading_valid?: boolean
+}
+export interface NetworkOverheadData {
+    generated_at: string
+    period: { start: string; end: string; hours: number }
+    totals: {
+        rx_bytes: number | null
+        tx_bytes: number | null
+        billed_bytes: number | null
+        weighted_bytes: number | null
+        raw_proxy_bytes: number | null
+        raw_user_bytes?: number | null
+        cost_toman: number | null
+        confidence: NetworkOverheadQuality
+        coverage: NetworkOverheadQuality
+    }
+    servers: NetworkOverheadServer[]
+    recommendations: { kind: string; text: string; server_id?: number; confidence: NetworkOverheadQuality }[]
+    snapshots: { parsabr: NetworkOverheadSnapshot[]; backpack: NetworkOverheadSnapshot[] }
+}
+export interface NetworkOverheadServerConfig {
+    server_id: number
+    roles: NetworkOverheadRole[]
+    route_ids: string[]
+    route_mode: 'shared' | 'multi_node'
+    cost_per_gb: number | null
+    cost_currency: 'toman' | 'usd' | 'eur'
+    rx_weight: number
+    tx_weight: number
+    node_coefficients: Record<string, number>
+}
+export interface NetworkOverheadConfig {
+    servers: NetworkOverheadServerConfig[]
+    nodes: NetworkOverheadNode[]
+}
+export interface NetworkOverheadSnapshotInput {
+    source: 'parsabr' | 'backpack'
+    server_id?: number
+    quota_gb?: number
+    package_gb?: number
+    counter_gb?: number
+    at?: string
 }
 
 // Profit page (superadmin)
