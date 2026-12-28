@@ -658,3 +658,88 @@ def test_delivery_without_a_bot_token_sends_nothing_and_does_not_fail(monkeypatc
     notify.enqueue("x")
     assert asyncio.run(notify.flush()) == 0
 
+
+def test_monitoring_delivery_uses_only_the_configured_channel(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    sent = []
+
+    class FakeSession:
+        async def close(self):
+            pass
+
+    class FakeBot:
+        session = FakeSession()
+
+        async def send_message(self, chat_id, text):
+            sent.append((chat_id, text))
+
+    monkeypatch.setattr(notify, "bot_config", SimpleNamespace(bot_token="token", superadmin_id_list=[17]))
+    monkeypatch.setattr(notify, "store", SimpleNamespace(settings=lambda: {"notify": {"channel_id": -1005817026134}}))
+    monkeypatch.setattr(notify, "_create_bot", lambda token: FakeBot())
+
+    assert asyncio.run(notify.deliver(["alert", "recovery"])) == 2
+    assert sent == [(-1005817026134, "alert"), (-1005817026134, "recovery")]
+
+
+def test_monitoring_delivery_retries_a_bounded_number_of_times(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    attempts = []
+    delays = []
+
+    class FakeSession:
+        async def close(self):
+            pass
+
+    class FakeBot:
+        session = FakeSession()
+
+        async def send_message(self, chat_id, text):
+            attempts.append((chat_id, text))
+            if len(attempts) < 3:
+                raise RuntimeError("temporary Telegram error")
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(notify, "bot_config", SimpleNamespace(bot_token="token", superadmin_id_list=[17]))
+    monkeypatch.setattr(notify, "store", SimpleNamespace(settings=lambda: {"notify": {"channel_id": -1005817026134}}))
+    monkeypatch.setattr(notify, "_create_bot", lambda token: FakeBot())
+    monkeypatch.setattr(notify.asyncio, "sleep", fake_sleep)
+
+    assert asyncio.run(notify.deliver(["alert"])) == 1
+    assert len(attempts) == 3
+    assert delays == [notify.RETRY_DELAY_SECONDS, notify.RETRY_DELAY_SECONDS * 2]
+
+
+def test_monitoring_delivery_does_not_fall_back_to_direct_messages(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    attempts = []
+
+    class FakeSession:
+        async def close(self):
+            pass
+
+    class FakeBot:
+        session = FakeSession()
+
+        async def send_message(self, chat_id, text):
+            attempts.append(chat_id)
+            raise RuntimeError("channel unavailable")
+
+    async def fake_sleep(_seconds):
+        pass
+
+    monkeypatch.setattr(notify, "bot_config", SimpleNamespace(bot_token="token", superadmin_id_list=[17, 18]))
+    monkeypatch.setattr(notify, "store", SimpleNamespace(settings=lambda: {"notify": {"channel_id": -1005817026134}}))
+    monkeypatch.setattr(notify, "_create_bot", lambda token: FakeBot())
+    monkeypatch.setattr(notify.asyncio, "sleep", fake_sleep)
+
+    assert asyncio.run(notify.deliver(["alert"])) == 0
+    assert attempts == [-1005817026134] * notify.MAX_ATTEMPTS
+

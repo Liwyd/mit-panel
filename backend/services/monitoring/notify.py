@@ -1,24 +1,25 @@
-"""Telegram delivery of monitoring alerts to the superadmins.
+"""Bounded Telegram delivery for infrastructure monitoring alerts.
 
-The alert engine runs in worker threads and only *queues* a message; the
-fleet loop drains the queue on the event loop. Delivery uses the same bot
-token and superadmin list as every other notification
-(`backend.bot.config.bot_config`), through a short-lived Bot because the
-monitoring loops run whether or not the polling bot does. A message that
-can't be delivered is logged and dropped: an alert must never block or break
-monitoring, and the events page keeps the record.
+Monitoring alerts have one destination: the configured monitoring channel.
+They never fall back to direct messages or the bot's superadmin list.
 """
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import logging
 
 from backend.bot.config import bot_config
+from backend.services.monitoring import store
 
 logger = logging.getLogger(__name__)
 
-# Bounded: a runaway alert storm drops the oldest messages, not memory.
+DEFAULT_CHANNEL_ID = -1005817026134
+MAX_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 1.0
+
+# A runaway alert storm drops the oldest messages instead of growing forever.
 outbox: collections.deque[str] = collections.deque(maxlen=200)
 
 
@@ -33,28 +34,60 @@ def drain() -> list[str]:
     return items
 
 
-async def deliver(texts: list[str]) -> int:
-    """Send the messages to every superadmin; returns how many were sent."""
-    token = bot_config.bot_token
-    chat_ids = bot_config.superadmin_id_list
-    if not texts or not token or not chat_ids:
-        if texts:
-            logger.info("monitoring: %d alert(s) not sent (no bot token or superadmin configured)", len(texts))
-        return 0
+def _create_bot(token: str):
     from aiogram import Bot
     from aiogram.client.default import DefaultBotProperties
     from aiogram.enums import ParseMode
 
+    return Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+
+async def _send_with_retries(bot, channel_id: int, text: str) -> bool:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            await bot.send_message(channel_id, text)
+            return True
+        except Exception as exc:
+            if attempt == MAX_ATTEMPTS:
+                logger.warning(
+                    "monitoring: channel delivery failed after %d attempts: %s",
+                    MAX_ATTEMPTS,
+                    exc,
+                )
+                return False
+            logger.info(
+                "monitoring: channel delivery attempt %d/%d failed; retrying: %s",
+                attempt,
+                MAX_ATTEMPTS,
+                exc,
+            )
+            await asyncio.sleep(RETRY_DELAY_SECONDS * attempt)
+    return False
+
+
+async def deliver(texts: list[str]) -> int:
+    """Send messages to the monitoring channel; return successful deliveries."""
+    token = bot_config.bot_token
+    if not texts or not token:
+        if texts:
+            logger.info("monitoring: %d alert(s) not sent (no bot token configured)", len(texts))
+        return 0
+
+    notify_cfg = store.settings().get("notify", {})
+    try:
+        channel_id = int(notify_cfg.get("channel_id", DEFAULT_CHANNEL_ID))
+    except (TypeError, ValueError):
+        channel_id = DEFAULT_CHANNEL_ID
+    if channel_id >= 0:
+        logger.error("monitoring: configured notification destination is not a channel")
+        return 0
+
+    bot = _create_bot(token)
     sent = 0
-    bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:
         for text in texts:
-            for chat_id in chat_ids:
-                try:
-                    await bot.send_message(chat_id, text)
-                    sent += 1
-                except Exception as exc:
-                    logger.warning("monitoring: could not notify superadmin %s: %s", chat_id, exc)
+            if await _send_with_retries(bot, channel_id, text):
+                sent += 1
     finally:
         await bot.session.close()
     return sent
