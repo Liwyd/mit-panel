@@ -93,6 +93,17 @@ func bigCerts(n int) *[]certInfo {
 	return &cs
 }
 
+func bigTopology(n int) *topologyInfo {
+	t := &topologyInfo{CollectedAt: "2026-12-29T05:00:00Z", Host: topologyHost{Hostname: "h", Addresses: []string{}},
+		Services: make([]topologyService, 0), Endpoints: make([]topologyEndpoint, 0, n)}
+	for i := 0; i < n; i++ {
+		t.Endpoints = append(t.Endpoints, topologyEndpoint{Key: "endpoint-" + itoa(i), Kind: "xray_dokodemo",
+			SourceKey: "config:xray", RemoteAddress: strings.Repeat("a", maxTopologyStringBytes),
+			Evidence: "xray_dokodemo"})
+	}
+	return t
+}
+
 func TestEncodePayloadDropOrder(t *testing.T) {
 	base := func() *payload {
 		return &payload{V: 2, Agent: agentInfo{Version: "x", Seq: 1}, TS: "t", IntervalS: 10, Fast: &fastSection{Mem: &memInfo{Total: 1}}}
@@ -148,6 +159,18 @@ func TestEncodePayloadDropOrder(t *testing.T) {
 	}
 	if len(dropped) == 0 || dropped[len(dropped)-1] != "results" {
 		t.Errorf("dropped = %v", dropped)
+	}
+}
+
+func TestEncodePayloadDropsTopologyFirst(t *testing.T) {
+	p := &payload{V: 2, Agent: agentInfo{Version: "x", Seq: 1}, TS: "t", IntervalS: 10,
+		Fast: &fastSection{Mem: &memInfo{Total: 1}}, Topology: bigTopology(maxTopologyEndpoints), Top: bigTop(2000)}
+	b, dropped, err := encodePayload(p, 100<<10)
+	if err != nil || len(b) > 100<<10 {
+		t.Fatalf("encode: %v len=%d dropped=%v", err, len(b), dropped)
+	}
+	if len(dropped) < 1 || dropped[0] != "topology" {
+		t.Fatalf("topology should be dropped before existing sections: %v", dropped)
 	}
 }
 
@@ -553,6 +576,8 @@ func TestPayloadMatchesContract(t *testing.T) {
 		top:      &topSection{Processes: []procEntry{{PID: 1, Name: "xray", CPUPct: ptr(12.0), RSS: 1, UptimeS: 2, Container: "marzban-node"}}},
 		docker:   bigDocker(1),
 		services: svc, checks: chk, static: &staticInfo{Hostname: "h", Arch: "amd64", IPv4: true},
+		topology: &topologyInfo{CollectedAt: "2026-12-29T05:00:00Z", Host: topologyHost{Hostname: "h", Addresses: []string{}},
+			Services: []topologyService{}, Endpoints: []topologyEndpoint{}},
 		certs: []certInfo{{Domain: "d", SANs: []string{"d"}, Source: "acme.sh", Path: "/p", NotBefore: "a", NotAfter: "b"}}, certsSet: true,
 	}
 	a.results.add(cmdResult{ID: 17, Status: "ok", StartedAt: "s", FinishedAt: "f", ExitCode: ptr(0), Output: "x"})
@@ -577,11 +602,22 @@ func TestPayloadMatchesContract(t *testing.T) {
 		"fast.net.tcp.curr_estab", "fast.net.tcp.time_wait", "fast.net.conntrack.count", "fast.net.conntrack.max",
 		"fast.net.softnet.dropped", "fast.net.softnet.time_squeeze",
 		"fast.disk.mounts", "fast.disk.io.read_bytes", "fast.disk.io.write_bytes", "fast.disk.io.reads", "fast.disk.io.writes", "fast.disk.io.io_ms",
-		"top.processes", "docker.available", "docker.containers", "services", "checks", "static.hostname", "static.arch", "certs", "results",
+		"top.processes", "docker.available", "docker.containers", "services", "checks", "static.hostname", "static.arch",
+		"topology.collected_at", "topology.host.hostname", "topology.host.addresses", "topology.services", "topology.endpoints", "certs", "results",
 	} {
 		if !hasPath(m, path) {
 			t.Errorf("contract field %q missing from payload", path)
 		}
+	}
+	topology := m["topology"].(map[string]interface{})
+	for _, key := range []string{"services", "endpoints"} {
+		if _, ok := topology[key].([]interface{}); !ok {
+			t.Errorf("topology.%s must be an array, got %T", key, topology[key])
+		}
+	}
+	host := topology["host"].(map[string]interface{})
+	if _, ok := host["addresses"].([]interface{}); !ok {
+		t.Errorf("topology.host.addresses must be an array, got %T", host["addresses"])
 	}
 	// field types spot checks
 	ag := m["agent"].(map[string]interface{})

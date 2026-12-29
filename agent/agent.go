@@ -52,6 +52,7 @@ type payload struct {
 	Services  []serviceStatus `json:"services,omitempty"`
 	Checks    []checkResult   `json:"checks,omitempty"`
 	Static    *staticInfo     `json:"static,omitempty"`
+	Topology  *topologyInfo   `json:"topology,omitempty"`
 	Certs     *[]certInfo     `json:"certs,omitempty"`
 	Results   []cmdResult     `json:"results,omitempty"`
 }
@@ -154,6 +155,7 @@ type slowSections struct {
 	services []serviceStatus
 	checks   []checkResult
 	static   *staticInfo
+	topology *topologyInfo
 	certs    []certInfo
 	certsSet bool
 }
@@ -168,6 +170,7 @@ func (st *slowStore) setDocker(v *dockerSection)    { st.mu.Lock(); st.s.docker 
 func (st *slowStore) setServices(v []serviceStatus) { st.mu.Lock(); st.s.services = v; st.mu.Unlock() }
 func (st *slowStore) setChecks(v []checkResult)     { st.mu.Lock(); st.s.checks = v; st.mu.Unlock() }
 func (st *slowStore) setStatic(v *staticInfo)       { st.mu.Lock(); st.s.static = v; st.mu.Unlock() }
+func (st *slowStore) setTopology(v *topologyInfo)   { st.mu.Lock(); st.s.topology = v; st.mu.Unlock() }
 func (st *slowStore) setCerts(v []certInfo) {
 	st.mu.Lock()
 	st.s.certs, st.s.certsSet = v, true
@@ -202,6 +205,9 @@ func (st *slowStore) restore(s slowSections) {
 	if st.s.static == nil {
 		st.s.static = s.static
 	}
+	if st.s.topology == nil {
+		st.s.topology = s.topology
+	}
 	if !st.s.certsSet {
 		st.s.certs, st.s.certsSet = s.certs, s.certsSet
 	}
@@ -227,6 +233,9 @@ type agent struct {
 	top   *topScanner
 	dock  *dockerCollector
 	certs *certManager
+
+	topologyDockerMu sync.RWMutex
+	topologyDocker   []topologyContainerHint
 
 	slow    slowStore
 	results resultQueue
@@ -404,6 +413,7 @@ func (a *agent) buildPayload(slow slowSections) *payload {
 		Services:  slow.services,
 		Checks:    slow.checks,
 		Static:    slow.static,
+		Topology:  slow.topology,
 		Results:   a.results.peek(),
 	}
 	if slow.certsSet {
@@ -429,6 +439,7 @@ func encodePayload(p *payload, limit int) ([]byte, []string, error) {
 		name string
 		do   func()
 	}{
+		{"topology", func() { p.Topology = nil }},
 		{"top", func() { p.Top = nil }},
 		{"docker", func() { p.Docker = nil }},
 		{"certs", func() { p.Certs = nil }},
@@ -442,6 +453,9 @@ func encodePayload(p *payload, limit int) ([]byte, []string, error) {
 		{"services", func() { p.Services = nil }},
 		{"checks", func() { p.Checks = nil }},
 		{"static", func() { p.Static = nil }},
+	}
+	if p.Topology == nil {
+		steps = steps[1:]
 	}
 	for _, s := range steps {
 		if len(b) <= limit {
@@ -515,7 +529,7 @@ func (a *agent) heartbeat(ctx context.Context) (*heartbeatResponse, error) {
 // to the store (sections dropped for size were nil'ed by the encoder and stay
 // dropped).
 func (a *agent) restoreFrom(p *payload) {
-	s := slowSections{top: p.Top, docker: p.Docker, services: p.Services, checks: p.Checks, static: p.Static}
+	s := slowSections{top: p.Top, docker: p.Docker, services: p.Services, checks: p.Checks, static: p.Static, topology: p.Topology}
 	if p.Certs != nil {
 		s.certs, s.certsSet = *p.Certs, true
 	}
@@ -643,6 +657,7 @@ func (a *agent) startBackground(ctx context.Context) {
 	start(a.wakeServices, 0, fixed(defaultSlow), a.runServices)
 	start(a.wakeChecks, 0, fixed(defaultSlow), a.runChecks)
 	start(nil, 0, fixed(staticInterval), a.runStatic)
+	start(nil, 0, fixed(topologyInterval), a.runTopology)
 	start(a.wakeCerts, 0, fixed(staticInterval), a.runCerts)
 }
 
@@ -667,6 +682,7 @@ func (a *agent) runTop(ctx context.Context) time.Duration {
 func (a *agent) runDocker(ctx context.Context) time.Duration {
 	if sec := a.dock.collect(ctx); sec != nil {
 		a.slow.setDocker(sec)
+		a.cacheTopologyContainers(sec)
 	}
 	return 0
 }
@@ -696,6 +712,11 @@ func (a *agent) runChecks(ctx context.Context) time.Duration {
 func (a *agent) runStatic(ctx context.Context) time.Duration {
 	a.slow.setStatic(collectStatic())
 	a.setCaps(detectCapabilities())
+	return 0
+}
+
+func (a *agent) runTopology(ctx context.Context) time.Duration {
+	a.slow.setTopology(collectTopologyWithContainers(a.topologyContainerSnapshot()))
 	return 0
 }
 
