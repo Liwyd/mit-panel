@@ -18,12 +18,13 @@ const (
 )
 
 type serviceStatus struct {
-	Name     string `json:"name"`
-	Load     string `json:"load"`
-	Active   string `json:"active"`
-	Sub      string `json:"sub"`
-	Restarts *int   `json:"restarts,omitempty"`
-	Since    string `json:"since,omitempty"`
+	Name      string `json:"name"`
+	Load      string `json:"load"`
+	Active    string `json:"active"`
+	Sub       string `json:"sub"`
+	Restarts  *int   `json:"restarts,omitempty"`
+	Since     string `json:"since,omitempty"`
+	execStart string `json:"-"`
 }
 
 // validUnitName implements ^[A-Za-z0-9@._:-]{1,128}$ and additionally refuses a
@@ -130,6 +131,8 @@ func parseSystemctlShow(out []byte) []serviceStatus {
 			}
 		case "ActiveEnterTimestamp":
 			cur.Since = parseSystemdTime(v)
+		case "ExecStart":
+			cur.execStart = v
 		}
 	}
 	flush()

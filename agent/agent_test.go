@@ -95,7 +95,8 @@ func bigCerts(n int) *[]certInfo {
 
 func bigTopology(n int) *topologyInfo {
 	t := &topologyInfo{CollectedAt: "2026-12-29T05:00:00Z", Host: topologyHost{Hostname: "h", Addresses: []string{}},
-		Services: make([]topologyService, 0), Endpoints: make([]topologyEndpoint, 0, n)}
+		Services: make([]topologyService, 0), Endpoints: make([]topologyEndpoint, 0, n),
+		Diagnostics: topologyDiagnostics{Status: "partial", Reasons: []string{"no_endpoint_config"}}}
 	for i := 0; i < n; i++ {
 		t.Endpoints = append(t.Endpoints, topologyEndpoint{Key: "endpoint-" + itoa(i), Kind: "xray_dokodemo",
 			SourceKey: "config:xray", RemoteAddress: strings.Repeat("a", maxTopologyStringBytes),
@@ -577,7 +578,7 @@ func TestPayloadMatchesContract(t *testing.T) {
 		docker:   bigDocker(1),
 		services: svc, checks: chk, static: &staticInfo{Hostname: "h", Arch: "amd64", IPv4: true},
 		topology: &topologyInfo{CollectedAt: "2026-12-29T05:00:00Z", Host: topologyHost{Hostname: "h", Addresses: []string{}},
-			Services: []topologyService{}, Endpoints: []topologyEndpoint{}},
+			Services: []topologyService{}, Endpoints: []topologyEndpoint{}, Diagnostics: topologyDiagnostics{Status: "complete", Reasons: []string{}}},
 		certs: []certInfo{{Domain: "d", SANs: []string{"d"}, Source: "acme.sh", Path: "/p", NotBefore: "a", NotAfter: "b"}}, certsSet: true,
 	}
 	a.results.add(cmdResult{ID: 17, Status: "ok", StartedAt: "s", FinishedAt: "f", ExitCode: ptr(0), Output: "x"})
@@ -603,7 +604,8 @@ func TestPayloadMatchesContract(t *testing.T) {
 		"fast.net.softnet.dropped", "fast.net.softnet.time_squeeze",
 		"fast.disk.mounts", "fast.disk.io.read_bytes", "fast.disk.io.write_bytes", "fast.disk.io.reads", "fast.disk.io.writes", "fast.disk.io.io_ms",
 		"top.processes", "docker.available", "docker.containers", "services", "checks", "static.hostname", "static.arch",
-		"topology.collected_at", "topology.host.hostname", "topology.host.addresses", "topology.services", "topology.endpoints", "certs", "results",
+		"topology.collected_at", "topology.host.hostname", "topology.host.addresses", "topology.services", "topology.endpoints",
+		"topology.diagnostics.status", "topology.diagnostics.reasons", "certs", "results",
 	} {
 		if !hasPath(m, path) {
 			t.Errorf("contract field %q missing from payload", path)
@@ -615,13 +617,17 @@ func TestPayloadMatchesContract(t *testing.T) {
 			t.Errorf("topology.%s must be an array, got %T", key, topology[key])
 		}
 	}
+	diagnostics := topology["diagnostics"].(map[string]interface{})
+	if _, ok := diagnostics["reasons"].([]interface{}); !ok {
+		t.Errorf("topology.diagnostics.reasons must be an array, got %T", diagnostics["reasons"])
+	}
 	host := topology["host"].(map[string]interface{})
 	if _, ok := host["addresses"].([]interface{}); !ok {
 		t.Errorf("topology.host.addresses must be an array, got %T", host["addresses"])
 	}
 	// field types spot checks
 	ag := m["agent"].(map[string]interface{})
-	if ag["version"] != "2.1.0" || ag["boot_id"] != "abcd-1234" || ag["uptime_s"].(float64) != 12345 {
+	if ag["version"] != "2.2.0" || ag["boot_id"] != "abcd-1234" || ag["uptime_s"].(float64) != 12345 {
 		t.Errorf("agent = %v", ag)
 	}
 	if m["v"].(float64) != 2 {
@@ -646,5 +652,23 @@ func TestPayloadMatchesContract(t *testing.T) {
 	// nothing that looks like the secrets of other files
 	if strings.Contains(string(b), "cmdline") || strings.Contains(string(b), "environ") {
 		t.Error("payload mentions cmdline/environ")
+	}
+}
+
+func TestHeartbeatRetriesTopologyDroppedForSizeOnNextBeat(t *testing.T) {
+	panel := newFakePanel(t, func(_ int, w http.ResponseWriter) { fmt.Fprint(w, `{}`) })
+	a := newTestAgent(t, panel.srv.URL)
+	topology := bigTopology(maxTopologyEndpoints)
+	a.slow.setTopology(topology)
+	a.slow.setTop(bigTop(2000))
+	if _, err := a.heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if panel.count() != 1 || panel.reqs[0]["topology"] != nil {
+		t.Fatalf("oversized topology was not dropped from accepted heartbeat: %+v", panel.reqs)
+	}
+	retained := a.slow.take().topology
+	if retained == nil || retained.CollectedAt != topology.CollectedAt {
+		t.Fatalf("dropped topology was not retained for next heartbeat: %+v", retained)
 	}
 }

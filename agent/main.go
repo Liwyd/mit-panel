@@ -33,8 +33,8 @@ import (
 	"time"
 )
 
-// version is overridable at build time: -ldflags "-X main.version=2.1.1".
-var version = "2.1.0"
+// version is overridable at build time: -ldflags "-X main.version=2.2.0".
+var version = "2.2.0"
 
 func logf(format string, args ...interface{}) { log.Printf(format, args...) }
 
@@ -89,6 +89,9 @@ func runOnce(w *os.File) error {
 	var s slowSections
 	s.top = a.top.scan(true)
 	s.docker = a.dock.collect(ctx)
+	a.cacheTopologyContainers(s.docker)
+	containers, dockerAvailable, dockerStale := a.topologyContainerSnapshot(2*time.Minute, nowFn())
+	s.topology = collectTopologyScan(containers, dockerAvailable, dockerStale)
 	s.static = collectStatic()
 	s.certs, s.certsSet = a.certs.scan(nil), true
 	p := a.buildPayload(s)

@@ -234,8 +234,11 @@ type agent struct {
 	dock  *dockerCollector
 	certs *certManager
 
-	topologyDockerMu sync.RWMutex
-	topologyDocker   []topologyContainerHint
+	topologyDockerMu   sync.RWMutex
+	topologyDocker     []topologyContainerHint
+	topologyDockerAt   time.Time
+	topologyDockerSeen bool
+	topologyDockerOK   bool
 
 	slow    slowStore
 	results resultQueue
@@ -507,27 +510,44 @@ func (a *agent) post(ctx context.Context, body []byte) (*heartbeatResponse, erro
 // nothing is buffered across failed sends except the latest slow sections and
 // the (bounded) queue of command results.
 func (a *agent) heartbeat(ctx context.Context) (*heartbeatResponse, error) {
-	p := a.buildPayload(a.slow.take())
+	slow := a.slow.take()
+	p := a.buildPayload(slow)
 	body, dropped, err := encodePayload(p, maxPayloadBytes)
+	topologyDropped := false
+	for _, section := range dropped {
+		if section == "topology" {
+			topologyDropped = true
+			break
+		}
+	}
 	if len(dropped) > 0 {
 		logf("payload over %d bytes, dropped: %s", maxPayloadBytes, strings.Join(dropped, ", "))
 	}
 	if err != nil {
 		a.restoreFrom(p)
+		if topologyDropped && slow.topology != nil {
+			a.slow.restore(slowSections{topology: slow.topology})
+		}
 		return nil, err
 	}
 	hr, err := a.post(ctx, body)
 	if err != nil {
 		a.restoreFrom(p)
+		if topologyDropped && slow.topology != nil {
+			a.slow.restore(slowSections{topology: slow.topology})
+		}
 		return nil, err
 	}
 	a.results.ack(p.Results)
+	if topologyDropped && slow.topology != nil {
+		a.slow.restore(slowSections{topology: slow.topology})
+	}
 	return hr, nil
 }
 
 // restoreFrom hands the slow sections of a payload that was not delivered back
-// to the store (sections dropped for size were nil'ed by the encoder and stay
-// dropped).
+// to the store. A section dropped for size is retained separately by heartbeat
+// so topology gets another chance on the next beat.
 func (a *agent) restoreFrom(p *payload) {
 	s := slowSections{top: p.Top, docker: p.Docker, services: p.Services, checks: p.Checks, static: p.Static, topology: p.Topology}
 	if p.Certs != nil {
@@ -680,9 +700,10 @@ func (a *agent) runTop(ctx context.Context) time.Duration {
 }
 
 func (a *agent) runDocker(ctx context.Context) time.Duration {
-	if sec := a.dock.collect(ctx); sec != nil {
+	sec := a.dock.collect(ctx)
+	a.cacheTopologyContainers(sec)
+	if sec != nil {
 		a.slow.setDocker(sec)
-		a.cacheTopologyContainers(sec)
 	}
 	return 0
 }
@@ -716,7 +737,15 @@ func (a *agent) runStatic(ctx context.Context) time.Duration {
 }
 
 func (a *agent) runTopology(ctx context.Context) time.Duration {
-	a.slow.setTopology(collectTopologyWithContainers(a.topologyContainerSnapshot()))
+	maxAge := 2 * a.config().DockerInterval
+	if maxAge < 20*time.Second {
+		maxAge = 20 * time.Second
+	}
+	if maxAge > 2*time.Hour {
+		maxAge = 2 * time.Hour
+	}
+	containers, available, stale := a.topologyContainerSnapshot(maxAge, nowFn())
+	a.slow.setTopology(collectTopologyScan(containers, available, stale))
 	return 0
 }
 

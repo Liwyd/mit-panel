@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ ActiveState=active
 SubState=running
 NRestarts=2
 ActiveEnterTimestamp=Thu 2026-12-10 10:00:00 UTC
+ExecStart={ path=/usr/local/bin/backpack ; argv[]=/usr/local/bin/backpack client --config /etc/backpack/client-8080.toml ; ignore_errors=no ; start_time=[Wed 2026-12-29 12:00:00 UTC] ; stop_time=[n/a] ; pid=111 ; code=(null) ; status=0/0 }
 
 Id=ghost.service
 LoadState=not-found
@@ -37,6 +39,16 @@ func TestParseSystemctlShow(t *testing.T) {
 	if n.Name != "nginx.service" || n.Load != "loaded" || n.Active != "active" || n.Sub != "running" ||
 		n.Restarts == nil || *n.Restarts != 2 || n.Since != "2026-12-10T10:00:00Z" {
 		t.Errorf("nginx = %+v", n)
+	}
+	if !strings.Contains(n.execStart, "/etc/backpack/client-8080.toml") {
+		t.Errorf("ExecStart config path missing from private parse field: %q", n.execStart)
+	}
+	encoded, err := json.Marshal(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "client-8080.toml") || strings.Contains(string(encoded), "ExecStart") {
+		t.Errorf("ExecStart must not enter service payload: %s", encoded)
 	}
 	g := got[1]
 	if g.Load != "not-found" || g.Since != "" || g.Restarts == nil || *g.Restarts != 0 {
