@@ -94,6 +94,10 @@ function matchStatus(value: string | null | undefined): string {
 }
 function routeKind(value: string | null | undefined): string {
   const labels: Record<string, string> = {
+    backpack_kernel_peer: "اتصال کرنل",
+    backpack_l3_dial: "تانل مستقیم",
+    backpack_awg_dial: "AmneziaWG",
+    backpack_server: "سرور BackPack",
     backpack_client: "کلاینت BackPack",
     dokodemo: "تونل dokodemo",
     xray_tunnel: "تونل Xray",
@@ -177,6 +181,11 @@ export function NetworkTopologySection() {
   }, [load]);
   const nodes = useMemo(() => data?.nodes ?? [], [data?.nodes]);
   const hosts = useMemo(() => data?.hosts ?? [], [data?.hosts]);
+  const paths = useMemo(
+    () => (data?.routes ?? []).filter((r) => !r.passive && r.source_key),
+    [data?.routes],
+  );
+  const observations = (data?.routes ?? []).filter((r) => r.passive);
   const nodeStaleAfter =
     typeof data?.stale_after_hours === "number"
       ? data.stale_after_hours
@@ -350,14 +359,84 @@ export function NetworkTopologySection() {
           <TopologyGraph
             hosts={hosts}
             nodes={nodes}
-            routes={data.routes ?? []}
+            routes={paths}
             selectedRoute={selectedRoute}
             onSelectRoute={setSelectedRoute}
           />
+          {observations.length > 0 && (
+            <details className="rounded-xl border border-border p-3">
+              <summary className="cursor-pointer pf-body font-bold">
+                شواهد اتصال · {fa(observations.length)} مشاهده ·{" "}
+                {fa(
+                  observations.filter(
+                    (r) => r.correlation_state === "correlated",
+                  ).length,
+                )}{" "}
+                تطبیق دوطرفه
+              </summary>
+              <p className="my-3 pf-caption text-muted-foreground">
+                تعداد اتصال‌های TCP و رابط خروجی برای بررسی مسیر هستند. این
+                اعداد در محاسبهٔ حجم و سربار جمع نمی‌شوند. تطبیق پورت به‌تنهایی
+                مسیر فعال را ثابت نمی‌کند.
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                {observations.map((r) => (
+                  <article
+                    key={r.id}
+                    className="min-w-0 break-words rounded-lg bg-muted/40 p-3 pf-caption"
+                  >
+                    <div className="mb-2 flex flex-wrap justify-between gap-2">
+                      <b>
+                        {r.stale
+                          ? "قدیمی"
+                          : r.correlation_state === "ambiguous"
+                            ? "چند تطبیق احتمالی"
+                            : r.evidence_strength === "destination_listener"
+                              ? "پورت مقصد تطبیق دارد"
+                              : r.correlation_state === "correlated"
+                                ? "تطبیق دو سمت"
+                                : "مشاهدهٔ یک سمت"}
+                      </b>
+                      <bdi dir="ltr">{r.protocol || "—"}</bdi>
+                    </div>
+                    {(r.observation_sides ?? []).map((side, i) => (
+                      <div
+                        key={i}
+                        className="mt-1 flex flex-wrap items-center gap-2"
+                      >
+                        <bdi>
+                          {hosts.find((h) => h.server_id === side.server_id)
+                            ?.name ?? fa(side.server_id)}
+                        </bdi>
+                        {side.interface_name && (
+                          <bdi dir="ltr">{side.interface_name}</bdi>
+                        )}
+                        <bdi dir="ltr">
+                          {side.remote_port ?? side.local_port ?? "—"}
+                        </bdi>
+                        {side.established_count != null && (
+                          <span>{fa(side.established_count)} اتصال</span>
+                        )}
+                        {side.observed_at && (
+                          <time dateTime={side.observed_at}>
+                            {new Date(side.observed_at).toLocaleTimeString(
+                              "fa-IR",
+                            )}
+                          </time>
+                        )}
+                      </div>
+                    ))}
+                  </article>
+                ))}
+              </div>
+            </details>
+          )}
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {(data.routes ?? []).length ? (
-              data.routes.map((route) => {
-                const source = nodeByKey.get(normalizedKey(route.source_key));
+            {paths.length ? (
+              paths.map((route) => {
+                const source = nodeByKey.get(
+                  normalizedKey(route.source_key ?? ""),
+                );
                 const target = route.target_key
                   ? nodeByKey.get(normalizedKey(route.target_key))
                   : null;
@@ -417,7 +496,7 @@ export function NetworkTopologySection() {
                             : "مبدأ"}{" "}
                           · ورودی {route.local_port ?? "—"}
                         </span>
-                        {route.source_key.startsWith("service:") && (
+                        {route.source_key?.startsWith("service:") && (
                           <code
                             className="mt-1 block truncate text-[10px] text-muted-foreground"
                             dir="ltr"
@@ -698,21 +777,25 @@ function TopologyGraph({
       iran_ingress: 900,
       gateway: 660,
       node: 420,
-      master: 260,
-      mit: 260,
-      other: 260,
+      master: 160,
+      mit: 160,
+      other: 160,
     };
-    const positioned = [...grouped.entries()].flatMap(([role, items]) =>
-      items
-        .slice()
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .map((node, i) => ({
-          ...node,
-          x: xByRole[role],
-          y: 120 + i * 125,
-        })),
-    );
-    return [...positioned, ...external.values()];
+    const occupied = new Map<number, number>();
+    const place = (node: GraphNode, x: number) => {
+      const row = occupied.get(x) ?? 0;
+      occupied.set(x, row + 1);
+      return { ...node, x, y: 120 + row * 125 };
+    };
+    return [
+      ...[...grouped.entries()].flatMap(([role, items]) =>
+        items
+          .slice()
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((node) => place(node, xByRole[role])),
+      ),
+      ...Array.from(external.values(), (node) => place(node, xByRole.other)),
+    ];
   }, [availableKeys, hosts, nodes, routes]);
   const byKey = useMemo(
     () => new Map(graphNodes.map((n) => [n.key, n])),
@@ -720,7 +803,7 @@ function TopologyGraph({
   );
   const height = Math.max(310, ...graphNodes.map((n) => n.y + 85));
   const graphRoutes = routes.flatMap((route) => {
-    const source = byKey.get(normalizedKey(route.source_key));
+    const source = byKey.get(normalizedKey(route.source_key ?? ""));
     const normalizedTarget = route.target_key
       ? normalizedKey(route.target_key)
       : null;

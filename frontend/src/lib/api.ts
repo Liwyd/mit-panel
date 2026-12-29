@@ -1122,7 +1122,19 @@ export interface NetworkOverheadTopologyHost {
 export interface NetworkOverheadTopologyRoute {
     id: string
     mode: 'observed' | 'manual'
-    source_key: string
+    source_key: string | null
+    passive?: boolean
+    correlation_state?: string
+    direction_status?: string
+    evidence_strength?: string
+    observation_sides?: Array<{
+        server_id: number
+        interface_name?: string | null
+        established_count?: number | null
+        local_port?: number | null
+        remote_port?: number | null
+        observed_at?: string | null
+    }>
     target_key: string | null
     local_port: number | null
     remote_address: string | null
