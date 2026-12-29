@@ -62,6 +62,9 @@ func main() {
 	}
 
 	a := newAgent(panelURL, token)
+	if err := a.localPanelPort(os.Getenv("MIT_AGENT_LOCAL_PANEL_PORT")); err != nil {
+		log.Fatal(err)
+	}
 	if raw := os.Getenv("INTERVAL_SECONDS"); raw != "" {
 		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
 			a.setInterval(clampSeconds(secs, int(minInterval/time.Second), int(maxInterval/time.Second)))
