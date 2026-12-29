@@ -733,6 +733,14 @@ function TopologyGraph({
     const target = endpointKey ? byKey.get(endpointKey) : undefined;
     return source && target ? [{ route, source, target }] : [];
   });
+  const graphRouteGroups = useMemo(() => {
+    const groups = new Map<string, typeof graphRoutes>();
+    for (const edge of graphRoutes) {
+      const key = `${edge.source.key}->${edge.target.key}`;
+      groups.set(key, [...(groups.get(key) ?? []), edge]);
+    }
+    return [...groups.entries()].map(([key, edges]) => ({ key, edges }));
+  }, [graphRoutes]);
   const connected = new Set(
     graphRoutes.flatMap(({ source, target }) => [source.key, target.key]),
   );
@@ -744,7 +752,7 @@ function TopologyGraph({
         </span>
         <span>
           {fa(hosts.length)} سرور · {fa(nodes.length)} نود · {fa(routes.length)}{" "}
-          مسیر ·{" "}
+          مسیر در {fa(graphRouteGroups.length)} اتصال ·{" "}
           {fa(
             graphNodes.filter(
               (node) => !node.external && !connected.has(node.key),
@@ -800,59 +808,77 @@ function TopologyGraph({
                 />
               </marker>
             </defs>
-            {graphRoutes.map(({ route, source, target }) => {
-              const isSelected = selectedRoute === route.id;
+            {graphRouteGroups.map(({ key, edges }) => {
+              const { source, target } = edges[0];
               const sx = source.x > target.x ? source.x - 96 : source.x + 96;
               const tx = source.x > target.x ? target.x + 96 : target.x - 96;
               const mid = (sx + tx) / 2;
-              const curve = source.y === target.y ? 30 : 0;
-              const label = `${route.local_port ?? "?"} → ${route.remote_port ?? "?"} · ${route.protocol ?? "?"}`;
+              const sameRow = source.y === target.y;
+              const protocols = [
+                ...new Set(edges.map(({ route }) => route.protocol || "?")),
+              ];
+              const label =
+                edges.length > 1
+                  ? `${fa(edges.length)} مسیر موازی · ${protocols.join("، ")}`
+                  : `${edges[0].route.local_port ?? "?"} → ${edges[0].route.remote_port ?? "?"} · ${protocols[0]}`;
               return (
-                <g
-                  key={route.id}
-                  className="pointer-events-auto cursor-pointer"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`برجسته کردن مسیر ${label}`}
-                  onClick={() => onSelectRoute(isSelected ? null : route.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelectRoute(isSelected ? null : route.id);
-                    }
-                  }}
-                >
-                  <path
-                    d={`M ${sx} ${source.y} C ${mid} ${source.y + curve}, ${mid} ${target.y + curve}, ${tx} ${target.y}`}
-                    fill="none"
-                    stroke="currentColor"
-                    className={
-                      isSelected
-                        ? "text-amber-500"
-                        : route.stale
-                          ? "text-amber-500/60"
-                          : "text-primary/60"
-                    }
-                    strokeWidth={isSelected ? 4 : 2}
-                    strokeDasharray={
-                      route.mode === "manual" ? "7 5" : undefined
-                    }
-                    markerEnd={`url(#topology-arrow${isSelected ? "-selected" : ""})`}
-                    vectorEffect="non-scaling-stroke"
-                  />
+                <g key={key}>
+                  {edges.map(({ route }, index) => {
+                    const isSelected = selectedRoute === route.id;
+                    const spread =
+                      edges.length > 1
+                        ? (index - (edges.length - 1) / 2) * 7
+                        : 0;
+                    const curve = (sameRow ? 30 : 0) + spread;
+                    return (
+                      <g
+                        key={route.id}
+                        className="pointer-events-auto cursor-pointer"
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`برجسته کردن مسیر ${route.local_port ?? "?"} به ${route.remote_port ?? "?"}، ${route.protocol ?? "نامشخص"}`}
+                        onClick={() =>
+                          onSelectRoute(isSelected ? null : route.id)
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelectRoute(isSelected ? null : route.id);
+                          }
+                        }}
+                      >
+                        <path
+                          d={`M ${sx} ${source.y} C ${mid} ${source.y + curve}, ${mid} ${target.y + curve}, ${tx} ${target.y}`}
+                          fill="none"
+                          stroke="currentColor"
+                          className={
+                            isSelected
+                              ? "text-amber-500"
+                              : route.stale
+                                ? "text-amber-500/60"
+                                : "text-primary/60"
+                          }
+                          strokeWidth={isSelected ? 4 : 2}
+                          strokeDasharray={
+                            route.mode === "manual" ? "7 5" : undefined
+                          }
+                          markerEnd={`url(#topology-arrow${isSelected ? "-selected" : ""})`}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </g>
+                    );
+                  })}
                   <rect
-                    x={mid - 65}
-                    y={(source.y + target.y) / 2 - 12}
-                    width="130"
+                    x={mid - (edges.length > 1 ? 80 : 65)}
+                    y={(source.y + target.y) / 2 + (sameRow ? 22 : 0) - 12}
+                    width={edges.length > 1 ? 160 : 130}
                     height="24"
                     rx="8"
-                    className={
-                      isSelected ? "fill-amber-500/15" : "fill-background"
-                    }
+                    className="fill-background"
                   />
                   <text
                     x={mid}
-                    y={(source.y + target.y) / 2 + 4}
+                    y={(source.y + target.y) / 2 + (sameRow ? 22 : 0) + 4}
                     textAnchor="middle"
                     className="fill-foreground"
                     fontSize="11"
