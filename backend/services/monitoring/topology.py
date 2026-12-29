@@ -497,6 +497,7 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
             kind = str(endpoint.get("kind") or "").lower()
             evidence = str(endpoint.get("evidence") or "")
             is_backpack = kind == "backpack_client" or "backpack_client" in evidence.lower()
+            is_backpack_l3_dial = kind == "backpack_l3_dial"
             is_dokodemo = "dokodemo" in kind or "dokodemo" in evidence.lower() or kind == "xray_tunnel"
             service = next((s for s in payload.get("services", []) if s.get("key") == endpoint.get("source_key")), None)
             service_state = str((service or {}).get("status") or "").lower()
@@ -506,6 +507,16 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
                 inferred_roles.setdefault(sid, {}).setdefault("gateway", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence})
                 if target_server is not None:
                     inferred_roles.setdefault(target_server, {}).setdefault("iran_ingress", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence})
+            if is_backpack_l3_dial and service_active:
+                inferred_roles.setdefault(sid, {}).setdefault("iran_ingress", []).append({
+                    "evidence": evidence, "endpoint_key": endpoint.get("key"),
+                    "confidence": "low" if stale else service_confidence,
+                })
+                if target_server is not None:
+                    inferred_roles.setdefault(target_server, {}).setdefault("gateway", []).append({
+                        "evidence": evidence, "endpoint_key": endpoint.get("key"),
+                        "confidence": "low" if stale else service_confidence,
+                    })
             if is_dokodemo and service_active:
                 inferred_roles.setdefault(sid, {}).setdefault("gateway", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence})
                 if target_node is not None and target_node.get("matched_server_id") is not None:
@@ -520,6 +531,12 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
                 source_key = (f"server:{target_server}" if target_server is not None else
                               _address_endpoint_key(endpoint.get("remote_address"), endpoint.get("remote_port")))
                 target_key = f"service:{sid}:{service_key}" if service_key else f"server:{sid}"
+            elif is_backpack_l3_dial:
+                # L3 dial runs on Iran ingress; its configured gateway address
+                # is the user-traffic destination. Preserve one edge per port.
+                source_key = f"service:{sid}:{service_key}" if service_key else f"server:{sid}"
+                target_key = (f"server:{target_server}" if target_server is not None else
+                              _address_endpoint_key(endpoint.get("remote_address"), endpoint.get("remote_port")))
             else:
                 source_key = f"service:{sid}:{service_key}" if service_key else f"server:{sid}"
                 target_key = target_node["key"] if target_node else (f"server:{target_server}" if target_server is not None else

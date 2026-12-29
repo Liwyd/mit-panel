@@ -162,6 +162,54 @@ def test_agent_host_address_move_is_recorded_and_routes_remain_explicitly_unreso
         assert route["resolution_status"] == "incomplete_destination"
 
 
+def test_backpack_l3_dial_is_iran_to_unique_gateway_with_each_port_preserved(mon, clock):
+    iran = {"host": {"hostname": "iran-l3", "addresses": ["10.30.0.1"]},
+            "services": [{"key": "systemd:backpack-gre-iran.service", "name": "BackPack GRE",
+                          "kind": "backpack_l3", "status": "running", "evidence": "systemd"}],
+            "endpoints": [
+                {"key": "gre-tcp:8080", "kind": "backpack_l3_dial", "source_key": "systemd:backpack-gre-iran.service",
+                 "remote_address": "10.30.0.2", "remote_port": 8080, "protocol": "gre/tcp", "evidence": "backpack_config"},
+                {"key": "gre-tcp:8081", "kind": "backpack_l3_dial", "source_key": "systemd:backpack-gre-iran.service",
+                 "remote_address": "10.30.0.2", "remote_port": 8081, "protocol": "gre/tcp", "evidence": "backpack_config"},
+            ]}
+    gateway = {"host": {"hostname": "gre-gateway", "addresses": ["10.30.0.2"]}, "services": [], "endpoints": []}
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **iran}, clock())
+        topology.record_agent_topology(conn, 2, {"collected_at": store.iso(clock()), **gateway}, clock())
+        body = topology.view(conn, [], [{"id": 1, "name": "iran"}, {"id": 2, "name": "gateway"}], clock())
+    hosts = {h["server_id"]: h for h in body["hosts"]}
+    assert hosts[1]["roles"] == ["iran_ingress"]
+    assert hosts[2]["roles"] == ["gateway"]
+    routes = [r for r in body["routes"] if r["kind"] == "backpack_l3_dial"]
+    assert [r["remote_port"] for r in routes] == [8080, 8081]
+    assert all(r["source_key"] == "service:1:systemd:backpack-gre-iran.service" for r in routes)
+    assert all(r["target_key"] == "server:2" and r["resolution_status"] == "matched_host" for r in routes)
+    assert all(r["protocol"] == "gre/tcp" and r["service_state"] == "active" for r in routes)
+
+
+def test_backpack_l3_dial_does_not_guess_gateway_on_ambiguous_ip(mon, clock):
+    iran = {"host": {"hostname": "iran-l3", "addresses": ["10.31.0.1"]},
+            "services": [{"key": "systemd:gre.service", "name": "GRE", "kind": "backpack_l3",
+                          "status": "active", "evidence": "systemd"}],
+            "endpoints": [{"key": "gre-tcp:8080", "kind": "backpack_l3_dial", "source_key": "systemd:gre.service",
+                           "remote_address": "10.31.0.2", "remote_port": 8080, "protocol": "gre/tcp",
+                           "evidence": "backpack_config"}]}
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **iran}, clock())
+        for sid in (2, 3):
+            topology.record_agent_topology(conn, sid, {"collected_at": store.iso(clock()),
+                "host": {"hostname": f"candidate-{sid}", "addresses": ["10.31.0.2"]},
+                "services": [], "endpoints": []}, clock())
+        body = topology.view(conn, [], [{"id": sid, "name": f"host-{sid}"} for sid in (1, 2, 3)], clock())
+    hosts = {h["server_id"]: h for h in body["hosts"]}
+    route = next(r for r in body["routes"] if r["kind"] == "backpack_l3_dial")
+    assert hosts[1]["roles"] == ["iran_ingress"]
+    assert hosts[2]["roles"] == hosts[3]["roles"] == []
+    assert route["source_key"] == "service:1:systemd:gre.service"
+    assert route["target_key"] == "address:10.31.0.2:8080"
+    assert route["resolution_status"] == "ambiguous_host"
+
+
 def test_agent_beat_persists_topology_and_superadmin_api_exposes_manual_controls(mon, api, server, marzban_panel, clock):
     import json
 
