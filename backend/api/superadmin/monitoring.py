@@ -10,7 +10,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
@@ -18,7 +18,7 @@ from backend.auth.auth import get_current_superadmin
 from backend.db import crud
 from backend.db.engin import get_db
 from backend.services.monitoring import admin as mon_admin
-from backend.services.monitoring import alerts, commands, insights, renewals, store, views, overhead
+from backend.services.monitoring import alerts, commands, insights, renewals, store, views, overhead, topology
 from backend.utils.logger import logger
 
 router = APIRouter(
@@ -85,6 +85,86 @@ class NetworkOverheadSnapshotIn(BaseModel):
             raise ValueError("Parsabr snapshots need quota_gb or package_gb")
         if self.source == "backpack" and self.counter_gb is None:
             raise ValueError("BackPack snapshots need counter_gb")
+        return self
+
+
+class TopologyOverrideIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    panel_id: int = Field(ge=1)
+    node_id: int = Field(ge=1)
+    name: str | None = Field(default=None, max_length=128)
+    address: str | None = Field(default=None, max_length=253)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    api_port: int | None = Field(default=None, ge=1, le=65535)
+    protocol: str | None = Field(default=None, max_length=64)
+    roles: list[Literal["iran_ingress", "gateway", "node", "master", "mit", "other"]] | None = Field(default=None, max_length=8)
+    route_ids: list[str] | None = Field(default=None, max_length=16)
+    reason: str | None = Field(default=None, max_length=200)
+
+    @field_validator("address")
+    @classmethod
+    def safe_address(cls, value):
+        if value is not None and (not topology.ADDRESS_RE.fullmatch(value) or "://" in value):
+            raise ValueError("address must be a host or IP, without a URL or credentials")
+        return value
+
+    @field_validator("protocol")
+    @classmethod
+    def safe_protocol(cls, value):
+        if value is not None and not topology.PROTOCOL_RE.fullmatch(value):
+            raise ValueError("protocol contains invalid characters")
+        return value
+
+    @field_validator("route_ids")
+    @classmethod
+    def clean_route_ids(cls, values):
+        if values is None:
+            return None
+        return list(dict.fromkeys(v.strip() for v in values if v.strip()))
+
+
+class TopologyHostOverrideIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    server_id: int = Field(ge=1)
+    name: str | None = Field(default=None, max_length=128)
+    addresses: list[str] | None = Field(default=None, max_length=16)
+    roles: list[Literal["iran_ingress", "gateway", "node", "master", "mit", "other"]] | None = Field(default=None, max_length=8)
+    route_ids: list[str] | None = Field(default=None, max_length=16)
+    reason: str | None = Field(default=None, max_length=200)
+
+    @field_validator("addresses")
+    @classmethod
+    def safe_addresses(cls, values):
+        if values is not None and any(not topology.ADDRESS_RE.fullmatch(value) or "://" in value for value in values):
+            raise ValueError("addresses must be host names or IPs, without URLs or credentials")
+        return list(dict.fromkeys(values)) if values is not None else None
+
+    @field_validator("route_ids")
+    @classmethod
+    def clean_host_route_ids(cls, values):
+        if values is None:
+            return None
+        return list(dict.fromkeys(v.strip() for v in values if v.strip()))
+
+
+class TopologyRouteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_key: str = Field(min_length=1, max_length=256)
+    target_key: str | None = Field(default=None, max_length=256)
+    local_port: int | None = Field(default=None, ge=1, le=65535)
+    remote_address: str | None = Field(default=None, max_length=253)
+    remote_port: int | None = Field(default=None, ge=1, le=65535)
+    protocol: str | None = Field(default=None, max_length=64)
+    reason: str | None = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def route_target(self):
+        if self.target_key is None and (self.remote_address is None or self.remote_port is None):
+            raise ValueError("route requires a target_key or remote_address and remote_port")
+        if self.remote_address is not None and (not topology.ADDRESS_RE.fullmatch(self.remote_address) or "://" in self.remote_address):
+            raise ValueError("remote_address must be a host or IP, without a URL or credentials")
+        if self.protocol is not None and not topology.PROTOCOL_RE.fullmatch(self.protocol):
+            raise ValueError("protocol contains invalid characters")
         return self
 
 
@@ -266,6 +346,93 @@ def post_network_overhead_snapshot(data: NetworkOverheadSnapshotIn, db: Session 
     with store.connect() as conn:
         overhead.add_snapshot(conn, data.model_dump(), store.now())
     return {"ok": True}
+
+
+@router.get("/network-overhead/topology", description="Evidence-backed Marzban and agent topology")
+def get_network_topology(db: Session = Depends(get_db)):
+    panels = [{"id": p.id, "name": p.name} for p in crud.get_all_panels(db) if p.panel_type == "marzban"]
+    servers = [{"id": s.id, "name": s.name} for s in crud.get_all_servers(db)]
+    with store.connect() as conn:
+        return topology.view(conn, panels, servers, store.now())
+
+
+@router.post("/network-overhead/topology/overrides", description="Save a manual node metadata/role override")
+def put_network_topology_override(data: TopologyOverrideIn, db: Session = Depends(get_db)):
+    panel = crud.get_panel_by_id(db, data.panel_id)
+    if panel is None:
+        raise HTTPException(status_code=404, detail="Panel not found")
+    if panel.panel_type != "marzban":
+        raise HTTPException(status_code=400, detail="Topology overrides require a Marzban panel")
+    payload = data.model_dump(exclude_unset=True)
+    reason = payload.pop("reason", None)
+    panel_id, node_id = payload.pop("panel_id"), payload.pop("node_id")
+    with store.connect() as conn:
+        try:
+            return topology.set_override(conn, panel_id, node_id, payload, reason, store.now())
+        except topology.TopologyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.delete("/network-overhead/topology/overrides/{panel_id}/{node_id}")
+def delete_network_topology_override(panel_id: int, node_id: int, db: Session = Depends(get_db)):
+    panel = crud.get_panel_by_id(db, panel_id)
+    if panel is None:
+        raise HTTPException(status_code=404, detail="Panel not found")
+    with store.connect() as conn:
+        try:
+            return {"cleared": topology.clear_override(conn, panel_id, node_id, store.now())}
+        except topology.TopologyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.post("/network-overhead/topology/host-overrides", description="Save explicit host identity and role overrides")
+def put_network_topology_host_override(data: TopologyHostOverrideIn, db: Session = Depends(get_db)):
+    if crud.get_server_by_id(db, data.server_id) is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    payload = data.model_dump(exclude_unset=True)
+    reason = payload.pop("reason", None)
+    server_id = payload.pop("server_id")
+    with store.connect() as conn:
+        return topology.set_host_override(conn, server_id, payload, reason, store.now())
+
+
+@router.delete("/network-overhead/topology/host-overrides/{server_id}")
+def delete_network_topology_host_override(server_id: int, db: Session = Depends(get_db)):
+    if crud.get_server_by_id(db, server_id) is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    with store.connect() as conn:
+        return {"cleared": topology.clear_host_override(conn, server_id, store.now())}
+
+
+@router.post("/network-overhead/topology/routes", description="Record a manually asserted directed route")
+def post_network_topology_route(data: TopologyRouteIn):
+    with store.connect() as conn:
+        return topology.add_manual_route(conn, data.model_dump(), store.now())
+
+
+@router.put("/network-overhead/topology/routes/{route_id}", description="Edit a manually asserted directed route")
+def put_network_topology_route(route_id: str, data: TopologyRouteIn):
+    with store.connect() as conn:
+        try:
+            return topology.update_manual_route(conn, route_id, data.model_dump(), store.now())
+        except topology.TopologyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.delete("/network-overhead/topology/routes/{route_id}")
+def delete_network_topology_route(route_id: str):
+    with store.connect() as conn:
+        return {"deleted": topology.delete_manual_route(conn, route_id, store.now())}
+
+
+@router.post("/network-overhead/topology/changes/{change_id}/ack")
+def acknowledge_network_topology_change(change_id: int = Path(ge=1)):
+    with store.connect() as conn:
+        changed = topology.acknowledge_change(conn, change_id, store.now())
+        conn.commit()
+        if not changed and conn.execute("SELECT 1 FROM mon_topology_changes WHERE id=?", (change_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="Topology change not found")
+        return {"acknowledged": True}
 
 
 @router.get("/processes/{server_id}", description="Top processes aggregated over a range")

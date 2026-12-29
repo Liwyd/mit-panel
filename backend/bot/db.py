@@ -281,6 +281,63 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS ix_mon_overhead_node_hourly_ts
             ON mon_overhead_node_hourly(ts);
 
+        CREATE TABLE IF NOT EXISTS mon_topology_nodes (
+            panel_id INTEGER NOT NULL,
+            node_id INTEGER NOT NULL,
+            name TEXT,
+            address TEXT,
+            port INTEGER,
+            api_port INTEGER,
+            protocol TEXT,
+            usage_coefficient REAL,
+            status TEXT,
+            xray_version TEXT,
+            discovery_json TEXT NOT NULL DEFAULT '{{}}',
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            removed_at TEXT,
+            manual_override_json TEXT,
+            manual_override_reason TEXT,
+            manual_override_updated_at TEXT,
+            PRIMARY KEY(panel_id, node_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS ix_mon_topology_nodes_seen ON mon_topology_nodes(last_seen_at);
+
+        CREATE TABLE IF NOT EXISTS mon_topology_agents (
+            server_id INTEGER PRIMARY KEY,
+            topology_json TEXT NOT NULL,
+            discovered_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            manual_override_json TEXT,
+            manual_override_reason TEXT,
+            manual_override_updated_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS mon_topology_routes (
+            route_id TEXT PRIMARY KEY,
+            source_key TEXT NOT NULL,
+            target_key TEXT,
+            local_port INTEGER,
+            remote_address TEXT,
+            remote_port INTEGER,
+            protocol TEXT,
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mon_topology_changes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_type TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            old_json TEXT,
+            new_json TEXT,
+            detected_at TEXT NOT NULL,
+            acknowledged_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS ix_mon_topology_changes_detected ON mon_topology_changes(detected_at);
+
         CREATE TABLE IF NOT EXISTS mon_silences (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             server_id INTEGER,
@@ -312,6 +369,9 @@ def _init_monitoring_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "mon_overhead_node_hourly", "user_tx_bytes", "INTEGER")
     _ensure_column(conn, "mon_overhead_node_hourly", "user_used_bytes", "INTEGER")
     _ensure_column(conn, "mon_overhead_node_hourly", "mapped_coefficients_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "mon_topology_agents", "manual_override_json", "TEXT")
+    _ensure_column(conn, "mon_topology_agents", "manual_override_reason", "TEXT")
+    _ensure_column(conn, "mon_topology_agents", "manual_override_updated_at", "TEXT")
 
 
 def _init_reseller_schema(conn: sqlite3.Connection) -> None:

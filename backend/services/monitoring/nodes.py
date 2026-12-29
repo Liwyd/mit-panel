@@ -20,7 +20,7 @@ import sqlite3
 from datetime import datetime
 
 from backend.db import crud, engin
-from backend.services.monitoring import alerts, store
+from backend.services.monitoring import alerts, store, topology
 from backend.utils.logger import logger
 
 POLL_EVERY_S = 60
@@ -82,6 +82,8 @@ def record_nodes(conn: sqlite3.Connection, panel_id: int, panel_name: str, nodes
         )
         _judge(conn, p, panel_id, panel_name, node_id, label, status, node.get("message"),
                store.parse_iso(changed_at), server_id, names, at)
+
+    topology.record_marzban_nodes(conn, panel_id, nodes, at)
 
     # nodes that no longer exist on the panel
     for row in conn.execute("SELECT node_id, server_id FROM mon_nodes WHERE panel_id = ?", (panel_id,)).fetchall():

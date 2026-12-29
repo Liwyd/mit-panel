@@ -9,9 +9,10 @@ and nothing the models don't name is ever stored.
 from __future__ import annotations
 
 import math
+from datetime import datetime
 from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 MAX_INT = 2**63 - 1
 
@@ -262,6 +263,71 @@ class AgentInfo(_M):
     capabilities: list[str] = Field(default_factory=list, max_length=32)
 
 
+class TopologyHost(_M):
+    hostname: Optional[str] = Field(default=None, max_length=128)
+    addresses: list[str] = Field(default_factory=list, max_length=16)
+
+    @field_validator("addresses")
+    @classmethod
+    def safe_addresses(cls, values):
+        if any(not value or len(value) > 253 or any(c in value for c in " /@?#") for value in values):
+            raise ValueError("topology host addresses must be host names or IPs")
+        return list(dict.fromkeys(values))
+
+
+class TopologyService(_M):
+    key: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=128)
+    kind: str = Field(min_length=1, max_length=64)
+    status: Optional[str] = Field(default=None, max_length=64)
+    listen_address: Optional[str] = Field(default=None, max_length=253)
+    listen_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    protocol: Optional[str] = Field(default=None, max_length=64)
+    evidence: str = Field(min_length=1, max_length=64)
+
+    @field_validator("listen_address")
+    @classmethod
+    def safe_listener(cls, value):
+        if value is not None and (not value or any(c in value for c in " /@?#") or "://" in value):
+            raise ValueError("listen_address must be a host or IP, without a URL or credentials")
+        return value
+
+
+class TopologyEndpoint(_M):
+    key: str = Field(min_length=1, max_length=128)
+    kind: str = Field(min_length=1, max_length=64)
+    source_key: Optional[str] = Field(default=None, max_length=128)
+    local_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    remote_address: Optional[str] = Field(default=None, max_length=253)
+    remote_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    protocol: Optional[str] = Field(default=None, max_length=64)
+    evidence: str = Field(min_length=1, max_length=64)
+
+    @field_validator("remote_address")
+    @classmethod
+    def safe_remote(cls, value):
+        if value is not None and (not value or any(c in value for c in " /@?#") or "://" in value):
+            raise ValueError("remote_address must be a host or IP, without a URL or credentials")
+        return value
+
+
+class Topology(_M):
+    collected_at: Optional[str] = Field(default=None, max_length=40)
+    host: Optional[TopologyHost] = None
+    services: list[TopologyService] = Field(default_factory=list, max_length=64)
+    endpoints: list[TopologyEndpoint] = Field(default_factory=list, max_length=128)
+
+    @field_validator("collected_at")
+    @classmethod
+    def valid_collected_at(cls, value):
+        if value is not None:
+            try:
+                datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+            except ValueError as exc:
+                raise ValueError("collected_at must be an ISO timestamp") from exc
+        return value
+
+
 class Beat(_M):
     """A v2 heartbeat."""
 
@@ -275,5 +341,6 @@ class Beat(_M):
     services: Optional[list[Service]] = Field(default=None, max_length=100)
     checks: Optional[list[Check]] = Field(default=None, max_length=100)
     static: Optional[Static] = None
+    topology: Optional[Topology] = None
     certs: Optional[list[Cert]] = Field(default=None, max_length=100)
     results: Optional[list[Result]] = Field(default=None, max_length=50)

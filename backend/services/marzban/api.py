@@ -743,6 +743,15 @@ class APIService:
                     "name": node.get("name"),
                     "status": status if status in known else "unknown",
                     "message": node.get("message"),
+                    # Preserve only public topology metadata. Never return or
+                    # persist node certificates, auth tokens, or credentials.
+                    "address": node.get("address"),
+                    "port": node.get("port"),
+                    "api_port": node.get("api_port"),
+                    "usage_coefficient": node.get("usage_coefficient"),
+                    "xray_version": node.get("xray_version"),
+                    # NodeResponse has no protocol field; do not infer one.
+                    "protocol": node.get("protocol"),
                 }
             )
         return out

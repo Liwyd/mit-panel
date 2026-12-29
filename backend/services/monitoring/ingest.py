@@ -28,7 +28,7 @@ from pydantic import ValidationError
 
 from backend.db import crud, engin
 from backend.schema._input import ServerHeartbeatInput
-from backend.services.monitoring import alerts, commands, store
+from backend.services.monitoring import alerts, commands, store, topology
 from backend.services.monitoring.models import Beat
 from backend.utils.logger import logger
 
@@ -250,6 +250,8 @@ def _ingest_v2(server_id: int, server_name: str, beat: Beat) -> dict:
             _store_processes(conn, server_id, ts, beat.top)
         if beat.certs is not None:
             _sync_certs(conn, server_id, beat.certs, at)
+        if beat.topology is not None:
+            topology.record_agent_topology(conn, server_id, beat.topology, at)
         if beat.results:
             commands.record_results(conn, server_id, beat.results, at)
 
