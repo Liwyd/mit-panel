@@ -19,7 +19,7 @@ remote_addr = "203.0.113.88:9999"
 	if !ok {
 		t.Fatal("expected the client remote_addr to be recognized")
 	}
-	if got.Kind != "backpack" || got.Evidence != "backpack_config" || got.SourceKey != "config:backpack" ||
+	if got.Kind != "backpack_client" || got.Evidence != "backpack_config" || got.SourceKey != "config:backpack" ||
 		got.RemoteAddress != "89.44.242.30" || got.RemotePort == nil || *got.RemotePort != 8080 || got.Protocol != "unknown" {
 		t.Fatalf("unexpected endpoint: %+v", got)
 	}
@@ -29,6 +29,18 @@ remote_addr = "203.0.113.88:9999"
 	}
 	if strings.Contains(string(encoded), "must-not-be-emitted") || strings.Contains(string(encoded), "203.0.113.88") {
 		t.Fatalf("TOML secrets or server-only data leaked: %s", encoded)
+	}
+}
+
+func TestBackpackClientAndServerKindsAreExplicit(t *testing.T) {
+	input := []byte("[client]\nremote_addr = \"89.44.242.30:8080\"\n")
+	client, ok := parseBackpackConfig(input, "client-8080.toml")
+	if !ok || client.Kind != "backpack_client" {
+		t.Fatalf("client config kind = %q, ok=%t", client.Kind, ok)
+	}
+	server, ok := parseBackpackConfig(input, "server-8080.toml")
+	if !ok || server.Kind != "backpack_server" {
+		t.Fatalf("server config kind = %q, ok=%t", server.Kind, ok)
 	}
 }
 
@@ -152,5 +164,40 @@ func TestTopologyContainerEvidenceIsCanonicalAndCached(t *testing.T) {
 		if strings.Contains(string(encoded), private) {
 			t.Fatalf("private container metadata %q leaked: %s", private, encoded)
 		}
+	}
+}
+
+func TestClassifyMarzbanContainersSeparatesNodeAndDatabase(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+	}{
+		{name: "/marzban-node", want: "marzban_node"},
+		{name: "gozargah/marzban-node:latest", want: "marzban_node"},
+		{name: "/marzban", want: "marzban"},
+		{name: "marzban-db", want: ""},
+		{name: "marzban-postgres", want: ""},
+		{name: "postgres:16", want: ""},
+	}
+	for _, tc := range cases {
+		got, ok := classifyMarzbanContainer(tc.name)
+		if tc.want == "" {
+			if ok {
+				t.Errorf("%q classified as %+v, want ignored", tc.name, got)
+			}
+			continue
+		}
+		if !ok || got.kind != tc.want {
+			t.Errorf("%q classified as %+v, ok=%t; want kind %q", tc.name, got, ok, tc.want)
+		}
+	}
+
+	topology := &topologyInfo{Services: []topologyService{}}
+	appendTopologyContainerServices(topology, []topologyContainerHint{
+		{name: "marzban-node", state: "running"},
+		{name: "marzban-db", image: "postgres:16", state: "running"},
+	})
+	if len(topology.Services) != 1 || topology.Services[0].Kind != "marzban_node" {
+		t.Fatalf("node/database service classification = %+v, want only marzban_node", topology.Services)
 	}
 }

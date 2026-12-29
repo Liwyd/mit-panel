@@ -267,7 +267,6 @@ func appendTopologyContainerServices(t *topologyInfo, containers []topologyConta
 	known := []knownService{
 		{kind: "backpack", name: "BackPack", needles: []string{"backpack"}},
 		{kind: "xray", name: "Xray", needles: []string{"xray", "x-ui", "3x-ui"}},
-		{kind: "marzban", name: "Marzban", needles: []string{"marzban"}},
 		{kind: "mit_panel", name: "MIT Panel", needles: []string{"mit-panel"}},
 		{kind: "sing-box", name: "sing-box", needles: []string{"sing-box", "singbox"}},
 	}
@@ -277,6 +276,12 @@ func appendTopologyContainerServices(t *topologyInfo, containers []topologyConta
 	}
 	for _, c := range containers {
 		probe := strings.ToLower(c.name + " " + c.image)
+		if candidate, ok := classifyMarzbanContainer(probe); ok && !seen[candidate.kind] {
+			status := containerTopologyStatus(c.state)
+			t.Services = append(t.Services, topologyService{Key: "container:" + candidate.kind, Name: candidate.name,
+				Kind: candidate.kind, Status: status, Evidence: "container"})
+			seen[candidate.kind] = true
+		}
 		for _, candidate := range known {
 			if seen[candidate.kind] {
 				continue
@@ -291,12 +296,7 @@ func appendTopologyContainerServices(t *topologyInfo, containers []topologyConta
 			if !matched {
 				continue
 			}
-			status := "unknown"
-			if strings.EqualFold(c.state, "running") {
-				status = "running"
-			} else if c.state != "" {
-				status = "stopped"
-			}
+			status := containerTopologyStatus(c.state)
 			t.Services = append(t.Services, topologyService{Key: "container:" + candidate.kind, Name: candidate.name,
 				Kind: candidate.kind, Status: status, Evidence: "container"})
 			seen[candidate.kind] = true
@@ -306,6 +306,59 @@ func appendTopologyContainerServices(t *topologyInfo, containers []topologyConta
 			return
 		}
 	}
+}
+
+func classifyMarzbanContainer(probe string) (topologyContainerService, bool) {
+	tokens := topologyTokens(probe)
+	marzban := false
+	node := false
+	database := false
+	for i, token := range tokens {
+		if token != "marzban" {
+			continue
+		}
+		marzban = true
+		if i+1 < len(tokens) && tokens[i+1] == "node" {
+			node = true
+		}
+		if i > 0 && tokens[i-1] == "node" {
+			node = true
+		}
+	}
+	if node {
+		return topologyContainerService{kind: "marzban_node", name: "Marzban Node"}, true
+	}
+	for _, token := range tokens {
+		switch token {
+		case "db", "database", "postgres", "postgresql", "mariadb", "mysql", "mongo", "mongodb", "redis":
+			database = true
+		}
+	}
+	if marzban && !database {
+		return topologyContainerService{kind: "marzban", name: "Marzban"}, true
+	}
+	return topologyContainerService{}, false
+}
+
+type topologyContainerService struct {
+	kind string
+	name string
+}
+
+func topologyTokens(value string) []string {
+	return strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+}
+
+func containerTopologyStatus(state string) string {
+	if strings.EqualFold(state, "running") {
+		return "running"
+	}
+	if state != "" {
+		return "stopped"
+	}
+	return "unknown"
 }
 
 func readTopologyFile(path string, limit int) ([]byte, error) {
@@ -424,7 +477,14 @@ func backpackEndpoint(addr, source string) (topologyEndpoint, bool) {
 	if port != nil {
 		key += ":" + strconv.Itoa(*port)
 	}
-	return topologyEndpoint{Key: boundedTopologyString(key, 128), Kind: "backpack", SourceKey: "config:backpack", RemoteAddress: host, RemotePort: port, Protocol: protocol, Evidence: "backpack_config"}, true
+	kind := "backpack"
+	base := strings.ToLower(filepath.Base(source))
+	if strings.HasPrefix(base, "client-") && strings.EqualFold(filepath.Ext(base), ".toml") {
+		kind = "backpack_client"
+	} else if strings.HasPrefix(base, "server-") && strings.EqualFold(filepath.Ext(base), ".toml") {
+		kind = "backpack_server"
+	}
+	return topologyEndpoint{Key: boundedTopologyString(key, 128), Kind: kind, SourceKey: "config:backpack", RemoteAddress: host, RemotePort: port, Protocol: protocol, Evidence: "backpack_config"}, true
 }
 
 // parseBackpackClientTOML reads only [client].remote_addr. Other keys and
