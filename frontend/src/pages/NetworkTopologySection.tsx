@@ -63,6 +63,16 @@ function textOf(value: unknown): string {
     ? String(value)
     : "";
 }
+function evidenceText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value))
+    return value.map(evidenceText).filter(Boolean).join("، ");
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return textOf(record.evidence ?? record.service_key ?? record.endpoint_key);
+  }
+  return "";
+}
 function quality(value: unknown): string {
   if (typeof value === "number") return `${fa(value)}٪`;
   if (value === "high") return "زیاد";
@@ -71,6 +81,45 @@ function quality(value: unknown): string {
   if (value === "measured") return "اندازه‌گیری‌شده";
   if (value === "missing") return "ناموجود";
   return "نامشخص";
+}
+function matchStatus(value: string | null | undefined): string {
+  const labels: Record<string, string> = {
+    matched: "تطبیق یکتا و تازه",
+    unmatched: "بدون تطبیق قطعی",
+    ambiguous: "چند میزبان محتمل",
+    inactive: "نود غیرفعال",
+    stale: "اطلاعات تطبیق قدیمی",
+  };
+  return value ? (labels[value] ?? value) : "وضعیت تطبیق نامعلوم";
+}
+function routeKind(value: string | null | undefined): string {
+  const labels: Record<string, string> = {
+    backpack_client: "کلاینت BackPack",
+    dokodemo: "تونل dokodemo",
+    xray_tunnel: "تونل Xray",
+  };
+  return value ? (labels[value] ?? value) : "نامشخص";
+}
+function serviceState(value: string | null | undefined): string {
+  const labels: Record<string, string> = {
+    active: "فعال",
+    configured: "پیکربندی‌شده",
+    inactive: "غیرفعال",
+    unknown: "نامشخص",
+  };
+  return value ? (labels[value] ?? value) : "نامشخص";
+}
+function resolutionStatus(value: string | null | undefined): string {
+  const labels: Record<string, string> = {
+    matched_node: "نود یکتا پیدا شد",
+    matched_host: "میزبان یکتا پیدا شد",
+    ambiguous_node: "چند نود هم‌آدرس",
+    ambiguous_host: "چند میزبان هم‌آدرس",
+    missing_destination: "نشانی مقصد موجود نیست",
+    incomplete_destination: "پورت مقصد موجود نیست",
+    unresolved_destination: "مقصد تطبیق نشد",
+  };
+  return value ? (labels[value] ?? value) : "نامشخص";
 }
 function normalizedKey(key: string): string {
   const service = /^service:(\d+):/.exec(key);
@@ -132,6 +181,12 @@ export function NetworkTopologySection() {
     typeof data?.stale_after_hours === "number"
       ? data.stale_after_hours
       : (data?.stale_after_hours.marzban ?? 24);
+  const staleHostCount = hosts.filter((host) => host.stale).length;
+  const staleNodeCount = nodes.filter((node) => node.stale).length;
+  const overrideConflictCount =
+    hosts.filter((host) => host.override_stale).length +
+    nodes.filter((node) => node.override_stale).length;
+  const missingAgentCount = hosts.filter((host) => !host.agent_present).length;
   const nodeByKey = useMemo(
     () =>
       new Map<
@@ -281,6 +336,17 @@ export function NetworkTopologySection() {
             <span>·</span>
             <span>{fa(data.sources?.length ?? 0)} منبع</span>
           </div>
+          {(staleHostCount > 0 ||
+            staleNodeCount > 0 ||
+            overrideConflictCount > 0 ||
+            missingAgentCount > 0) && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 pf-caption text-amber-800">
+              وضعیت داده: {fa(staleHostCount)} میزبان و {fa(staleNodeCount)} نود
+              قدیمی · {fa(overrideConflictCount)} اختلاف override با کشف ·{" "}
+              {fa(missingAgentCount)} میزبان بدون عامل. این موارد در نقشه با
+              برچسب مشخص شده‌اند.
+            </div>
+          )}
           <TopologyGraph
             hosts={hosts}
             nodes={nodes}
@@ -374,7 +440,11 @@ export function NetworkTopologySection() {
                       </div>
                     </div>
                     <div className="mt-3 flex flex-wrap justify-between gap-2 pf-caption text-muted-foreground">
-                      <span>پروتکل: {route.protocol || "نامشخص"}</span>
+                      <span>
+                        انتقال: {route.protocol || "نامشخص"} · پورت محلی{" "}
+                        {route.local_port ?? "—"} ← پورت مقصد{" "}
+                        {route.remote_port ?? "—"}
+                      </span>
                       <span>
                         {route.confidence_note ||
                           route.evidence ||
@@ -383,6 +453,18 @@ export function NetworkTopologySection() {
                             : "مشاهده‌ی پنل/عامل")}
                       </span>
                     </div>
+                    {(route.kind ||
+                      route.resolution_status ||
+                      route.resolution_reason) && (
+                      <div className="mt-2 rounded-lg bg-muted/40 p-2 pf-caption text-muted-foreground">
+                        نوع: {routeKind(route.kind)} · سرویس:{" "}
+                        {serviceState(route.service_state)} · حل مقصد:{" "}
+                        {resolutionStatus(route.resolution_status)}
+                        {route.resolution_reason
+                          ? ` · ${route.resolution_reason}`
+                          : ""}
+                      </div>
+                    )}
                     {route.mode === "manual" && (
                       <div className="mt-3 flex justify-end">
                         <Button
@@ -508,6 +590,7 @@ type GraphNode = {
   x: number;
   y: number;
   stale: boolean;
+  statusHint: string;
   external: boolean;
   node?: NetworkOverheadTopologyNode;
   host?: NetworkOverheadTopologyHost;
@@ -553,6 +636,7 @@ function TopologyGraph({
           x: 65,
           y: 120 + external.size * 125,
           stale: route.stale,
+          statusHint: route.stale ? "داده‌ی مسیر قدیمی" : "",
           external: true,
         });
       }
@@ -570,6 +654,13 @@ function TopologyGraph({
           x: 0,
           y: 0,
           stale: host.stale,
+          statusHint: [
+            !host.agent_present ? "عامل داده‌ای نفرستاده" : "",
+            host.stale ? "داده‌ی میزبان قدیمی" : "",
+            host.override_stale ? "مغایرت override با کشف" : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
           external: false,
           host,
         },
@@ -587,6 +678,17 @@ function TopologyGraph({
           x: 0,
           y: 0,
           stale: node.stale || node.override_stale,
+          statusHint: [
+            node.stale ? "داده‌ی نود قدیمی" : "",
+            node.override_stale ? "مغایرت override با کشف" : "",
+            node.match_status && node.match_status !== "matched"
+              ? matchStatus(node.match_status)
+              : node.match_status === "matched"
+                ? `متصل به سرور ${node.matched_server_id ?? "؟"}`
+                : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
           external: false,
           node,
         },
@@ -784,8 +886,8 @@ function TopologyGraph({
                     )?.route.id ?? null,
                   )
                 }
-                className={`absolute z-10 flex h-[82px] w-[190px] flex-col justify-center rounded-xl border bg-card px-3 text-left shadow-sm transition ${involved ? "border-amber-500 ring-2 ring-amber-500/30" : node.stale ? "border-amber-500/50" : live ? "border-primary/40" : "border-border border-dashed opacity-80"}`}
-                style={{ left: node.x - 95, top: node.y - 41 }}
+                className={`absolute z-10 flex h-[100px] w-[190px] flex-col justify-center rounded-xl border bg-card px-3 text-left shadow-sm transition ${involved ? "border-amber-500 ring-2 ring-amber-500/30" : node.stale ? "border-amber-500/50" : live ? "border-primary/40" : "border-border border-dashed opacity-80"}`}
+                style={{ left: node.x - 95, top: node.y - 50 }}
               >
                 <span className="truncate pf-caption font-black text-foreground">
                   {node.name}
@@ -793,6 +895,11 @@ function TopologyGraph({
                 <span className="mt-1 truncate pf-caption text-muted-foreground">
                   {node.subtitle}
                 </span>
+                {node.statusHint && (
+                  <span className="mt-1 truncate pf-caption font-bold text-amber-700">
+                    {node.statusHint}
+                  </span>
+                )}
                 <span className="mt-1 truncate pf-caption text-muted-foreground">
                   {roleText}
                   {node.external
@@ -911,10 +1018,18 @@ function HostEditor({
             <div className="mt-1 text-muted-foreground">
               شواهد نقش:{" "}
               {host.role_evidence
-                .map((item) => `${item.role} (${item.source})`)
+                .map((item) => {
+                  const details = evidenceText(item.details);
+                  return `${item.role} (${item.source}${details ? `: ${details}` : ""})`;
+                })
                 .join("، ")}
             </div>
           )}
+          {host.missing_evidence?.length ? (
+            <div className="mt-1 text-amber-700">
+              داده‌های موجود نیست: {host.missing_evidence.join("، ")}
+            </div>
+          ) : null}
         </div>
         <form onSubmit={(e) => void submit(e)} className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -1067,6 +1182,16 @@ function NodeEditor({
           <span>پورت API: {textOf(valueOf(node, "api_port")) || "—"}</span>
           <span>مشاهده: {age(node.last_seen_at, staleAfter)}</span>
           <span>اطمینان: {quality(node.confidence)}</span>
+          <span>تطبیق سرور: {matchStatus(node.match_status)}</span>
+          {node.matched_server_id != null && (
+            <span>شناسه میزبان منطبق: {node.matched_server_id}</span>
+          )}
+          {node.match_reason && <span>دلیل: {node.match_reason}</span>}
+          {node.match_candidates?.length ? (
+            <span>
+              میزبان‌های محتمل: {node.match_candidates.map(String).join("، ")}
+            </span>
+          ) : null}
         </div>
         <div className="rounded-lg bg-muted/30 p-3 pf-caption">
           <b>مقدار مشاهده‌شده‌ی خودکار</b>
@@ -1078,7 +1203,8 @@ function NodeEditor({
             {textOf(discovered.protocol) || "پروتکل از Marzban ارائه نشده"}
           </div>
           <div className="mt-1 text-muted-foreground">
-            منبع: {node.evidence || "نامشخص"}
+            منبع: {node.evidence || "نامشخص"} ·{" "}
+            {node.confidence_note || "اطمینان/روش کشف ثبت نشده"}
             {node.override_updated_at
               ? ` · تغییر آخر: ${new Date(node.override_updated_at).toLocaleString("fa-IR")}`
               : ""}

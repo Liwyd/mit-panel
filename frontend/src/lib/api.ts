@@ -999,6 +999,9 @@ export interface NetworkOverheadServer {
     raw_user_bytes?: number | null
     overhead_factor?: number | null
     overhead_pct?: number | null
+    mapping_reason?: string | null
+    mapping_source?: string | null
+    matched_hours?: number | null
     weighted_vs_billed_ratio?: number | null
     user_usage_coverage?: NetworkOverheadQuality
     cost_toman: number | null
@@ -1082,6 +1085,10 @@ export interface NetworkOverheadTopologyNode {
     fallback_confidence: NetworkOverheadQuality
     override_reason: string | null
     override_updated_at: string | null
+    matched_server_id?: number | null
+    match_status?: 'matched' | 'unmatched' | 'ambiguous' | 'inactive' | 'stale' | null
+    match_reason?: string | null
+    match_candidates?: unknown[]
     discovered: Record<string, unknown> | null
     effective: Record<string, unknown>
     manual_override: Record<string, unknown> | null
@@ -1109,6 +1116,8 @@ export interface NetworkOverheadTopologyHost {
     manual_override: Record<string, unknown> | null
     effective: Record<string, unknown>
     override_stale: boolean
+    diagnostics?: unknown
+    missing_evidence?: string[]
 }
 export interface NetworkOverheadTopologyRoute {
     id: string
@@ -1126,6 +1135,10 @@ export interface NetworkOverheadTopologyRoute {
     last_seen_at: string | null
     stale: boolean
     manual_override: boolean
+    kind?: string | null
+    service_state?: 'active' | 'configured' | 'inactive' | 'unknown' | string | null
+    resolution_status?: string | null
+    resolution_reason?: string | null
 }
 export interface NetworkOverheadTopologyChange {
     id: number

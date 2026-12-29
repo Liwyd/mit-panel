@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
   Gauge,
@@ -39,6 +40,21 @@ const qualityText = (value: number | string | null | undefined) => {
   if (value === "missing") return "داده موجود نیست";
   return "—";
 };
+const mappingReasonText = (value: string | null | undefined) => {
+  const labels: Record<string, string> = {
+    shared_node: "نود مشترک؛ انتساب یکتا ممکن نیست",
+    incomplete_route: "تعریف مسیر کامل نیست",
+    unstable_route: "مسیر در بازه ناپایدار بوده",
+    missing_data: "داده‌ی لازم موجود نیست",
+    insufficient_samples: "ساعت‌های منطبق کافی نیست",
+    ready: "نگاشت آماده‌ی محاسبه است",
+    invalid_coefficient: "ضریب نگاشت معتبر نیست",
+    missing_agent: "عامل این میزبان داده‌ای نفرستاده",
+  };
+  return value ? (labels[value] ?? value.replace(/_/g, " ")) : "علت ثبت نشده";
+};
+const mappingSourceText = (value: string | null | undefined) =>
+  value === "auto" ? "خودکار" : value === "manual" ? "دستی" : "بدون نگاشت";
 const ratioText = (
   numerator: number | null | undefined,
   denominator: number | null | undefined,
@@ -453,6 +469,12 @@ export default function NetworkOverheadPage() {
                   اعداد وزن‌دار بر اساس ضرایب مسیر ذخیره‌شده‌اند؛ مقدار خام و
                   صورتحسابی جداگانه حفظ می‌شوند.
                 </p>
+                <p className="mt-2 flex gap-2 pf-caption text-muted-foreground">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                  فقط ساعت‌های کامل و منطبق در جمع سربار وارد می‌شوند. مسیر یا
+                  نود مشترک به یک میزبان خاص نسبت داده نمی‌شود؛ «بدون نگاشت»
+                  یعنی علت محاسبه‌نشدن جداگانه نمایش داده خواهد شد.
+                </p>
               </SectionCard>
             </div>
             <NetworkTopologySection />
@@ -490,6 +512,30 @@ export default function NetworkOverheadPage() {
                           <div className="pf-caption text-muted-foreground">
                             {(s.route_ids ?? []).join("، ") || "بدون مسیر"}
                           </div>
+                          {s.roles?.includes("iran_ingress") ? (
+                            <div className="mt-2 rounded-lg bg-muted/40 p-2 pf-caption font-normal">
+                              <span className="font-bold">وضعیت انتساب: </span>
+                              {mappingReasonText(s.mapping_reason)}
+                              <div className="mt-1 text-muted-foreground">
+                                منبع {mappingSourceText(s.mapping_source)} ·
+                                ساعت کامل منطبق{" "}
+                                {s.matched_hours == null
+                                  ? "—"
+                                  : fa(s.matched_hours)}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="mt-2 pf-caption font-normal text-muted-foreground">
+                              محاسبه‌ی سربار برای نقش غیرورودی اعمال نمی‌شود.
+                            </div>
+                          )}
+                          {s.roles?.includes("iran_ingress") &&
+                            s.route_mode === "shared" && (
+                              <div className="mt-1 pf-caption font-normal text-amber-700">
+                                مسیر مشترک؛ ترافیک آن به این سرور به‌تنهایی قابل
+                                انتساب نیست.
+                              </div>
+                            )}
                         </td>
                         <td>
                           {(s.roles ?? [])
