@@ -7,14 +7,12 @@ import {
   type ReactNode,
 } from "react";
 import {
-  ArrowLeft,
   CircleDashed,
   Clock3,
   Network,
   Plus,
   RotateCcw,
   Save,
-  Trash2,
 } from "lucide-react";
 import {
   monitoringAPI,
@@ -28,6 +26,7 @@ import {
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { SectionCard } from "./profit/parts";
+import { NetworkTopologyGraph } from "./NetworkTopologyGraph";
 
 const fa = (value: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(value);
@@ -92,36 +91,12 @@ function matchStatus(value: string | null | undefined): string {
   };
   return value ? (labels[value] ?? value) : "وضعیت تطبیق نامعلوم";
 }
-function routeKind(value: string | null | undefined): string {
-  const labels: Record<string, string> = {
-    backpack_kernel_peer: "اتصال کرنل",
-    backpack_l3_dial: "تانل مستقیم",
-    backpack_awg_dial: "AmneziaWG",
-    backpack_server: "سرور BackPack",
-    backpack_client: "کلاینت BackPack",
-    dokodemo: "تونل dokodemo",
-    xray_tunnel: "تونل Xray",
-  };
-  return value ? (labels[value] ?? value) : "نامشخص";
-}
 function serviceState(value: string | null | undefined): string {
   const labels: Record<string, string> = {
     active: "فعال",
     configured: "پیکربندی‌شده",
     inactive: "غیرفعال",
     unknown: "نامشخص",
-  };
-  return value ? (labels[value] ?? value) : "نامشخص";
-}
-function resolutionStatus(value: string | null | undefined): string {
-  const labels: Record<string, string> = {
-    matched_node: "نود یکتا پیدا شد",
-    matched_host: "میزبان یکتا پیدا شد",
-    ambiguous_node: "چند نود هم‌آدرس",
-    ambiguous_host: "چند میزبان هم‌آدرس",
-    missing_destination: "نشانی مقصد موجود نیست",
-    incomplete_destination: "پورت مقصد موجود نیست",
-    unresolved_destination: "مقصد تطبیق نشد",
   };
   return value ? (labels[value] ?? value) : "نامشخص";
 }
@@ -209,17 +184,6 @@ export function NetworkTopologySection() {
     hosts.filter((host) => host.override_stale).length +
     nodes.filter((node) => node.override_stale).length;
   const missingAgentCount = hosts.filter((host) => !host.agent_present).length;
-  const nodeByKey = useMemo(
-    () =>
-      new Map<
-        string,
-        NetworkOverheadTopologyHost | NetworkOverheadTopologyNode
-      >([
-        ...hosts.map((host) => [normalizedKey(host.key), host] as const),
-        ...nodes.map((node) => [normalizedKey(node.key), node] as const),
-      ]),
-    [hosts, nodes],
-  );
   const saveNode = async (input: NetworkOverheadNodeOverrideInput) => {
     setError("");
     setNotice("");
@@ -369,12 +333,13 @@ export function NetworkTopologySection() {
               برچسب مشخص شده‌اند.
             </div>
           )}
-          <TopologyGraph
+          <NetworkTopologyGraph
             hosts={hosts}
             nodes={nodes}
             routes={paths}
             selectedRoute={selectedRoute}
             onSelectRoute={setSelectedRoute}
+            onDeleteRoute={(route) => void deleteRoute(route)}
           />
           {unconfirmed.length > 0 && (
             <details className="rounded-xl border border-border p-3">
@@ -489,142 +454,6 @@ export function NetworkTopologySection() {
               </div>
             </details>
           )}
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {paths.length ? (
-              paths.map((route) => {
-                const source = nodeByKey.get(
-                  normalizedKey(route.source_key ?? ""),
-                );
-                const target = route.target_key
-                  ? nodeByKey.get(normalizedKey(route.target_key))
-                  : null;
-                const targetLabel =
-                  (target && "node_id" in target
-                    ? nodeName(target)
-                    : target?.name) ??
-                  (route.remote_address
-                    ? `${route.remote_address}:${route.remote_port ?? "—"}`
-                    : "مقصد نامشخص");
-                const targetSub = target
-                  ? `${"panel_name" in target ? target.panel_name : target.hostname || target.addresses[0] || "سرور"} · ${target.key}`
-                  : route.target_key
-                    ? route.target_key
-                    : "مقصد بیرونی";
-                return (
-                  <article
-                    key={route.id}
-                    className={`min-w-0 rounded-xl border bg-card p-3 ${selectedRoute === route.id ? "border-amber-500 ring-2 ring-amber-500/25" : "border-border"}`}
-                  >
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <TopologyState tone={route.stale ? "warn" : "muted"}>
-                        {route.mode === "manual" ? "مسیر دستی" : "مشاهده‌شده"}
-                        {route.stale ? " · قدیمی" : ""}
-                      </TopologyState>
-                      <span className="pf-caption text-muted-foreground">
-                        اطمینان {quality(route.confidence)}
-                      </span>
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        setSelectedRoute(
-                          selectedRoute === route.id ? null : route.id,
-                        )
-                      }
-                      className="mb-2"
-                    >
-                      {selectedRoute === route.id
-                        ? "برداشتن برجستگی"
-                        : "برجسته کردن روی نقشه"}
-                    </Button>
-                    <div className="flex min-w-0 items-center gap-2">
-                      <div className="min-w-0 flex-1 rounded-lg bg-muted/40 p-2">
-                        <b className="block truncate pf-caption">
-                          {(source && "node_id" in source
-                            ? nodeName(source)
-                            : source?.name) ?? route.source_key}
-                        </b>
-                        <span className="block truncate pf-caption text-muted-foreground">
-                          {source
-                            ? "panel_name" in source
-                              ? source.panel_name
-                              : source.hostname || source.addresses[0] || "سرور"
-                            : "مبدأ"}{" "}
-                          · ورودی {route.local_port ?? "—"}
-                        </span>
-                        {route.source_key?.startsWith("service:") && (
-                          <code
-                            className="mt-1 block truncate text-[10px] text-muted-foreground"
-                            dir="ltr"
-                          >
-                            {route.source_key}
-                          </code>
-                        )}
-                      </div>
-                      <ArrowLeft
-                        className="h-4 w-4 shrink-0 text-primary"
-                        aria-label="مسیر جهت‌دار"
-                      />
-                      <div className="min-w-0 flex-1 rounded-lg bg-muted/40 p-2">
-                        <b className="block truncate pf-caption">
-                          {targetLabel}
-                        </b>
-                        <span className="block truncate pf-caption text-muted-foreground">
-                          {targetSub} · خروجی {route.remote_port ?? "—"}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="mt-3 flex flex-wrap justify-between gap-2 pf-caption text-muted-foreground">
-                      <span>
-                        انتقال: {route.protocol || "نامشخص"} · پورت محلی{" "}
-                        {route.local_port ?? "—"} ← پورت مقصد{" "}
-                        {route.remote_port ?? "—"}
-                      </span>
-                      <span>
-                        {route.confidence_note ||
-                          route.evidence ||
-                          (route.mode === "manual"
-                            ? "ثبت دستی"
-                            : "مشاهده‌ی پنل/عامل")}
-                      </span>
-                    </div>
-                    {(route.kind ||
-                      route.resolution_status ||
-                      route.resolution_reason) && (
-                      <div className="mt-2 rounded-lg bg-muted/40 p-2 pf-caption text-muted-foreground">
-                        نوع: {routeKind(route.kind)} · سرویس:{" "}
-                        {serviceState(route.service_state)} · حل مقصد:{" "}
-                        {resolutionStatus(route.resolution_status)}
-                        {route.resolution_reason
-                          ? ` · ${route.resolution_reason}`
-                          : ""}
-                      </div>
-                    )}
-                    {route.mode === "manual" && (
-                      <div className="mt-3 flex justify-end">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => void deleteRoute(route)}
-                          className="gap-1 text-destructive"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          حذف مسیر دستی
-                        </Button>
-                      </div>
-                    )}
-                  </article>
-                );
-              })
-            ) : (
-              <div className="rounded-xl border border-dashed border-border p-8 text-center pf-body text-muted-foreground sm:col-span-2 xl:col-span-3">
-                مسیر مشاهده‌شده‌ای ثبت نشده است؛ مسیر دستی را از بخش پایین اضافه
-                کنید.
-              </div>
-            )}
-          </div>
           <details className="rounded-xl border border-border">
             <summary className="cursor-pointer list-none p-3 pf-body font-bold">
               <span className="inline-flex items-center gap-2">
@@ -716,379 +545,6 @@ export function NetworkTopologySection() {
         </div>
       )}
     </SectionCard>
-  );
-}
-
-type GraphNode = {
-  key: string;
-  name: string;
-  subtitle: string;
-  roles: NetworkOverheadTopologyRole[];
-  x: number;
-  y: number;
-  stale: boolean;
-  statusHint: string;
-  external: boolean;
-  node?: NetworkOverheadTopologyNode;
-  host?: NetworkOverheadTopologyHost;
-};
-
-function TopologyGraph({
-  hosts,
-  nodes,
-  routes,
-  selectedRoute,
-  onSelectRoute,
-}: {
-  hosts: NetworkOverheadTopologyHost[];
-  nodes: NetworkOverheadTopologyNode[];
-  routes: NetworkOverheadTopologyRoute[];
-  selectedRoute: string | null;
-  onSelectRoute: (id: string | null) => void;
-}) {
-  const availableKeys = useMemo(
-    () =>
-      new Set([
-        ...nodes.map((n) => normalizedKey(n.key)),
-        ...hosts.map((h) => normalizedKey(h.key)),
-      ]),
-    [hosts, nodes],
-  );
-  const graphNodes = useMemo(() => {
-    const external = new Map<string, GraphNode>();
-    for (const route of routes) {
-      if (
-        route.target_key &&
-        availableKeys.has(normalizedKey(route.target_key))
-      )
-        continue;
-      if (!route.remote_address) continue;
-      const key = `${route.remote_address}:${route.remote_port ?? "?"}`;
-      if (!external.has(key)) {
-        external.set(key, {
-          key: `external:${key}`,
-          name: key,
-          subtitle: "مقصد بیرونی؛ نود شناخته‌شده نیست",
-          roles: ["other"],
-          x: 65,
-          y: 120 + external.size * 125,
-          stale: route.stale,
-          statusHint: route.stale ? "داده‌ی مسیر قدیمی" : "",
-          external: true,
-        });
-      }
-    }
-    const grouped = new Map<NetworkOverheadTopologyRole, GraphNode[]>();
-    for (const host of hosts) {
-      const role = host.roles?.[0] ?? "other";
-      grouped.set(role, [
-        ...(grouped.get(role) ?? []),
-        {
-          key: normalizedKey(host.key),
-          name: host.name,
-          subtitle: `${host.hostname || host.addresses?.[0] || "بدون نشانی"} · ${host.agent_present ? "عامل حاضر" : "بدون عامل"}`,
-          roles: host.roles ?? [],
-          x: 0,
-          y: 0,
-          stale: host.stale,
-          statusHint: [
-            !host.agent_present ? "عامل داده‌ای نفرستاده" : "",
-            host.stale ? "داده‌ی میزبان قدیمی" : "",
-            host.override_stale ? "مغایرت override با کشف" : "",
-          ]
-            .filter(Boolean)
-            .join(" · "),
-          external: false,
-          host,
-        },
-      ]);
-    }
-    for (const node of nodes) {
-      const role = node.roles?.[0] ?? "other";
-      grouped.set(role, [
-        ...(grouped.get(role) ?? []),
-        {
-          key: normalizedKey(node.key),
-          name: nodeName(node),
-          subtitle: `${node.panel_name} · ${node.key}${textOf(valueOf(node, "status")) ? ` · ${textOf(valueOf(node, "status"))}` : ""}`,
-          roles: node.roles ?? [],
-          x: 0,
-          y: 0,
-          stale: node.stale || node.override_stale,
-          statusHint: [
-            node.stale ? "داده‌ی نود قدیمی" : "",
-            node.override_stale ? "مغایرت override با کشف" : "",
-            node.match_status && node.match_status !== "matched"
-              ? matchStatus(node.match_status)
-              : node.match_status === "matched"
-                ? `متصل به سرور ${node.matched_server_id ?? "؟"}`
-                : "",
-          ]
-            .filter(Boolean)
-            .join(" · "),
-          external: false,
-          node,
-        },
-      ]);
-    }
-    const xByRole: Record<NetworkOverheadTopologyRole, number> = {
-      iran_ingress: 900,
-      gateway: 660,
-      node: 420,
-      master: 160,
-      mit: 160,
-      other: 160,
-    };
-    const occupied = new Map<number, number>();
-    const place = (node: GraphNode, x: number) => {
-      const row = occupied.get(x) ?? 0;
-      occupied.set(x, row + 1);
-      return { ...node, x, y: 120 + row * 125 };
-    };
-    return [
-      ...[...grouped.entries()].flatMap(([role, items]) =>
-        items
-          .slice()
-          .sort((a, b) => a.name.localeCompare(b.name))
-          .map((node) => place(node, xByRole[role])),
-      ),
-      ...Array.from(external.values(), (node) => place(node, xByRole.other)),
-    ];
-  }, [availableKeys, hosts, nodes, routes]);
-  const byKey = useMemo(
-    () => new Map(graphNodes.map((n) => [n.key, n])),
-    [graphNodes],
-  );
-  const height = Math.max(310, ...graphNodes.map((n) => n.y + 85));
-  const graphRoutes = routes.flatMap((route) => {
-    const source = byKey.get(normalizedKey(route.source_key ?? ""));
-    const normalizedTarget = route.target_key
-      ? normalizedKey(route.target_key)
-      : null;
-    const endpointKey =
-      normalizedTarget && byKey.has(normalizedTarget)
-        ? normalizedTarget
-        : route.remote_address
-          ? `external:${route.remote_address}:${route.remote_port ?? "?"}`
-          : route.target_key;
-    const target = endpointKey ? byKey.get(endpointKey) : undefined;
-    return source && target ? [{ route, source, target }] : [];
-  });
-  const graphRouteGroups = useMemo(() => {
-    const groups = new Map<string, typeof graphRoutes>();
-    for (const edge of graphRoutes) {
-      const key = `${edge.source.key}->${edge.target.key}`;
-      groups.set(key, [...(groups.get(key) ?? []), edge]);
-    }
-    return [...groups.entries()].map(([key, edges]) => ({ key, edges }));
-  }, [graphRoutes]);
-  const connected = new Set(
-    graphRoutes.flatMap(({ source, target }) => [source.key, target.key]),
-  );
-  return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 pf-caption text-muted-foreground">
-        <span>
-          نقشه‌ی جهت‌دار؛ مسیرهای دارای مقصد نامشخص به مقصد بیرونی ختم می‌شوند
-        </span>
-        <span>
-          {fa(hosts.length)} سرور · {fa(nodes.length)} نود · {fa(routes.length)}{" "}
-          مسیر در {fa(graphRouteGroups.length)} اتصال ·{" "}
-          {fa(
-            graphNodes.filter(
-              (node) => !node.external && !connected.has(node.key),
-            ).length,
-          )}{" "}
-          نود بدون مسیر
-        </span>
-      </div>
-      <div className="overflow-x-auto rounded-xl border border-border bg-muted/10">
-        <div className="relative min-w-[1000px]" style={{ height }} dir="ltr">
-          <div
-            className="absolute inset-x-0 top-3 grid grid-cols-4 text-center pf-caption font-bold text-muted-foreground"
-            aria-hidden
-          >
-            <span>مبدأ بیرونی / سایر</span>
-            <span>نود</span>
-            <span>گیت‌وی</span>
-            <span>ورودی ایران</span>
-          </div>
-          <svg
-            className="pointer-events-none absolute inset-0 h-full w-full"
-            viewBox={`0 0 1000 ${height}`}
-            preserveAspectRatio="none"
-            aria-label="اتصال‌های جهت‌دار نودها"
-          >
-            <defs>
-              <marker
-                id="topology-arrow"
-                markerWidth="8"
-                markerHeight="8"
-                refX="6"
-                refY="3"
-                orient="auto"
-              >
-                <path
-                  d="M0,0 L0,6 L7,3 z"
-                  fill="currentColor"
-                  className="text-primary"
-                />
-              </marker>
-              <marker
-                id="topology-arrow-selected"
-                markerWidth="8"
-                markerHeight="8"
-                refX="6"
-                refY="3"
-                orient="auto"
-              >
-                <path
-                  d="M0,0 L0,6 L7,3 z"
-                  fill="currentColor"
-                  className="text-amber-500"
-                />
-              </marker>
-            </defs>
-            {graphRouteGroups.map(({ key, edges }) => {
-              const { source, target } = edges[0];
-              const sx = source.x > target.x ? source.x - 96 : source.x + 96;
-              const tx = source.x > target.x ? target.x + 96 : target.x - 96;
-              const mid = (sx + tx) / 2;
-              const sameRow = source.y === target.y;
-              const protocols = [
-                ...new Set(edges.map(({ route }) => route.protocol || "?")),
-              ];
-              const label =
-                edges.length > 1
-                  ? `${fa(edges.length)} مسیر موازی · ${protocols.join("، ")}`
-                  : `${edges[0].route.local_port ?? "?"} → ${edges[0].route.remote_port ?? "?"} · ${protocols[0]}`;
-              return (
-                <g key={key}>
-                  {edges.map(({ route }, index) => {
-                    const isSelected = selectedRoute === route.id;
-                    const spread =
-                      edges.length > 1
-                        ? (index - (edges.length - 1) / 2) * 7
-                        : 0;
-                    const curve = (sameRow ? 30 : 0) + spread;
-                    return (
-                      <g
-                        key={route.id}
-                        className="pointer-events-auto cursor-pointer"
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`برجسته کردن مسیر ${route.local_port ?? "?"} به ${route.remote_port ?? "?"}، ${route.protocol ?? "نامشخص"}`}
-                        onClick={() =>
-                          onSelectRoute(isSelected ? null : route.id)
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            onSelectRoute(isSelected ? null : route.id);
-                          }
-                        }}
-                      >
-                        <path
-                          d={`M ${sx} ${source.y} C ${mid} ${source.y + curve}, ${mid} ${target.y + curve}, ${tx} ${target.y}`}
-                          fill="none"
-                          stroke="currentColor"
-                          className={
-                            isSelected
-                              ? "text-amber-500"
-                              : route.stale
-                                ? "text-amber-500/60"
-                                : "text-primary/60"
-                          }
-                          strokeWidth={isSelected ? 4 : 2}
-                          strokeDasharray={
-                            route.mode === "manual" ? "7 5" : undefined
-                          }
-                          markerEnd={`url(#topology-arrow${isSelected ? "-selected" : ""})`}
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      </g>
-                    );
-                  })}
-                  <rect
-                    x={mid - (edges.length > 1 ? 80 : 65)}
-                    y={(source.y + target.y) / 2 + (sameRow ? 22 : 0) - 12}
-                    width={edges.length > 1 ? 160 : 130}
-                    height="24"
-                    rx="8"
-                    className="fill-background"
-                  />
-                  <text
-                    x={mid}
-                    y={(source.y + target.y) / 2 + (sameRow ? 22 : 0) + 4}
-                    textAnchor="middle"
-                    className="fill-foreground"
-                    fontSize="11"
-                    direction="ltr"
-                  >
-                    {label}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-          {graphNodes.map((node) => {
-            const involved = graphRoutes.some(
-              ({ route, source, target }) =>
-                selectedRoute === route.id &&
-                (source.key === node.key || target.key === node.key),
-            );
-            const live = connected.has(node.key);
-            const roleText =
-              node.roles.map((r) => roleLabel[r]).join("، ") || "نقش نامشخص";
-            return (
-              <button
-                key={node.key}
-                type="button"
-                aria-label={`${node.name}، ${roleText}${live ? "، متصل" : "، بدون مسیر"}`}
-                onClick={() =>
-                  onSelectRoute(
-                    graphRoutes.find(
-                      ({ source, target }) =>
-                        source.key === node.key || target.key === node.key,
-                    )?.route.id ?? null,
-                  )
-                }
-                className={`absolute z-10 flex h-[100px] w-[190px] flex-col justify-center rounded-xl border bg-card px-3 text-left shadow-sm transition ${involved ? "border-amber-500 ring-2 ring-amber-500/30" : node.stale ? "border-amber-500/50" : live ? "border-primary/40" : "border-border border-dashed opacity-80"}`}
-                style={{ left: node.x - 95, top: node.y - 50 }}
-              >
-                <span className="truncate pf-caption font-black text-foreground">
-                  {node.name}
-                </span>
-                <span className="mt-1 truncate pf-caption text-muted-foreground">
-                  {node.subtitle}
-                </span>
-                {node.statusHint && (
-                  <span className="mt-1 truncate pf-caption font-bold text-amber-700">
-                    {node.statusHint}
-                  </span>
-                )}
-                <span className="mt-1 truncate pf-caption text-muted-foreground">
-                  {roleText}
-                  {node.external
-                    ? " · مقصد خارجی"
-                    : !live
-                      ? " · بدون مسیر"
-                      : node.stale
-                        ? " · قدیمی"
-                        : ""}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-      {graphRoutes.length === 0 && (
-        <p className="pf-caption text-muted-foreground">
-          اتصال جهت‌داری برای ترسیم وجود ندارد؛ نودهای بدون مسیر هم در نقشه نشان
-          داده شده‌اند.
-        </p>
-      )}
-    </div>
   );
 }
 

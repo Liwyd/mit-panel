@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
-import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { RefreshCw, ServerCog, Settings2 } from 'lucide-react'
 import { monitoringAPI } from '@/lib/api'
 import { PageLayout } from '@/components/PageLayout'
@@ -30,6 +30,7 @@ const SPARK_LIMIT = 16
 export function MonitoringPage() {
     const { serverId } = useParams()
     const navigate = useNavigate()
+    const location = useLocation()
     const [params, setParams] = useSearchParams()
     const rangeParam = params.get('range')
     const range: MonRange = isRange(rangeParam) ? rangeParam : 'live'
@@ -88,8 +89,8 @@ export function MonitoringPage() {
     const backToList = useCallback(() => {
         const next = new URLSearchParams(params)
         next.delete('tab')
-        navigate({ pathname: '/monitoring', search: next.toString() })
-    }, [navigate, params])
+        navigate({ pathname: '/monitoring', search: next.toString() }, { replace: true, state: location.state })
+    }, [location.state, navigate, params])
 
     const visible = useMemo(() => servers.filter((s) => matchesFilter(s, filter)), [servers, filter])
     const compareIds = useMemo(() => selected.filter((id) => servers.some((s) => s.id === id)), [selected, servers])
@@ -108,7 +109,7 @@ export function MonitoringPage() {
     }, [sparkHistory.data, sparkIds])
 
     if (serverId !== undefined && !Number.isInteger(openId)) return <Navigate to="/monitoring" replace />
-    if (openId === null && params.get('tab') === 'overhead') return <NetworkOverheadPage />
+    if (openId === null && params.get('tab') === 'overhead') return <NetworkOverheadPage onBack={backToList} />
 
     const initial = data === null && !fleet.error
     const failedWhole = fleet.error !== null && data === null

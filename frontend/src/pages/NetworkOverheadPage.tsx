@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  ArrowLeft,
   AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -24,6 +25,8 @@ import { Card } from "@/components/ui/card";
 import { PageLayout } from "@/components/PageLayout";
 import { SectionCard } from "./profit/parts";
 import { NetworkTopologySection } from "./NetworkTopologySection";
+
+type NetworkOverheadPageProps = { onBack: () => void };
 
 const fa = (n: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(n);
@@ -219,7 +222,9 @@ function emptyConfig(id: number): NetworkOverheadServerConfig {
   };
 }
 
-export default function NetworkOverheadPage() {
+export default function NetworkOverheadPage({
+  onBack,
+}: NetworkOverheadPageProps) {
   const [hours, setHours] = useState(24);
   const [data, setData] = useState<NetworkOverheadData | null>(null);
   const [config, setConfig] = useState<NetworkOverheadConfig | null>(null);
@@ -312,12 +317,14 @@ export default function NetworkOverheadPage() {
       >
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <a
-              href="/monitoring"
-              className="mb-2 inline-flex items-center gap-2 rounded-full bg-primary/10 px-3 py-1 pf-caption font-bold text-primary"
+            <button
+              type="button"
+              onClick={onBack}
+              className="mb-2 inline-flex items-center gap-2 rounded-full bg-primary/10 px-3 py-1 pf-caption font-bold text-primary transition hover:bg-primary/15"
             >
+              <ArrowLeft className="h-4 w-4" />
               بازگشت به مانیتورینگ
-            </a>
+            </button>
             <h1 className="text-2xl font-black md:text-3xl">
               تحلیل سربار شبکه
             </h1>
