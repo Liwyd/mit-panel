@@ -252,6 +252,7 @@ def agent_config(conn: sqlite3.Connection, server_id: int) -> dict:
         "interval_s": int(cfg["interval_s"]),
         "top_interval_s": int(cfg["top_interval_s"]),
         "docker_interval_s": int(cfg["docker_interval_s"]),
+        "topology_v3": True,
         "services": stored["services"],
         "checks": stored["checks"],
         "cert_paths": stored["cert_paths"],

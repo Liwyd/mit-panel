@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 
-from backend.services.monitoring import store, topology
+from backend.services.monitoring import attribution, store, topology
 
 
 def test_agent_topology_model_is_bounded_and_rejects_url_credentials(mon):
@@ -208,6 +208,181 @@ def test_backpack_l3_dial_does_not_guess_gateway_on_ambiguous_ip(mon, clock):
     assert route["source_key"] == "service:1:systemd:gre.service"
     assert route["target_key"] == "address:10.31.0.2:8080"
     assert route["resolution_status"] == "ambiguous_host"
+
+
+def test_passive_endpoint_fields_are_bounded_and_timestamps_validated(mon):
+    from backend.services.monitoring.models import Topology
+
+    endpoint = {"key": "socket-1", "kind": "passive_socket", "direction": "egress",
+                "local_port": 40000, "remote_address": "10.40.0.2", "remote_port": 443,
+                "protocol": "tcp", "evidence": "passive_proc_tcp", "observed_at": "2026-12-29T10:00:00Z",
+                "established_count": 2, "conntrack_flows": 1, "tx_bytes": 100, "rx_bytes": 200,
+                "interface_name": "eth0", "interface_rx_bytes": 300, "interface_tx_bytes": 400}
+    body = Topology.model_validate({"endpoints": [endpoint]})
+    assert body.endpoints[0].direction == "egress" and body.endpoints[0].interface_tx_bytes == 400
+    with pytest.raises(ValueError):
+        Topology.model_validate({"endpoints": [{**endpoint, "observed_at": "invalid"}]})
+    with pytest.raises(ValueError):
+        Topology.model_validate({"endpoints": [{**endpoint, "tx_bytes": 2**64}]})
+    with pytest.raises(ValueError):
+        Topology.model_validate({"endpoints": [{**endpoint, "interface_name": "eth0;secret"}]})
+
+
+def test_passive_socket_correlates_to_unique_listener_and_uses_independent_user_roles(mon, clock):
+    iran = {"host": {"hostname": "iran", "addresses": ["10.40.0.1"]},
+            "services": [{"key": "systemd:backpack-gre.service", "name": "BackPack GRE", "kind": "backpack_l3",
+                          "status": "active", "evidence": "systemd"}],
+            "endpoints": [
+                {"key": "gre:8080", "kind": "backpack_l3_dial", "source_key": "systemd:backpack-gre.service",
+                 "remote_address": "10.40.0.2", "remote_port": 8080, "protocol": "gre/tcp", "evidence": "backpack_config"},
+                {"key": "socket:40000", "kind": "passive_socket", "source_key": "systemd:backpack-gre.service",
+                 "direction": "egress", "local_port": 40000, "remote_address": "10.40.0.2", "remote_port": 443,
+                 "protocol": "tcp", "evidence": "passive_proc_tcp", "established_count": 1,
+                 "interface_name": "eth0", "interface_rx_bytes": 100000, "interface_tx_bytes": 200000},
+            ]}
+    gateway = {"host": {"hostname": "gateway", "addresses": ["10.40.0.2"]},
+               "services": [{"key": "systemd:nginx.service", "name": "nginx", "kind": "web", "status": "active", "evidence": "systemd"}],
+               "endpoints": [{"key": "listener:443", "kind": "passive_listener", "source_key": "systemd:nginx.service",
+                              "direction": "ingress", "local_port": 443, "protocol": "tcp",
+                              "evidence": "passive_proc_tcp", "established_count": 1}]}
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **iran}, clock())
+        topology.record_agent_topology(conn, 2, {"collected_at": store.iso(clock()), **gateway}, clock())
+        body = topology.view(conn, [], [{"id": 1, "name": "iran"}, {"id": 2, "name": "gateway"}], clock())
+    passive = [r for r in body["routes"] if r.get("passive")]
+    assert len(passive) == 1
+    route = passive[0]
+    assert route["kind"] == "passive_correlated"
+    assert route["correlation_state"] == "correlated" and route["evidence_strength"] == "destination_listener"
+    assert route["source_key"] == "server:1" and route["target_key"] == "server:2"
+    assert route["confidence"] == "low"
+    assert route["observation_sides"][0]["interface_counters_scope"] == "interface_wide"
+    assert {h["server_id"]: h["roles"] for h in body["hosts"]} == {1: ["iran_ingress"], 2: ["gateway"]}
+
+
+def test_reciprocal_passive_tuple_requires_unique_matches_and_never_owns_overhead(mon, clock):
+    from backend.services.monitoring import attribution
+
+    a = {"host": {"hostname": "iran", "addresses": ["10.41.0.1"]}, "services": [],
+         "endpoints": [{"key": "egress", "kind": "passive_socket", "direction": "egress",
+                        "local_port": 41000, "remote_address": "10.41.0.2", "remote_port": 443,
+                        "protocol": "tcp", "evidence": "passive_conntrack"}]}
+    b = {"host": {"hostname": "gateway", "addresses": ["10.41.0.2"]}, "services": [],
+         "endpoints": [{"key": "ingress", "kind": "passive_socket", "direction": "ingress",
+                        "local_port": 443, "remote_address": "10.41.0.1", "remote_port": 41000,
+                        "protocol": "tcp", "evidence": "passive_conntrack"}]}
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **a}, clock())
+        topology.record_agent_topology(conn, 2, {"collected_at": store.iso(clock()), **b}, clock())
+        topology.set_host_override(conn, 1, {"roles": ["iran_ingress"]}, "reviewed", clock())
+        topology.set_host_override(conn, 2, {"roles": ["gateway"]}, "reviewed", clock())
+        graph = topology.view(conn, [], [{"id": 1, "name": "iran"}, {"id": 2, "name": "gateway"}], clock())
+    route = next(r for r in graph["routes"] if r.get("passive"))
+    assert route["evidence_strength"] == "reciprocal_tuple"
+    assert route["source_key"] == "server:1" and route["target_key"] == "server:2"
+    mapped, info = attribution.resolve(graph, [], ())
+    assert mapped == {}
+    assert all(v["mapping_reason"] != "ready" for v in info.values())
+
+
+def test_passive_counters_do_not_create_change_history_entries(mon, clock):
+    base = {"host": {"hostname": "node", "addresses": ["10.42.0.1"]}, "services": [],
+            "endpoints": [{"key": "socket", "kind": "passive_socket", "direction": "egress",
+                           "local_port": 42000, "remote_address": "10.42.0.2", "remote_port": 443,
+                           "protocol": "tcp", "evidence": "passive_proc_tcp", "tx_bytes": 10}]}
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **base}, clock())
+        first = conn.execute("SELECT COUNT(*) FROM mon_topology_changes").fetchone()[0]
+        clock.advance(minutes=1)
+        updated = {**base, "endpoints": [{**base["endpoints"][0], "tx_bytes": 999}]}
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **updated}, clock())
+        changes = conn.execute("SELECT COUNT(*) FROM mon_topology_changes").fetchone()[0]
+        stored = store.loads(conn.execute("SELECT topology_json FROM mon_topology_agents WHERE server_id=1").fetchone()[0], {})
+        history = store.loads(conn.execute("SELECT new_json FROM mon_topology_changes ORDER BY id LIMIT 1").fetchone()[0], {})
+    assert changes == first
+    assert stored["endpoints"][0]["tx_bytes"] == 999
+    assert history["endpoints"] == []
+
+
+def test_backpack_fallback_alternatives_block_primary_automatic_assignment(mon, clock):
+    iran = {"host": {"hostname": "iran", "addresses": ["10.50.0.1"]},
+            "services": [{"key": "config:backpack", "name": "BackPack", "kind": "backpack", "status": "active", "evidence": "config"}],
+            "endpoints": [
+                {"key": "backpack:backpack_client:a1b2c3:10.50.0.2:443:tcp", "kind": "backpack_client",
+                 "source_key": "config:backpack", "direction": "dial", "remote_address": "10.50.0.2",
+                 "remote_port": 443, "protocol": "tcp", "evidence": "backpack_config:client"},
+                {"key": "backpack:backpack_client:a1b2c3:10.50.0.3:443:udp", "kind": "backpack_client",
+                 "source_key": "config:backpack", "direction": "dial", "remote_address": "10.50.0.3",
+                 "remote_port": 443, "protocol": "udp", "evidence": "backpack_config:client:address_failover:transport_failover"},
+            ]}
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()), **iran}, clock())
+        for sid, ip in ((2, "10.50.0.2"), (3, "10.50.0.3")):
+            topology.record_agent_topology(conn, sid, {"collected_at": store.iso(clock()),
+                "host": {"hostname": f"candidate-{sid}", "addresses": [ip]}, "services": [], "endpoints": []}, clock())
+        graph = topology.view(conn, [], [{"id": sid, "name": f"server-{sid}"} for sid in (1, 2, 3)], clock())
+        mapped, info = attribution.resolve(graph, [], ())
+    client_routes = [r for r in graph["routes"] if r.get("kind") == "backpack_client"]
+    assert len(client_routes) == 2 and all(r["mode"] == "candidate" for r in client_routes)
+    assert all(r["target_key"] is None and r["direction_status"] == "failover_unresolved" for r in client_routes)
+    assert graph["hosts"][0]["roles_discovered"] == []
+    assert mapped == {} and info[1]["mapping_reason"] != "ready"
+
+
+def test_masque_reverses_user_direction_and_kernel_peer_requires_role(mon, clock):
+    masque = {"host": {"hostname": "masque-gw", "addresses": ["10.51.0.1"]},
+              "services": [{"key": "systemd:backpack.service", "name": "BackPack", "kind": "backpack", "status": "active", "evidence": "systemd"}],
+              "endpoints": [{"key": "masque", "kind": "backpack_l3_dial", "source_key": "systemd:backpack.service",
+                             "direction": "dial", "remote_address": "10.51.0.2", "remote_port": 443,
+                             "protocol": "masque", "evidence": "backpack_config:l3:masque"}]}
+    iran = {"host": {"hostname": "masque-iran", "addresses": ["10.51.0.2"]}, "services": [], "endpoints": []}
+    peer = {"host": {"hostname": "kernel-iran", "addresses": ["10.52.0.1"]},
+            "services": [{"key": "systemd:backpack.service", "name": "BackPack", "kind": "backpack", "status": "active", "evidence": "systemd"}],
+            "endpoints": [{"key": "kernel-peer", "kind": "backpack_kernel_peer", "source_key": "systemd:backpack.service",
+                           "direction": "peer", "remote_address": "10.52.0.2", "protocol": "kernel/ipip",
+                           "role": "iran", "evidence": "backpack_config:kernel"}]}
+    kharej = {"host": {"hostname": "kernel-kharej", "addresses": ["10.52.0.2"]}, "services": [], "endpoints": []}
+    with store.connect() as conn:
+        for sid, payload in ((1, masque), (2, iran), (3, peer), (4, kharej)):
+            topology.record_agent_topology(conn, sid, {"collected_at": store.iso(clock()), **payload}, clock())
+        graph = topology.view(conn, [], [{"id": sid, "name": str(sid)} for sid in (1, 2, 3, 4)], clock())
+    hosts = {h["server_id"]: h for h in graph["hosts"]}
+    masque_route = next(r for r in graph["routes"] if r["kind"] == "backpack_l3_dial")
+    peer_route = next(r for r in graph["routes"] if r["kind"] == "backpack_kernel_peer")
+    assert hosts[1]["roles_discovered"] == ["gateway"] and hosts[2]["roles_discovered"] == ["iran_ingress"]
+    assert masque_route["source_key"] == "server:2" and masque_route["target_key"] == "service:1:systemd:backpack.service"
+    assert hosts[3]["roles_discovered"] == ["iran_ingress"] and hosts[4]["roles_discovered"] == ["gateway"]
+    assert peer_route["source_key"] == "service:3:systemd:backpack.service" and peer_route["target_key"] == "server:4"
+
+
+def test_managed_awg_direction_uses_independent_roles_but_xray_dial_is_not_node_exit(mon, clock):
+    with store.connect() as conn:
+        for sid, ip in ((1, "10.53.0.1"), (2, "10.53.0.2"), (3, "10.53.0.3")):
+            topology.record_agent_topology(conn, sid, {"collected_at": store.iso(clock()),
+                "host": {"hostname": f"host-{sid}", "addresses": [ip]}, "services": [], "endpoints": []}, clock())
+        topology.set_host_override(conn, 1, {"roles": ["iran_ingress"]}, "owner evidence", clock())
+        topology.set_host_override(conn, 2, {"roles": ["gateway"]}, "owner evidence", clock())
+        topology.set_host_override(conn, 3, {"roles": ["node"]}, "owner evidence", clock())
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "host-1", "addresses": ["10.53.0.1"]},
+            "services": [{"key": "config:backpack", "name": "BackPack", "kind": "backpack", "status": "active", "evidence": "config"}],
+            "endpoints": [{"key": "awg", "kind": "backpack_awg_dial", "source_key": "config:backpack",
+                           "direction": "dial", "remote_address": "10.53.0.2", "remote_port": 51820,
+                           "protocol": "amneziawg/udp", "evidence": "backpack_config:awg"}]}, clock())
+        topology.record_agent_topology(conn, 2, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "host-2", "addresses": ["10.53.0.2"]},
+            "services": [{"key": "config:backpack", "name": "BackPack", "kind": "backpack", "status": "active", "evidence": "config"}],
+            "endpoints": [{"key": "managed-xray", "kind": "backpack_xray_dial", "source_key": "config:backpack",
+                           "direction": "dial", "remote_address": "10.53.0.3", "remote_port": 443,
+                           "protocol": "xray/vision", "evidence": "backpack_config:client.xray"}]}, clock())
+        graph = topology.view(conn, [], [{"id": sid, "name": str(sid)} for sid in (1, 2, 3)], clock())
+        mapped, _ = attribution.resolve(graph, [], ())
+    awg = next(r for r in graph["routes"] if r["kind"] == "backpack_awg_dial")
+    managed_xray = next(r for r in graph["routes"] if r["kind"] == "backpack_xray_dial")
+    assert awg["source_key"] == "server:1" and awg["target_key"] == "server:2"
+    assert awg["direction_status"] == "role_supported_independent"
+    assert managed_xray["source_key"] == "server:2" and managed_xray["target_key"] == "server:3"
+    assert mapped == {}  # BackPack managed-Xray dial never identifies a Marzban exit.
 
 
 def test_agent_beat_persists_topology_and_superadmin_api_exposes_manual_controls(mon, api, server, marzban_panel, clock):

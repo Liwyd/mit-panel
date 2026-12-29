@@ -32,23 +32,48 @@ def resolve(graph, configs, changed=()):
     blocked = {}
     unowned = set()
     changed = set(changed)
+    uncertain_config_groups = {
+        (r.get("observed_host_key"), r.get("kind"), r.get("config_group"))
+        for r in graph["routes"] if r.get("mode") == "candidate" and r.get("config_group")
+    }
     # A port is not a Marzban node identity. Multiple ports on one node
     # represent just one usage counter, even on parallel gateway paths.
     for r in graph["routes"]:
         src, dst = host(r["source_key"]), host(r.get("target_key"))
-        if r["mode"] != "observed":
+        group = (r.get("observed_host_key"), r.get("kind"), r.get("config_group"))
+        if r.get("passive") or r.get("mode") != "observed" or group in uncertain_config_groups:
             continue
         evidence = str(r.get("kind") or r.get("evidence") or "").lower()
+        # BackPack's managed Xray dial is not Xray dokodemo forwarding. Never
+        # turn it into a Marzban node exit merely because its name says xray.
+        if evidence == "backpack_xray_dial":
+            continue
+        # Passive sockets corroborate a direction selected from independent
+        # role/config evidence, but can never establish whole-node ownership.
+        if r.get("passive") or evidence.startswith("passive_"):
+            continue
         if r.get("service_state") == "inactive":
             continue
         reliable = (not r.get("stale") and r.get("confidence") != "low"
                     and r.get("service_state") == "active")
         if r.get("resolution_status", "").startswith("ambiguous"):
             reliable = False
-        if evidence in {"backpack_client", "backpack_l3_dial"} and dst is not None:
+        role_supported = r.get("direction_status") == "role_supported_independent"
+        is_explicit_ingress_bridge = evidence in {"backpack_client", "backpack_l3_dial", "backpack_kernel_peer"}
+        is_role_supported_bridge = role_supported and evidence in {
+            "backpack_awg_dial", "backpack_naive_dial", "backpack_kernel_peer",
+        }
+        if (is_explicit_ingress_bridge or is_role_supported_bridge) and dst is not None and src in ingress:
             if src in ingress and not reliable:
                 blocked[src] = "unstable_route"
             gateways[dst].add(src if reliable and src in ingress else None)
+        elif (role_supported and evidence in {"backpack_awg_dial", "backpack_naive_dial", "backpack_kernel_peer"}
+              and src is not None and "gateway" in hosts.get(src, {}).get("roles", [])):
+            keys = by_address.get(str(r.get("remote_address") or "").lower(), set())
+            if keys:
+                exits[src].update(keys)
+                if not reliable or len(keys) != 1:
+                    unowned.update(keys)
         elif src is not None and ("xray" in evidence or "dokodemo" in evidence):
             keys = by_address.get(str(r.get("remote_address") or "").lower(), set())
             if not keys:

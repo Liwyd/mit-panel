@@ -9,6 +9,7 @@ and nothing the models don't name is ever stored.
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime
 from typing import Annotated, Literal, Optional
 
@@ -302,6 +303,16 @@ class TopologyEndpoint(_M):
     remote_port: Optional[int] = Field(default=None, ge=1, le=65535)
     protocol: Optional[str] = Field(default=None, max_length=64)
     evidence: str = Field(min_length=1, max_length=64)
+    direction: Optional[Literal["egress", "ingress", "dial", "listen", "peer"]] = None
+    role: Optional[Literal["iran", "kharej"]] = None
+    observed_at: Optional[str] = Field(default=None, max_length=40)
+    established_count: Optional[int] = Field(default=None, ge=0, le=2**64 - 1)
+    conntrack_flows: Optional[int] = Field(default=None, ge=0, le=2**64 - 1)
+    tx_bytes: Optional[int] = Field(default=None, ge=0, le=2**64 - 1)
+    rx_bytes: Optional[int] = Field(default=None, ge=0, le=2**64 - 1)
+    interface_name: Optional[str] = Field(default=None, max_length=32)
+    interface_rx_bytes: Optional[int] = Field(default=None, ge=0, le=2**64 - 1)
+    interface_tx_bytes: Optional[int] = Field(default=None, ge=0, le=2**64 - 1)
 
     @field_validator("remote_address")
     @classmethod
@@ -310,12 +321,38 @@ class TopologyEndpoint(_M):
             raise ValueError("remote_address must be a host or IP, without a URL or credentials")
         return value
 
+    @field_validator("observed_at")
+    @classmethod
+    def valid_observed_at(cls, value):
+        if value is not None:
+            try:
+                datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+            except ValueError as exc:
+                raise ValueError("observed_at must be an ISO timestamp") from exc
+        return value
+
+    @field_validator("interface_name")
+    @classmethod
+    def safe_interface_name(cls, value):
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,32}", value):
+            raise ValueError("interface_name contains invalid characters")
+        return value
+
 
 class TopologyDiagnostics(_M):
     status: Literal["complete", "partial", "empty"] = "empty"
-    reasons: list[Literal["no_host_addresses", "docker_unavailable", "docker_cache_stale",
-                          "service_state_unavailable", "no_backpack_config", "no_xray_config",
-                          "no_endpoint_config", "config_read_limited"]] = Field(default_factory=list, max_length=16)
+    reasons: list[str] = Field(default_factory=list, max_length=16)
+
+    @field_validator("reasons")
+    @classmethod
+    def bounded_reason_names(cls, values):
+        allowed = {"no_host_addresses", "docker_unavailable", "docker_cache_stale",
+                   "service_state_unavailable", "no_backpack_config", "no_xray_config",
+                   "no_endpoint_config", "config_read_limited"}
+        if any(len(value) > 64 or not (value in allowed or re.fullmatch(r"passive_[a-z0-9_]{1,56}", value))
+               for value in values):
+            raise ValueError("topology diagnostic reason is not recognized")
+        return list(dict.fromkeys(values))
 
 
 class Topology(_M):

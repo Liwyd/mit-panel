@@ -361,6 +361,7 @@ def test_server_config_round_trip_and_the_agent_sees_it(api, server, clock):
     sent = agent.tick()["config"]
     assert sent["services"] == body["services"] and sent["checks"] == body["checks"]
     assert sent["cert_paths"] == body["cert_paths"] and sent["version"] > v0
+    assert sent["topology_v3"] is True
 
     again = api.put(f"{api.base}/servers/{server.id}/config", json={"role": "web"})   # a partial change
     assert again.json()["services"] == body["services"] and again.json()["role"] == "web"
