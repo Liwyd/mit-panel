@@ -139,12 +139,15 @@ def test_auto_attribution_parallel_paths_shared_nodes_and_changes():
               "stale": False, "agent_present": True} for i in range(1, 5)]
     def edge(a, b, kind, address):
         return {"source_key": f"server:{a}", "target_key": f"service:{b}:config",
-                "mode": "observed", "kind": kind, "remote_address": address, "confidence": "high"}
+                "mode": "observed", "service_state": "active", "kind": kind, "remote_address": address, "confidence": "high"}
     graph = {"hosts": hosts, "nodes": [{"panel_id": 1, "node_id": 25, "key": "panel:1:node:25",
              "stale": False, "discovered": {"address": "192.0.2.1", "status": "connected", "usage_coefficient": 1.4}}],
              "routes": [edge(1, 3, "backpack_client", "192.0.2.2"),
                         edge(3, 5, "xray_tunnel", "192.0.2.1"), edge(3, 5, "xray_tunnel", "192.0.2.1")]}
     assert resolve(graph, [])[0] == {"1": {"1:25": 1.4}}
+    graph["routes"][0]["service_state"] = "configured"
+    assert not resolve(graph, [])[0]
+    graph["routes"][0]["service_state"] = "active"
     assert not resolve(graph, [], {"server:3"})[0]
     assert not resolve(graph, [], {"panel:1:node:25"})[0]
     graph["routes"].extend([edge(1, 4, "backpack_client", "192.0.2.2"),

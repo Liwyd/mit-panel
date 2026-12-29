@@ -39,7 +39,10 @@ def resolve(graph, configs, changed=()):
         if r["mode"] != "observed":
             continue
         evidence = str(r.get("kind") or r.get("evidence") or "").lower()
-        reliable = not r.get("stale") and r.get("confidence") != "low"
+        if r.get("service_state") == "inactive":
+            continue
+        reliable = (not r.get("stale") and r.get("confidence") != "low"
+                    and r.get("service_state") == "active")
         if r.get("resolution_status", "").startswith("ambiguous"):
             reliable = False
         if evidence == "backpack_client" and dst is not None:
