@@ -61,14 +61,23 @@ type topologyService struct {
 }
 
 type topologyEndpoint struct {
-	Key           string `json:"key"`
-	Kind          string `json:"kind"`
-	SourceKey     string `json:"source_key,omitempty"`
-	LocalPort     *int   `json:"local_port,omitempty"`
-	RemoteAddress string `json:"remote_address,omitempty"`
-	RemotePort    *int   `json:"remote_port,omitempty"`
-	Protocol      string `json:"protocol,omitempty"`
-	Evidence      string `json:"evidence"`
+	Key              string  `json:"key"`
+	Kind             string  `json:"kind"`
+	SourceKey        string  `json:"source_key,omitempty"`
+	LocalPort        *int    `json:"local_port,omitempty"`
+	RemoteAddress    string  `json:"remote_address,omitempty"`
+	RemotePort       *int    `json:"remote_port,omitempty"`
+	Protocol         string  `json:"protocol,omitempty"`
+	Evidence         string  `json:"evidence"`
+	Direction        string  `json:"direction,omitempty"`
+	ObservedAt       string  `json:"observed_at,omitempty"`
+	EstablishedCount *int    `json:"established_count,omitempty"`
+	ConntrackFlows   *int    `json:"conntrack_flows,omitempty"`
+	TxBytes          *uint64 `json:"tx_bytes,omitempty"`
+	RxBytes          *uint64 `json:"rx_bytes,omitempty"`
+	InterfaceName    string  `json:"interface_name,omitempty"`
+	InterfaceRXBytes *uint64 `json:"interface_rx_bytes,omitempty"`
+	InterfaceTXBytes *uint64 `json:"interface_tx_bytes,omitempty"`
 }
 
 type topologyUnit struct {
@@ -119,15 +128,27 @@ func topologyBackpackUnits() []string {
 		"/etc/systemd/system/backpack-client-*.service",
 		"/etc/systemd/system/backpack-server-*.service",
 		"/etc/systemd/system/backpack-gre-*.service",
+		"/etc/systemd/system/backpack-awg-*.service",
+		"/etc/systemd/system/backpack-kernel-*.service",
+		"/etc/systemd/system/backpack-l3-*.service",
 		"/etc/systemd/system/multi-user.target.wants/backpack-client-*.service",
 		"/etc/systemd/system/multi-user.target.wants/backpack-server-*.service",
 		"/etc/systemd/system/multi-user.target.wants/backpack-gre-*.service",
+		"/etc/systemd/system/multi-user.target.wants/backpack-awg-*.service",
+		"/etc/systemd/system/multi-user.target.wants/backpack-kernel-*.service",
+		"/etc/systemd/system/multi-user.target.wants/backpack-l3-*.service",
 		"/usr/lib/systemd/system/backpack-client-*.service",
 		"/usr/lib/systemd/system/backpack-server-*.service",
 		"/usr/lib/systemd/system/backpack-gre-*.service",
+		"/usr/lib/systemd/system/backpack-awg-*.service",
+		"/usr/lib/systemd/system/backpack-kernel-*.service",
+		"/usr/lib/systemd/system/backpack-l3-*.service",
 		"/lib/systemd/system/backpack-client-*.service",
 		"/lib/systemd/system/backpack-server-*.service",
 		"/lib/systemd/system/backpack-gre-*.service",
+		"/lib/systemd/system/backpack-awg-*.service",
+		"/lib/systemd/system/backpack-kernel-*.service",
+		"/lib/systemd/system/backpack-l3-*.service",
 	}
 	seen := make(map[string]bool)
 	units := make([]string, 0, maxTopologyBackpackUnits)
@@ -157,12 +178,14 @@ func topologyBackpackUnits() []string {
 
 func isBackpackUnitName(unit string) bool {
 	return (strings.HasPrefix(unit, "backpack-client-") || strings.HasPrefix(unit, "backpack-server-") ||
-		strings.HasPrefix(unit, "backpack-gre-")) && strings.HasSuffix(unit, ".service") && validUnitName(unit)
+		strings.HasPrefix(unit, "backpack-gre-") || strings.HasPrefix(unit, "backpack-awg-") ||
+		strings.HasPrefix(unit, "backpack-kernel-") || strings.HasPrefix(unit, "backpack-l3-")) &&
+		strings.HasSuffix(unit, ".service") && validUnitName(unit)
 }
 
 func backpackConfigPaths() []string {
 	paths := make([]string, 0, maxTopologyConfigFiles)
-	for _, pattern := range []string{"/etc/backpack/client-*.toml", "/etc/backpack/server-*.toml", "/etc/backpack/gre-*.toml"} {
+	for _, pattern := range []string{"/etc/backpack/client-*.toml", "/etc/backpack/server-*.toml", "/etc/backpack/gre-*.toml", "/etc/backpack/awg-*.toml", "/etc/backpack/kernel-*.toml", "/etc/backpack/l3-*.toml"} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			continue
@@ -437,11 +460,11 @@ func collectTopologyScan(containers []topologyContainerHint, dockerAvailable, do
 		source := filepath.Base(item.path)
 		switch item.kind {
 		case "backpack":
-			endpoint, ok := parseBackpackConfig(b, source)
-			if ok {
+			for _, endpoint := range parseBackpackEndpoints(item.path, b) {
 				endpoint = bindEndpointToService(t, endpoint, activeConfigPaths[item.path])
-			}
-			if ok && !endpointKeys[endpoint.Key] && len(t.Endpoints) < maxTopologyEndpoints {
+				if endpointKeys[endpoint.Key] || len(t.Endpoints) >= maxTopologyEndpoints {
+					continue
+				}
 				endpointKeys[endpoint.Key] = true
 				t.Endpoints = append(t.Endpoints, endpoint)
 			}
@@ -481,12 +504,7 @@ func collectTopologyScan(containers []topologyContainerHint, dockerAvailable, do
 			continue
 		}
 		total += len(b)
-		var endpoints []topologyEndpoint
-		if strings.HasPrefix(strings.ToLower(filepath.Base(path)), "gre-") {
-			endpoints = parseBackpackL3DialTOML(b, filepath.Base(path))
-		} else if endpoint, ok := parseBackpackConfig(b, filepath.Base(path)); ok {
-			endpoints = []topologyEndpoint{endpoint}
-		}
+		endpoints := parseBackpackEndpoints(path, b)
 		for _, endpoint := range endpoints {
 			endpoint = bindEndpointToService(t, endpoint, activeConfigPaths[path])
 			if endpointKeys[endpoint.Key] {

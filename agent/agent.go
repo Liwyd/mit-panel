@@ -62,6 +62,7 @@ type responseConfig struct {
 	IntervalS       int            `json:"interval_s"`
 	TopIntervalS    int            `json:"top_interval_s"`
 	DockerIntervalS int            `json:"docker_interval_s"`
+	TopologyV3      *bool          `json:"topology_v3"`
 	Services        *[]string      `json:"services"`
 	Checks          *[]checkConfig `json:"checks"`
 	CertPaths       *[]string      `json:"cert_paths"`
@@ -83,6 +84,7 @@ type agentConfig struct {
 	Services       []string
 	Checks         []checkConfig
 	CertPaths      []string
+	TopologyV3     bool
 }
 
 func defaultConfig() agentConfig {
@@ -248,6 +250,7 @@ type agent struct {
 	wg      sync.WaitGroup
 
 	wakeServices, wakeChecks, wakeCerts chan struct{}
+	wakeTopology                        chan struct{}
 
 	topPrimed bool
 
@@ -272,6 +275,7 @@ func newAgent(panelURL, token string) *agent {
 		wakeServices: make(chan struct{}, 1),
 		wakeChecks:   make(chan struct{}, 1),
 		wakeCerts:    make(chan struct{}, 1),
+		wakeTopology: make(chan struct{}, 1),
 
 		sleepFn:   sleepCtx,
 		exec:      runCommand,
@@ -348,6 +352,9 @@ func (a *agent) applyConfig(rc *responseConfig) {
 	if rc.DockerIntervalS > 0 {
 		c.DockerInterval = clampSeconds(rc.DockerIntervalS, 10, 3600)
 	}
+	if rc.TopologyV3 != nil {
+		c.TopologyV3 = *rc.TopologyV3
+	}
 	if rc.Services != nil {
 		c.Services = cleanUnitList(*rc.Services)
 	}
@@ -374,6 +381,9 @@ func (a *agent) applyConfig(rc *responseConfig) {
 	}
 	if !equalStrings(old.CertPaths, c.CertPaths) {
 		wake(a.wakeCerts)
+	}
+	if !old.TopologyV3 && c.TopologyV3 {
+		wake(a.wakeTopology)
 	}
 }
 
@@ -677,7 +687,7 @@ func (a *agent) startBackground(ctx context.Context) {
 	start(a.wakeServices, 0, fixed(defaultSlow), a.runServices)
 	start(a.wakeChecks, 0, fixed(defaultSlow), a.runChecks)
 	start(nil, 0, fixed(staticInterval), a.runStatic)
-	start(nil, 0, fixed(topologyInterval), a.runTopology)
+	start(a.wakeTopology, 0, fixed(topologyInterval), a.runTopology)
 	start(a.wakeCerts, 0, fixed(staticInterval), a.runCerts)
 }
 
@@ -745,7 +755,11 @@ func (a *agent) runTopology(ctx context.Context) time.Duration {
 		maxAge = 2 * time.Hour
 	}
 	containers, available, stale := a.topologyContainerSnapshot(maxAge, nowFn())
-	a.slow.setTopology(collectTopologyScan(containers, available, stale))
+	topology := collectTopologyScan(containers, available, stale)
+	if a.config().TopologyV3 {
+		appendPassiveTopology(topology, nowFn().UTC())
+	}
+	a.slow.setTopology(topology)
 	return 0
 }
 

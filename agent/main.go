@@ -33,8 +33,8 @@ import (
 	"time"
 )
 
-// version is overridable at build time: -ldflags "-X main.version=2.2.0".
-var version = "2.2.0"
+// version is overridable at build time: -ldflags "-X main.version=2.3.0".
+var version = "2.3.0"
 
 func logf(format string, args ...interface{}) { log.Printf(format, args...) }
 

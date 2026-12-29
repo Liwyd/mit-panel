@@ -331,7 +331,7 @@ func TestApplyConfigValidation(t *testing.T) {
 		t.Fatalf("defaults: %+v", c)
 	}
 	var rc responseConfig
-	js := `{"version":4,"interval_s":1,"top_interval_s":99999,"docker_interval_s":3,
+	js := `{"version":4,"interval_s":1,"top_interval_s":99999,"docker_interval_s":3,"topology_v3":true,
 	  "services":["nginx.service","--now","bad name","docker.service","nginx.service"],
 	  "checks":[{"id":"xray-443","type":"tcp","target":"127.0.0.1:443","timeout_ms":2000},
 	            {"id":"x","type":"exec","target":"id"},
@@ -354,8 +354,11 @@ func TestApplyConfigValidation(t *testing.T) {
 	if strings.Join(c.CertPaths, ",") != "/etc/ssl/custom/fullchain.pem,/b/c.pem" {
 		t.Errorf("cert_paths: %v", c.CertPaths)
 	}
+	if !c.TopologyV3 {
+		t.Error("topology_v3 should be enabled")
+	}
 	// each changed list wakes its collector
-	for name, ch := range map[string]chan struct{}{"services": a.wakeServices, "checks": a.wakeChecks, "certs": a.wakeCerts} {
+	for name, ch := range map[string]chan struct{}{"services": a.wakeServices, "checks": a.wakeChecks, "certs": a.wakeCerts, "topology": a.wakeTopology} {
 		select {
 		case <-ch:
 		default:
@@ -364,7 +367,7 @@ func TestApplyConfigValidation(t *testing.T) {
 	}
 	// identical config again: nothing woken
 	a.applyConfig(&rc)
-	for name, ch := range map[string]chan struct{}{"services": a.wakeServices, "checks": a.wakeChecks, "certs": a.wakeCerts} {
+	for name, ch := range map[string]chan struct{}{"services": a.wakeServices, "checks": a.wakeChecks, "certs": a.wakeCerts, "topology": a.wakeTopology} {
 		select {
 		case <-ch:
 			t.Errorf("%s woken without a change", name)
@@ -627,7 +630,7 @@ func TestPayloadMatchesContract(t *testing.T) {
 	}
 	// field types spot checks
 	ag := m["agent"].(map[string]interface{})
-	if ag["version"] != "2.2.0" || ag["boot_id"] != "abcd-1234" || ag["uptime_s"].(float64) != 12345 {
+	if ag["version"] != "2.3.0" || ag["boot_id"] != "abcd-1234" || ag["uptime_s"].(float64) != 12345 {
 		t.Errorf("agent = %v", ag)
 	}
 	if m["v"].(float64) != 2 {
