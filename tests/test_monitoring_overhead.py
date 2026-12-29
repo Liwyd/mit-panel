@@ -153,7 +153,7 @@ def test_auto_attribution_parallel_paths_shared_nodes_and_changes():
     graph["routes"].extend([edge(1, 4, "backpack_client", "192.0.2.2"),
                             edge(4, 5, "xray_tunnel", "192.0.2.1")])
     assert resolve(graph, [])[0] == {"1": {"1:25": 1.4}}
-    graph["routes"].append(edge(2, 4, "backpack_client", "192.0.2.3"))
+    graph["routes"].append(edge(2, 4, "backpack_l3_dial", "192.0.2.4"))
     mapped, info = resolve(graph, [{"server_id": 1, "node_coefficients": {"1:25": 1.4}}])
     assert mapped == {}
     assert info[1]["mapping_reason"] == info[2]["mapping_reason"] == "shared_node"

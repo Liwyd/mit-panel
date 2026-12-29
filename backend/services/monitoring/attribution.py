@@ -45,7 +45,7 @@ def resolve(graph, configs, changed=()):
                     and r.get("service_state") == "active")
         if r.get("resolution_status", "").startswith("ambiguous"):
             reliable = False
-        if evidence == "backpack_client" and dst is not None:
+        if evidence in {"backpack_client", "backpack_l3_dial"} and dst is not None:
             if src in ingress and not reliable:
                 blocked[src] = "unstable_route"
             gateways[dst].add(src if reliable and src in ingress else None)
