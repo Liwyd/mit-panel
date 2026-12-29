@@ -125,6 +125,13 @@ function resolutionStatus(value: string | null | undefined): string {
   };
   return value ? (labels[value] ?? value) : "نامشخص";
 }
+function isUnconfirmed(route: NetworkOverheadTopologyRoute) {
+  return (
+    route.mode === "candidate" ||
+    route.resolution_status === "direction_unknown" ||
+    route.resolution_status === "failover_candidate"
+  );
+}
 function normalizedKey(key: string): string {
   const service = /^service:(\d+):/.exec(key);
   return service ? `server:${service[1]}` : key;
@@ -182,8 +189,14 @@ export function NetworkTopologySection() {
   const nodes = useMemo(() => data?.nodes ?? [], [data?.nodes]);
   const hosts = useMemo(() => data?.hosts ?? [], [data?.hosts]);
   const paths = useMemo(
-    () => (data?.routes ?? []).filter((r) => !r.passive && r.source_key),
+    () =>
+      (data?.routes ?? []).filter(
+        (r) => !r.passive && !isUnconfirmed(r) && r.source_key,
+      ),
     [data?.routes],
+  );
+  const unconfirmed = (data?.routes ?? []).filter(
+    (r) => !r.passive && isUnconfirmed(r),
   );
   const observations = (data?.routes ?? []).filter((r) => r.passive);
   const nodeStaleAfter =
@@ -363,6 +376,51 @@ export function NetworkTopologySection() {
             selectedRoute={selectedRoute}
             onSelectRoute={setSelectedRoute}
           />
+          {unconfirmed.length > 0 && (
+            <details className="rounded-xl border border-border p-3">
+              <summary className="cursor-pointer pf-body font-bold">
+                مسیرهای جایگزین و اتصال‌های بدون جهت قطعی ·{" "}
+                {fa(unconfirmed.length)}
+              </summary>
+              <p className="my-3 pf-caption text-muted-foreground">
+                این موارد در تنظیمات پیدا شده‌اند. تا مشخص شدن مسیر عبور
+                کاربران، روی نقشه فلش ندارند و در محاسبهٔ سربار استفاده نمی‌شوند.
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                {unconfirmed.map((route) => {
+                  const sid = Number(route.id.split(":")[1]);
+                  const port = route.remote_port ?? route.local_port;
+                  return (
+                    <article
+                      key={route.id}
+                      className="min-w-0 break-words rounded-lg bg-muted/40 p-3 pf-caption"
+                    >
+                      <div className="flex flex-wrap justify-between gap-2">
+                        <bdi>
+                          {hosts.find((h) => h.server_id === sid)?.name ||
+                            "میزبان نامشخص"}
+                        </bdi>
+                        <span>
+                          {route.mode === "candidate"
+                            ? "مسیر جایگزین"
+                            : "جهت نامشخص"}
+                          {route.stale ? " · قدیمی" : ""}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <bdi dir="ltr">{route.protocol || "نامشخص"}</bdi>
+                        <bdi dir="ltr">
+                          {route.remote_address || "محلی"}
+                          {port ? " · " + port : ""}
+                        </bdi>
+                        <span>{serviceState(route.service_state)}</span>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </details>
+          )}
           {observations.length > 0 && (
             <details className="rounded-xl border border-border p-3">
               <summary className="cursor-pointer pf-body font-bold">

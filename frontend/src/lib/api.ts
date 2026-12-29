@@ -1121,7 +1121,7 @@ export interface NetworkOverheadTopologyHost {
 }
 export interface NetworkOverheadTopologyRoute {
     id: string
-    mode: 'observed' | 'manual'
+    mode: 'observed' | 'manual' | 'candidate'
     source_key: string | null
     passive?: boolean
     correlation_state?: string
