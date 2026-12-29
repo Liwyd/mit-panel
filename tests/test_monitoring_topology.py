@@ -13,11 +13,13 @@ def test_agent_topology_model_is_bounded_and_rejects_url_credentials(mon):
         "collected_at": "2026-12-12T08:00:00Z",
         "host": {"hostname": "gw-1", "addresses": ["10.0.0.2"]},
         "services": [{"key": "config:xray", "name": "xray", "kind": "xray", "evidence": "systemd"}],
+        "diagnostics": {"status": "partial", "reasons": ["docker_unavailable", "no_host_addresses"]},
         "endpoints": [{"key": "dokodemo:1", "kind": "xray_dokodemo", "source_key": "config:xray",
                        "remote_address": "10.0.0.3", "remote_port": 443, "protocol": "unknown",
                        "evidence": "xray_dokodemo"}],
     })
     assert body.endpoints[0].remote_port == 443
+    assert body.diagnostics.status == "partial"
     with pytest.raises(ValueError):
         Topology.model_validate({"host": {"addresses": ["user:secret@example.com"]}})
     with pytest.raises(ValueError):
@@ -94,6 +96,70 @@ def test_topology_refresh_time_does_not_make_old_cache_fresh_or_rewrite_changes(
     assert '"h1"' in row["topology_json"]
     assert row["discovered_at"] == store.iso(clock() - timedelta(minutes=20))
     assert row["last_seen_at"] == store.iso(clock())
+
+
+def test_node_host_resolution_requires_one_active_node_and_one_fresh_host_ip(mon, clock):
+    with store.connect() as conn:
+        topology.record_marzban_nodes(conn, 7, [
+            {"id": 25, "name": "a", "address": "10.0.0.25", "status": "connected"},
+            {"id": 26, "name": "b", "address": "10.0.0.25", "status": "connected"},
+        ], clock())
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "node-host", "addresses": ["10.0.0.25"]}}, clock())
+        assert topology.resolve_node_host(conn, 7, 25, clock())["reason"] == "multiple_active_nodes_share_address"
+        topology.record_marzban_nodes(conn, 7, [
+            {"id": 25, "name": "a", "address": "10.0.0.25", "status": "connected"},
+        ], clock())
+        resolved = topology.resolve_node_host(conn, 7, 25, clock())
+        assert resolved["server_id"] == 1 and resolved["status"] == "matched"
+        view_node = next(n for n in topology.view(conn, [{"id": 7, "name": "panel"}],
+            [{"id": 1, "name": "node-host"}], clock())["nodes"] if n["node_id"] == 25)
+        assert view_node["matched_server_id"] == 1
+        assert view_node["discovered"]["usage_coefficient"] is None
+        assert view_node["discovered"]["status"] == "connected"
+        topology.record_agent_topology(conn, 2, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "duplicate", "addresses": ["10.0.0.25"]}}, clock())
+        ambiguous = topology.resolve_node_host(conn, 7, 25, clock())
+        assert ambiguous["server_id"] is None and ambiguous["reason"] == "multiple_fresh_hosts_share_address"
+        clock.advance(minutes=46)
+        stale = topology.resolve_node_host(conn, 7, 25, clock())
+        assert stale["server_id"] is None and stale["reason"] == "no_fresh_host_has_node_address"
+
+
+def test_node_host_resolution_reports_a_moved_host_ip(mon, clock):
+    with store.connect() as conn:
+        topology.record_marzban_nodes(conn, 7, [{"id": 25, "name": "a", "address": "10.0.0.25", "status": "connected"}], clock())
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "node-host", "addresses": ["10.0.0.25"]}}, clock())
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "node-host", "addresses": ["10.0.0.26"]}}, clock())
+        match = topology.resolve_node_host(conn, 7, 25, clock())
+    assert match["server_id"] is None and match["reason"] == "host_ip_moved"
+    assert match["candidate_server_ids"] == [1]
+
+
+def test_agent_host_address_move_is_recorded_and_routes_remain_explicitly_unresolved(mon, clock):
+    with store.connect() as conn:
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "gateway", "addresses": ["10.0.0.2"]},
+            "services": [{"key": "config:xray", "name": "xray", "kind": "xray", "status": "configured", "evidence": "config"}],
+            "endpoints": [{"key": "dok-1", "kind": "xray_dokodemo", "source_key": "config:xray",
+                           "remote_address": "10.0.0.99", "protocol": "unknown", "evidence": "xray_dokodemo"}]}, clock())
+        clock.advance(minutes=1)
+        topology.record_agent_topology(conn, 1, {"collected_at": store.iso(clock()),
+            "host": {"hostname": "gateway", "addresses": ["10.0.0.22"]},
+            "services": [{"key": "config:xray", "name": "xray", "kind": "xray", "status": "inactive", "evidence": "systemd"}],
+            "endpoints": [{"key": "dok-1", "kind": "xray_tunnel", "source_key": "config:xray",
+                           "remote_address": "10.0.0.99", "protocol": "unknown", "evidence": "xray_dokodemo"}]}, clock())
+        changes = [r["kind"] for r in conn.execute("SELECT kind FROM mon_topology_changes")]
+        assert "agent_host_addresses_changed" in changes
+        body = topology.view(conn, [], [{"id": 1, "name": "gateway"}], clock())
+        assert body["hosts"][0]["addresses"] == ["10.0.0.22"]
+        assert body["hosts"][0]["roles_discovered"] == []
+        route = body["routes"][0]
+        assert route["kind"] == "xray_tunnel" and route["service_state"] == "inactive"
+        assert route["target_key"] == "address:10.0.0.99"
+        assert route["resolution_status"] == "incomplete_destination"
 
 
 def test_agent_beat_persists_topology_and_superadmin_api_exposes_manual_controls(mon, api, server, marzban_panel, clock):

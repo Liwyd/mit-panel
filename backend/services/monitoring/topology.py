@@ -46,6 +46,86 @@ def _prune_changes(conn: sqlite3.Connection, at) -> None:
                  (store.iso(at - timedelta(days=CHANGE_RETENTION_DAYS)),))
 
 
+def _address_key(value: str | None) -> str | None:
+    if not value:
+        return None
+    return value.strip().rstrip(".").lower() or None
+
+
+def _address_endpoint_key(address: str | None, port: int | None) -> str | None:
+    normalized = _address_key(address)
+    return f"address:{normalized}:{port}" if normalized and port else (f"address:{normalized}" if normalized else None)
+
+
+def _node_active(status: str | None) -> bool:
+    return (status or "").strip().lower() in {"connected", "online", "active", "healthy", "running", "ok"}
+
+
+def resolve_node_host(conn: sqlite3.Connection, panel_id: int, node_id: int, at) -> dict:
+    """Resolve an active Marzban node to one fresh reporting host by unique IP.
+
+    Marzban's node/API ports are deliberately ignored. A None server_id means
+    that evidence is missing or ambiguous; callers must not guess from ports.
+    """
+    row = conn.execute("SELECT * FROM mon_topology_nodes WHERE panel_id=? AND node_id=?", (panel_id, node_id)).fetchone()
+    result = {"server_id": None, "address": None, "status": "unmatched", "reason": "node_not_observed", "candidate_server_ids": []}
+    if row is None:
+        return result
+    address = _address_key(row["address"])
+    result["address"] = row["address"]
+    node_age = (at - (store.parse_iso(row["last_seen_at"]) or at)).total_seconds()
+    if row["removed_at"] is not None or node_age > NODE_STALE_S:
+        result.update(status="stale", reason="node_inventory_stale_or_removed")
+        return result
+    if not _node_active(row["status"]):
+        result.update(status="inactive", reason="node_not_active")
+        return result
+    if not address:
+        result.update(reason="node_address_missing")
+        return result
+    peers = conn.execute("SELECT panel_id,node_id,address,status,last_seen_at,removed_at FROM mon_topology_nodes").fetchall()
+    same_nodes = [peer for peer in peers if peer["removed_at"] is None
+                  and (at - (store.parse_iso(peer["last_seen_at"]) or at)).total_seconds() <= NODE_STALE_S
+                  and _node_active(peer["status"]) and _address_key(peer["address"]) == address]
+    if len(same_nodes) != 1:
+        result.update(status="ambiguous", reason="multiple_active_nodes_share_address")
+        return result
+    hosts = []
+    for agent in conn.execute("SELECT server_id,topology_json,discovered_at FROM mon_topology_agents"):
+        seen = store.parse_iso(agent["discovered_at"])
+        if seen is None or (at - seen).total_seconds() > AGENT_STALE_S:
+            continue
+        payload = store.loads(agent["topology_json"], {}) or {}
+        host_addresses = (payload.get("host") or {}).get("addresses", [])
+        if any(_address_key(candidate) == address for candidate in host_addresses):
+            hosts.append(agent["server_id"])
+    if len(hosts) != 1:
+        reason = "multiple_fresh_hosts_share_address" if hosts else "no_fresh_host_has_node_address"
+        candidates = hosts
+        if not hosts:
+            for change in conn.execute(
+                "SELECT entity_key,old_json,new_json FROM mon_topology_changes "
+                "WHERE source_type='agent' AND kind='agent_host_addresses_changed' ORDER BY id DESC LIMIT 200"
+            ):
+                old_addresses = store.loads(change["old_json"], {}).get("addresses", [])
+                new_addresses = store.loads(change["new_json"], {}).get("addresses", [])
+                if any(_address_key(candidate) == address for candidate in old_addresses) and not any(
+                    _address_key(candidate) == address for candidate in new_addresses
+                ):
+                    reason = "host_ip_moved"
+                    try:
+                        candidates = [int(change["entity_key"].split(":", 1)[1])]
+                    except (IndexError, ValueError):
+                        candidates = []
+                    break
+        result.update(status="ambiguous" if hosts else "unmatched", reason=reason,
+                      candidate_server_ids=candidates)
+        return result
+    result.update(server_id=hosts[0], status="matched", reason="unique_active_node_ip_matches_fresh_host",
+                  candidate_server_ids=hosts)
+    return result
+
+
 def record_marzban_nodes(conn: sqlite3.Connection, panel_id: int, nodes: list[dict], at) -> int:
     """Upsert a successful `/api/nodes` response and record add/change/remove."""
     stamp = store.iso(at)
@@ -161,6 +241,12 @@ def record_agent_topology(conn: sqlite3.Connection, server_id: int, topology, at
                       store.iso(at), server_id))
         if changed:
             _insert_change(conn, "agent", f"server:{server_id}", "agent_topology_changed", previous, body, at)
+            old_addresses = {_address_key(x) for x in (previous.get("host") or {}).get("addresses", [])}
+            new_addresses = {_address_key(x) for x in (body.get("host") or {}).get("addresses", [])}
+            if old_addresses != new_addresses:
+                _insert_change(conn, "agent", f"server:{server_id}", "agent_host_addresses_changed",
+                               {"addresses": sorted(x for x in old_addresses if x)},
+                               {"addresses": sorted(x for x in new_addresses if x)}, at)
     _prune_changes(conn, at)
 
 
@@ -295,14 +381,23 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
     agents = {r["server_id"]: store.loads(r["topology_json"], {}) or {} for r in agent_rows}
     addresses: dict[str, list[int]] = {}
     for sid, payload in agents.items():
+        agent_row = agent_by_server[sid]
+        discovered_at = store.parse_iso(agent_row["discovered_at"])
+        if discovered_at is None or (at - discovered_at).total_seconds() > AGENT_STALE_S:
+            continue
         for address in (payload.get("host") or {}).get("addresses", []):
-            addresses.setdefault(str(address).lower(), []).append(sid)
+            normalized = _address_key(address)
+            if normalized:
+                addresses.setdefault(normalized, []).append(sid)
+    node_resolution: dict[tuple[int, int], dict] = {}
     nodes = []
     for row in node_rows:
         discovered = store.loads(row["discovery_json"], {}) or {}
         override = store.loads(row["manual_override_json"], {}) or {}
         effective = {**discovered, **override}
         key = f"panel:{row['panel_id']}:node:{row['node_id']}"
+        resolution = resolve_node_host(conn, row["panel_id"], row["node_id"], at)
+        node_resolution[(row["panel_id"], row["node_id"])] = resolution
         owners = server_mapping.get((row["panel_id"], row["node_id"]), [])
         owner_id = owners[0] if len(owners) == 1 else None
         fallback = server_config.get(owner_id, {}) if owner_id else {}
@@ -314,10 +409,18 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
         stale = age > NODE_STALE_S or row["removed_at"] is not None
         override_stale = any(field not in discovered or discovered.get(field) != value
                              for field, value in override.items() if field in ("address", "port", "api_port", "protocol"))
+        manual_conflicts = []
+        if "address" in override and _address_key(override.get("address")) != _address_key(discovered.get("address")):
+            manual_conflicts.append("address_override_differs_from_discovery")
+        if "roles" in override and set(override["roles"]) != {"node", *fallback_roles}:
+            manual_conflicts.append("role_override_differs_from_observed_or_owner_roles")
         nodes.append({"key": key, "panel_id": row["panel_id"], "panel_name": panel_names.get(row["panel_id"]),
                       "node_id": row["node_id"], "discovered": discovered, "manual_override": override or None,
                       "effective": effective, "roles_discovered": ["node"], "roles_fallback": fallback_roles,
                       "roles": roles, "route_ids": route_ids,
+                      "matched_server_id": resolution["server_id"], "match_status": resolution["status"],
+                      "match_reason": resolution["reason"], "match_candidates": resolution["candidate_server_ids"],
+                      "manual_conflicts": manual_conflicts,
                       "fallback_server_id": owner_id, "fallback_server_name": server_names.get(owner_id),
                       "fallback_confidence": "low" if owner_id else None,
                       "first_seen_at": row["first_seen_at"], "last_seen_at": row["last_seen_at"],
@@ -349,21 +452,29 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
                         "hostname": host.get("hostname"), "addresses": host.get("addresses", []),
                         "discovered_at": row["discovered_at"], "last_seen_at": row["last_seen_at"],
                         "stale": stale, "stale_after_hours": AGENT_STALE_S / 3600,
-                        "confidence": "high" if not stale else "low"})
+                        "confidence": "high" if not stale else "low",
+                        "diagnostics": payload.get("diagnostics"),
+                        "missing_evidence": (payload.get("diagnostics") or {}).get("reasons", [])})
         for service in payload.get("services", []):
             services.append({**service, "server_id": sid, "server_name": server_names.get(sid),
                              "source": "agent", "discovered_at": row["discovered_at"],
                              "last_seen_at": row["last_seen_at"], "stale": stale,
-                             "confidence": "high" if not stale else "low"})
+                             "evidence_state": "active" if str(service.get("status") or "").lower() in {"active", "running", "started"}
+                             else ("configured" if str(service.get("status") or "").lower() == "configured" else
+                                   ("inactive" if str(service.get("status") or "").lower() in {"inactive", "stopped", "dead", "failed", "exited"} else "unknown")),
+                             "confidence": "high" if not stale and str(service.get("status") or "").lower() in {"active", "running", "started"}
+                             else ("medium" if not stale and str(service.get("status") or "").lower() == "configured" else "low")})
             kind = str(service.get("kind") or "").lower().replace("-", "_")
             role = {"marzban": "master", "marzban_node": "node", "mit_panel": "mit"}.get(kind)
-            active = str(service.get("status") or "").lower() in {"running", "active", "configured", "started"}
+            state = str(service.get("status") or "").lower()
+            active = state in {"running", "active", "configured", "started"}
             if not active:
                 continue
+            role_confidence = "low" if stale else ("high" if state in {"running", "active", "started"} else "medium")
             if role:
                 inferred_roles.setdefault(sid, {}).setdefault(role, []).append({
                     "evidence": service.get("evidence"), "service_key": service.get("key"),
-                    "confidence": "high" if not stale else "low",
+                    "confidence": role_confidence,
                 })
             elif kind == "xray":
                 matching_nodes = [n for n in nodes if n["discovered"].get("address")
@@ -372,51 +483,75 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
                 if matching_nodes:
                     inferred_roles.setdefault(sid, {}).setdefault("node", []).append({
                         "evidence": service.get("evidence"), "service_key": service.get("key"),
-                        "confidence": "high" if not stale else "low",
+                        "confidence": role_confidence,
                         "marzban_node_keys": [n["key"] for n in matching_nodes],
                     })
         for endpoint in payload.get("endpoints", []):
-            address = str(endpoint.get("remote_address") or "").lower()
-            hosts = addresses.get(address, [])
+            address = _address_key(endpoint.get("remote_address"))
+            hosts = addresses.get(address, []) if address else []
             target_server = hosts[0] if len(hosts) == 1 else None
-            target_node = next((node for node in nodes if node["discovered"].get("address")
-                                and str(node["discovered"].get("address")).lower() == address
-                                and endpoint.get("remote_port") in (node["discovered"].get("port"), node["discovered"].get("api_port"))), None)
+            matching_nodes = [node for node in nodes if node["match_status"] != "stale"
+                              and _node_active(node["discovered"].get("status"))
+                              and _address_key(node["discovered"].get("address")) == address] if address else []
+            target_node = matching_nodes[0] if len(matching_nodes) == 1 else None
             kind = str(endpoint.get("kind") or "").lower()
             evidence = str(endpoint.get("evidence") or "")
             is_backpack = kind == "backpack_client" or "backpack_client" in evidence.lower()
-            is_dokodemo = "dokodemo" in kind or "dokodemo" in evidence.lower()
+            is_dokodemo = "dokodemo" in kind or "dokodemo" in evidence.lower() or kind == "xray_tunnel"
             service = next((s for s in payload.get("services", []) if s.get("key") == endpoint.get("source_key")), None)
-            service_active = service is not None and str(service.get("status") or "").lower() in {"running", "active", "configured", "started"}
+            service_state = str((service or {}).get("status") or "").lower()
+            service_active = service_state in {"running", "active", "configured", "started"}
+            service_confidence = "high" if service_state in {"running", "active", "started"} else "medium"
             if is_backpack and service_active:
-                inferred_roles.setdefault(sid, {}).setdefault("gateway", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "high"})
+                inferred_roles.setdefault(sid, {}).setdefault("gateway", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence})
                 if target_server is not None:
-                    inferred_roles.setdefault(target_server, {}).setdefault("iran_ingress", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "high"})
+                    inferred_roles.setdefault(target_server, {}).setdefault("iran_ingress", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence})
             if is_dokodemo and service_active:
-                inferred_roles.setdefault(sid, {}).setdefault("gateway", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "high"})
-                if target_node is not None and target_server is not None:
-                    inferred_roles.setdefault(target_server, {}).setdefault("node", []).append({
-                        "evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "high",
+                inferred_roles.setdefault(sid, {}).setdefault("gateway", []).append({"evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence})
+                if target_node is not None and target_node.get("matched_server_id") is not None:
+                    inferred_roles.setdefault(target_node["matched_server_id"], {}).setdefault("node", []).append({
+                        "evidence": evidence, "endpoint_key": endpoint.get("key"), "confidence": "low" if stale else service_confidence,
                         "marzban_node_key": target_node["key"],
                     })
-            if not endpoint.get("remote_address") or not endpoint.get("remote_port"):
-                continue
             service_key = endpoint.get("source_key")
             if is_backpack:
                 # The reporting host is the gateway; remote_addr identifies
                 # the Iran-side ingress. Draw the user traffic direction.
-                source_key = (f"server:{target_server}" if target_server is not None
-                              else f"address:{endpoint.get('remote_address')}:{endpoint.get('remote_port')}")
+                source_key = (f"server:{target_server}" if target_server is not None else
+                              _address_endpoint_key(endpoint.get("remote_address"), endpoint.get("remote_port")))
                 target_key = f"service:{sid}:{service_key}" if service_key else f"server:{sid}"
             else:
                 source_key = f"service:{sid}:{service_key}" if service_key else f"server:{sid}"
-                target_key = target_node["key"] if target_node else (f"server:{target_server}" if target_server is not None else None)
-            routes.append({"id": f"agent:{sid}:{endpoint.get('key')}", "mode": "observed",
+                target_key = target_node["key"] if target_node else (f"server:{target_server}" if target_server is not None else
+                             _address_endpoint_key(endpoint.get("remote_address"), endpoint.get("remote_port")))
+            if target_node is not None:
+                resolution_status, resolution_reason = "matched_node", "unique_active_node_ip"
+            elif len(matching_nodes) > 1:
+                resolution_status, resolution_reason = "ambiguous_node", "multiple_active_nodes_share_destination_ip"
+            elif len(hosts) > 1:
+                resolution_status, resolution_reason = "ambiguous_host", "multiple_fresh_hosts_share_destination_ip"
+            elif target_server is not None:
+                resolution_status, resolution_reason = "matched_host", "unique_fresh_host_ip"
+            elif not address:
+                resolution_status, resolution_reason = "missing_destination", "remote_address_missing"
+            elif not endpoint.get("remote_port"):
+                resolution_status, resolution_reason = "incomplete_destination", "remote_port_missing"
+            else:
+                resolution_status, resolution_reason = "unresolved_destination", "no_unique_active_node_or_fresh_host_ip"
+            route_kind = kind or "unknown"
+            service_state_out = ("active" if service_state in {"running", "active", "started"} else
+                                 ("configured" if service_state == "configured" else
+                                  ("inactive" if service_state in {"inactive", "stopped", "dead", "failed", "exited"} else "unknown")))
+            routes.append({"id": f"agent:{sid}:{endpoint.get('key')}", "mode": "observed", "kind": route_kind,
                            "source_key": source_key, "target_key": target_key,
                            "local_port": endpoint.get("local_port"),
                            "remote_address": endpoint.get("remote_address"), "remote_port": endpoint.get("remote_port"),
                            "protocol": endpoint.get("protocol"), "evidence": evidence,
-                           "confidence": "low" if stale or not service_active else ("high" if target_key else "medium"),
+                           "service_state": service_state_out,
+                           "confidence": ("low" if stale or not service_active else
+                                         ("high" if service_state in {"running", "active", "started"} and target_key and resolution_status.startswith("matched")
+                                          else "medium")),
+                           "resolution_status": resolution_status, "resolution_reason": resolution_reason,
                            "confidence_note": "Configured endpoint evidence; connectivity was not probed.",
                            "first_seen_at": row["discovered_at"], "last_seen_at": row["last_seen_at"],
                            "stale": stale, "manual_override": False})
@@ -440,7 +575,23 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
         effective_name = manual_override.get("name", host.get("hostname") or server["name"])
         effective_addresses = manual_override.get("addresses", host.get("addresses", []))
         override_stale = "addresses" in manual_override and bool(host.get("addresses")) and set(manual_override["addresses"]) != set(host.get("addresses", []))
-        role_evidence = [{"role": role, "source": "agent_config", "confidence": "high", "details": items}
+        manual_conflicts = []
+        if override_stale:
+            manual_conflicts.append("address_override_differs_from_discovery")
+        if "roles" in manual_override and set(manual_override["roles"]) != set(discovered_roles or fallback_roles):
+            manual_conflicts.append("role_override_differs_from_observed_or_owner_roles")
+        endpoints = payload.get("endpoints", [])
+        actual_ports = {p for e in endpoints for p in (e.get("local_port"), e.get("remote_port")) if p}
+        route_label_checks = []
+        for label in manual_override.get("route_ids", cfg.get("route_ids", [])):
+            found = re.search(r":(\d{1,5})(?:\b|$)", label)
+            port = int(found.group(1)) if found else None
+            state = "matched" if port is not None and port in actual_ports else ("stale" if port is not None and endpoints else "unverifiable")
+            route_label_checks.append({"label": label, "status": state, "port": port})
+        role_evidence = [{"role": role, "source": "agent_config",
+                          "confidence": "high" if any(item.get("confidence") == "high" for item in items) else
+                          ("medium" if any(item.get("confidence") == "medium" for item in items) else "low"),
+                          "details": items}
                          for role, items in inferred_roles.get(sid, {}).items()]
         role_evidence.extend({"role": role, "source": "owner_config_fallback", "confidence": "low"}
                              for role in fallback_roles if role not in discovered_roles)
@@ -453,12 +604,18 @@ def view(conn: sqlite3.Connection, panels: list[dict], servers: list[dict], at) 
                       "override_reason": row["manual_override_reason"] if row else None,
                       "override_updated_at": row["manual_override_updated_at"] if row else None,
                       "override_stale": bool(override_stale),
+                      "manual_conflicts": manual_conflicts,
+                      "route_label_checks": route_label_checks,
                       "roles_discovered": discovered_roles, "roles_fallback": fallback_roles,
                       "roles": effective_roles, "role_evidence": role_evidence,
-                      "route_ids": manual_override.get("route_ids", cfg.get("route_ids", [])), "confidence": "high" if discovered_roles and not stale else ("low" if fallback_roles or row else "unknown"),
-                      "confidence_note": "Roles inferred only from configured BackPack or Xray dokodemo evidence." if discovered_roles else "No agent topology evidence yet; configured roles are owner-entered fallback.",
+                      "route_ids": manual_override.get("route_ids", cfg.get("route_ids", [])),
+                      "confidence": ("high" if discovered_roles and not stale and any(e["confidence"] == "high" for e in role_evidence)
+                                     else ("medium" if discovered_roles and not stale else ("low" if fallback_roles or row else "unknown"))),
+                      "confidence_note": "Roles use active service and configured endpoint evidence; endpoint reachability is not probed." if discovered_roles else "No active service role evidence yet; configured roles are owner-entered fallback.",
                       "agent_present": row is not None, "discovered_at": row["discovered_at"] if row else None,
                       "last_seen_at": row["last_seen_at"] if row else None, "stale": stale,
+                      "diagnostics": payload.get("diagnostics"),
+                      "missing_evidence": (payload.get("diagnostics") or {}).get("reasons", []) if row else ["topology_not_received"],
                       "stale_after_hours": AGENT_STALE_S / 3600 if row else None})
 
     for row in conn.execute("SELECT * FROM mon_topology_routes ORDER BY created_at"):

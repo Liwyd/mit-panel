@@ -311,11 +311,19 @@ class TopologyEndpoint(_M):
         return value
 
 
+class TopologyDiagnostics(_M):
+    status: Literal["complete", "partial", "empty"] = "empty"
+    reasons: list[Literal["no_host_addresses", "docker_unavailable", "docker_cache_stale",
+                          "service_state_unavailable", "no_backpack_config", "no_xray_config",
+                          "no_endpoint_config", "config_read_limited"]] = Field(default_factory=list, max_length=16)
+
+
 class Topology(_M):
     collected_at: Optional[str] = Field(default=None, max_length=40)
     host: Optional[TopologyHost] = None
     services: list[TopologyService] = Field(default_factory=list, max_length=64)
     endpoints: list[TopologyEndpoint] = Field(default_factory=list, max_length=128)
+    diagnostics: Optional[TopologyDiagnostics] = None
 
     @field_validator("collected_at")
     @classmethod
