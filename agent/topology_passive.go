@@ -23,6 +23,8 @@ const (
 type passiveTarget struct {
 	endpoint topologyEndpoint
 	proto    string
+	socket   bool
+	sampled  bool
 	inbound  bool
 	iface    string
 	local    map[int]bool
@@ -47,14 +49,15 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 			continue
 		}
 		proto := passiveProtocol(endpoint.Protocol)
-		if endpoint.RemotePort != nil && net.ParseIP(endpoint.RemoteAddress) != nil {
+		if net.ParseIP(endpoint.RemoteAddress) != nil {
 			key := endpoint.Key + "\x00egress"
 			if !seen[key] {
 				seen[key] = true
-				targets = append(targets, &passiveTarget{endpoint: endpoint, proto: proto, local: make(map[int]bool)})
+				targets = append(targets, &passiveTarget{endpoint: endpoint, proto: proto,
+					socket: proto == "tcp" && endpoint.RemotePort != nil, local: make(map[int]bool)})
 			}
 		}
-		if endpoint.LocalPort != nil && proto == "tcp" {
+		if endpoint.LocalPort != nil && proto == "tcp" && endpoint.Direction == "listen" {
 			listener := endpoint
 			listener.RemoteAddress = ""
 			listener.RemotePort = nil
@@ -80,7 +83,7 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 		addTopologyReason(t, "passive_read_limited")
 	} else {
 		for _, target := range targets {
-			if target.inbound || target.endpoint.RemotePort == nil || net.ParseIP(target.endpoint.RemoteAddress) == nil {
+			if target.inbound || net.ParseIP(target.endpoint.RemoteAddress) == nil {
 				continue
 			}
 			ip := net.ParseIP(target.endpoint.RemoteAddress).To4()
@@ -105,6 +108,11 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 		if tcp6Truncated {
 			addTopologyReason(t, "passive_read_limited")
 		}
+		for _, target := range targets {
+			if target.socket || target.inbound {
+				target.sampled = true
+			}
+		}
 		parsePassiveTCP(tcp6, targets)
 	}
 
@@ -124,8 +132,8 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 			direction = "ingress"
 		}
 		endpoint.Key = passiveEndpointKey(endpoint.Key, target.proto, direction)
-		endpoint.Kind = "passive_socket"
-		endpoint.Direction = "egress"
+		endpoint.Kind = "passive_route"
+		endpoint.Direction = ""
 		endpoint.LocalPort = nil
 		endpoint.EstablishedCount = nil
 		endpoint.Evidence = "passive_route"
@@ -137,7 +145,9 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 			endpoint.RemotePort = nil
 			endpoint.EstablishedCount = passiveIntPointer(target.count)
 			endpoint.Evidence = "passive_proc_tcp"
-		} else if target.count > 0 {
+		} else if target.socket && target.count > 0 {
+			endpoint.Kind = "passive_socket"
+			endpoint.Direction = "egress"
 			endpoint.EstablishedCount = passiveIntPointer(target.count)
 			endpoint.Evidence = "passive_proc_tcp"
 		}
@@ -149,7 +159,7 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 				endpoint.InterfaceTXBytes = &tx
 			}
 		}
-		if !target.inbound && len(target.local) == 1 {
+		if target.socket && !target.inbound && len(target.local) == 1 {
 			for port := range target.local {
 				endpoint.LocalPort = passiveIntPointer(port)
 			}
@@ -160,12 +170,20 @@ func appendPassiveTopology(t *topologyInfo, now time.Time) {
 }
 
 func passiveProtocol(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "tcp", "http", "https":
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "tcp", "http", "https", "tcpmux", "ws", "wss", "wsmux", "wssmux", "xray/xhttp", "xray/vision", "gre/tcp":
 		return "tcp"
-	default:
-		return ""
 	}
+	for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == '/' }) {
+		switch strings.TrimSpace(part) {
+		case "tcp", "tcpmux", "ws", "wss", "wsmux", "wssmux":
+			// Compound labels are sampled only when they explicitly name a TCP
+			// transport; the original label remains unchanged in telemetry.
+			return "tcp"
+		}
+	}
+	return ""
 }
 
 func passiveEndpointKey(configKey, protocol, direction string) string {
@@ -272,7 +290,7 @@ func parsePassiveTCP(data []byte, targets []*passiveTarget) {
 		if target.inbound && target.endpoint.LocalPort != nil {
 			listeners[*target.endpoint.LocalPort] = append(listeners[*target.endpoint.LocalPort], target)
 		}
-		if !target.inbound && target.proto == "tcp" && target.endpoint.RemotePort != nil {
+		if !target.inbound && target.socket && target.proto == "tcp" && target.endpoint.RemotePort != nil {
 			ip := net.ParseIP(target.endpoint.RemoteAddress)
 			if ip != nil {
 				remoteTargets[passiveSocketKey(ip, *target.endpoint.RemotePort)] = target

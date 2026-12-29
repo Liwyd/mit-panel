@@ -124,32 +124,9 @@ type topologyConfigPath struct {
 }
 
 func topologyBackpackUnits() []string {
-	patterns := []string{
-		"/etc/systemd/system/backpack-client-*.service",
-		"/etc/systemd/system/backpack-server-*.service",
-		"/etc/systemd/system/backpack-gre-*.service",
-		"/etc/systemd/system/backpack-awg-*.service",
-		"/etc/systemd/system/backpack-kernel-*.service",
-		"/etc/systemd/system/backpack-l3-*.service",
-		"/etc/systemd/system/multi-user.target.wants/backpack-client-*.service",
-		"/etc/systemd/system/multi-user.target.wants/backpack-server-*.service",
-		"/etc/systemd/system/multi-user.target.wants/backpack-gre-*.service",
-		"/etc/systemd/system/multi-user.target.wants/backpack-awg-*.service",
-		"/etc/systemd/system/multi-user.target.wants/backpack-kernel-*.service",
-		"/etc/systemd/system/multi-user.target.wants/backpack-l3-*.service",
-		"/usr/lib/systemd/system/backpack-client-*.service",
-		"/usr/lib/systemd/system/backpack-server-*.service",
-		"/usr/lib/systemd/system/backpack-gre-*.service",
-		"/usr/lib/systemd/system/backpack-awg-*.service",
-		"/usr/lib/systemd/system/backpack-kernel-*.service",
-		"/usr/lib/systemd/system/backpack-l3-*.service",
-		"/lib/systemd/system/backpack-client-*.service",
-		"/lib/systemd/system/backpack-server-*.service",
-		"/lib/systemd/system/backpack-gre-*.service",
-		"/lib/systemd/system/backpack-awg-*.service",
-		"/lib/systemd/system/backpack-kernel-*.service",
-		"/lib/systemd/system/backpack-l3-*.service",
-	}
+	patterns := []string{"/etc/systemd/system/backpack-*.service",
+		"/etc/systemd/system/multi-user.target.wants/backpack-*.service",
+		"/usr/lib/systemd/system/backpack-*.service", "/lib/systemd/system/backpack-*.service"}
 	seen := make(map[string]bool)
 	units := make([]string, 0, maxTopologyBackpackUnits)
 	for _, pattern := range patterns {
@@ -177,15 +154,16 @@ func topologyBackpackUnits() []string {
 }
 
 func isBackpackUnitName(unit string) bool {
-	return (strings.HasPrefix(unit, "backpack-client-") || strings.HasPrefix(unit, "backpack-server-") ||
-		strings.HasPrefix(unit, "backpack-gre-") || strings.HasPrefix(unit, "backpack-awg-") ||
-		strings.HasPrefix(unit, "backpack-kernel-") || strings.HasPrefix(unit, "backpack-l3-")) &&
-		strings.HasSuffix(unit, ".service") && validUnitName(unit)
+	if !strings.HasPrefix(unit, "backpack-") || !strings.HasSuffix(unit, ".service") || !validUnitName(unit) {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSuffix(unit, ".service"))
+	return !strings.Contains(name, "monitor") && !strings.Contains(name, "webui") && !strings.Contains(name, "web-ui")
 }
 
 func backpackConfigPaths() []string {
 	paths := make([]string, 0, maxTopologyConfigFiles)
-	for _, pattern := range []string{"/etc/backpack/client-*.toml", "/etc/backpack/server-*.toml", "/etc/backpack/gre-*.toml", "/etc/backpack/awg-*.toml", "/etc/backpack/kernel-*.toml", "/etc/backpack/l3-*.toml"} {
+	for _, pattern := range []string{"/etc/backpack/*.toml"} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			continue

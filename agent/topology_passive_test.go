@@ -25,9 +25,22 @@ func TestParseProcSocketAddress(t *testing.T) {
 	}
 }
 
+func TestPassiveProtocolRequiresExplicitTCP(t *testing.T) {
+	for _, value := range []string{"tcp", "tcpmux", "tcpmux/tls", "ws", "ws/http", "wss", "wsmux", "tcp,udp", "gre/tcp", "xray/xhttp"} {
+		if got := passiveProtocol(value); got != "tcp" {
+			t.Errorf("passiveProtocol(%q) = %q, want tcp", value, got)
+		}
+	}
+	for _, value := range []string{"udp", "quic", "unknown", "gre", "kernel/ipip"} {
+		if got := passiveProtocol(value); got != "" {
+			t.Errorf("passiveProtocol(%q) = %q, want no socket protocol", value, got)
+		}
+	}
+}
+
 func TestParsePassiveTCPOnlyKeepsExactConfiguredTarget(t *testing.T) {
 	port := 443
-	targets := []*passiveTarget{{endpoint: topologyEndpoint{RemoteAddress: "203.0.113.42", RemotePort: &port}, proto: "tcp", local: make(map[int]bool)}}
+	targets := []*passiveTarget{{endpoint: topologyEndpoint{RemoteAddress: "203.0.113.42", RemotePort: &port}, proto: "tcp", socket: true, local: make(map[int]bool)}}
 	data := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
 		"   0: 0101010A:9C40 2A7100CB:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 42\n" +
 		"   1: 0101010A:9C41 2B7100CB:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 43\n" +
@@ -57,7 +70,7 @@ func BenchmarkParsePassiveTCP(b *testing.B) {
 		rows.WriteString("0: 0101010A:9C40 2A7100CB:01BB 01 0:0 00:0 0 1000 0 42\n")
 	}
 	data := []byte(rows.String())
-	target := []*passiveTarget{{endpoint: topologyEndpoint{RemoteAddress: "203.0.113.42", RemotePort: &port}, proto: "tcp", local: make(map[int]bool)}}
+	target := []*passiveTarget{{endpoint: topologyEndpoint{RemoteAddress: "203.0.113.42", RemotePort: &port}, proto: "tcp", socket: true, local: make(map[int]bool)}}
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		target[0].count = 0
