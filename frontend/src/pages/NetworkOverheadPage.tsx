@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { PageLayout } from "@/components/PageLayout";
 import { SectionCard } from "./profit/parts";
+import { NetworkTopologySection } from "./NetworkTopologySection";
 
 const fa = (n: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(n);
@@ -454,6 +455,7 @@ export default function NetworkOverheadPage() {
                 </p>
               </SectionCard>
             </div>
+            <NetworkTopologySection />
             <SectionCard
               title="مقایسه‌ی سرورها و مسیرها"
               subtitle="تفکیک نودها و ضریب هر نود برای مسیر چندنودی"

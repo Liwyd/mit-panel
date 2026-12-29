@@ -943,9 +943,24 @@ export const monitoringAPI = {
         monWrite<unknown>('put', '/superadmin/monitoring/network-overhead/config', 'save network overhead config', input),
     addNetworkOverheadSnapshot: (input: NetworkOverheadSnapshotInput) =>
         monWrite<unknown>('post', '/superadmin/monitoring/network-overhead/snapshots', 'save quota calibration', input),
+    networkOverheadTopology: () =>
+        monGet<NetworkOverheadTopology>('/superadmin/monitoring/network-overhead/topology', 'load network topology'),
+    saveNetworkOverheadNodeOverride: (input: NetworkOverheadNodeOverrideInput) =>
+        monWrite<unknown>('post', '/superadmin/monitoring/network-overhead/topology/overrides', 'save node override', input),
+    resetNetworkOverheadNodeOverride: (panelId: number, nodeId: number) =>
+        monWrite<unknown>('delete', `/superadmin/monitoring/network-overhead/topology/overrides/${panelId}/${nodeId}`, 'reset node override'),
+    addNetworkOverheadRoute: (input: NetworkOverheadRouteInput) =>
+        monWrite<unknown>('post', '/superadmin/monitoring/network-overhead/topology/routes', 'add topology route', input),
+    deleteNetworkOverheadRoute: (routeId: string) =>
+        monWrite<unknown>('delete', `/superadmin/monitoring/network-overhead/topology/routes/${encodeURIComponent(routeId)}`, 'delete topology route'),
+    saveNetworkOverheadHostOverride: (input: NetworkOverheadHostOverrideInput) =>
+        monWrite<unknown>('post', '/superadmin/monitoring/network-overhead/topology/host-overrides', 'save host override', input),
+    resetNetworkOverheadHostOverride: (serverId: number) =>
+        monWrite<unknown>('delete', `/superadmin/monitoring/network-overhead/topology/host-overrides/${serverId}`, 'reset host override'),
 }
 
 export type NetworkOverheadRole = 'iran_ingress' | 'gateway' | 'node' | 'other'
+export type NetworkOverheadTopologyRole = NetworkOverheadRole | 'master' | 'mit'
 export type NetworkOverheadQuality = number | 'high' | 'medium' | 'low' | 'measured' | 'partial' | 'missing' | null
 export interface NetworkOverheadNode {
     panel_id: number
@@ -1047,6 +1062,119 @@ export interface NetworkOverheadSnapshotInput {
     package_gb?: number
     counter_gb?: number
     at?: string
+}
+export interface NetworkOverheadTopologyNode {
+    key: string
+    panel_id: number
+    panel_name: string | null
+    node_id: number
+    roles: NetworkOverheadTopologyRole[]
+    route_ids: string[]
+    evidence: string | null
+    confidence: NetworkOverheadQuality
+    first_seen_at: string | null
+    last_seen_at: string | null
+    stale: boolean
+    removed_at: string | null
+    confidence_note: string | null
+    fallback_server_id: number | null
+    fallback_server_name: string | null
+    fallback_confidence: NetworkOverheadQuality
+    override_reason: string | null
+    override_updated_at: string | null
+    discovered: Record<string, unknown> | null
+    effective: Record<string, unknown>
+    manual_override: Record<string, unknown> | null
+    override_stale: boolean
+}
+export interface NetworkOverheadTopologyHost {
+    key: string
+    server_id: number
+    name: string
+    hostname: string | null
+    addresses: string[]
+    roles_discovered: NetworkOverheadTopologyRole[]
+    roles_fallback: NetworkOverheadTopologyRole[]
+    roles: NetworkOverheadTopologyRole[]
+    role_evidence: { role: string; source: string; confidence: NetworkOverheadQuality; details?: unknown }[]
+    route_ids: string[]
+    confidence: NetworkOverheadQuality
+    confidence_note: string | null
+    agent_present: boolean
+    discovered_at: string | null
+    last_seen_at: string | null
+    stale: boolean
+    stale_after_hours: number | null
+    discovered: Record<string, unknown> | null
+    manual_override: Record<string, unknown> | null
+    effective: Record<string, unknown>
+    override_stale: boolean
+}
+export interface NetworkOverheadTopologyRoute {
+    id: string
+    mode: 'observed' | 'manual'
+    source_key: string
+    target_key: string | null
+    local_port: number | null
+    remote_address: string | null
+    remote_port: number | null
+    protocol: string | null
+    evidence: string | null
+    confidence: NetworkOverheadQuality
+    confidence_note?: string | null
+    first_seen_at: string | null
+    last_seen_at: string | null
+    stale: boolean
+    manual_override: boolean
+}
+export interface NetworkOverheadTopologyChange {
+    id: number
+    source_type: string
+    entity_key: string
+    kind: string
+    old_value: unknown
+    new_value: unknown
+    detected_at: string
+    acknowledged_at: string | null
+}
+export interface NetworkOverheadTopology {
+    generated_at: string
+    discovered_at?: string | null
+    stale_after_hours: number | { marzban: number; agent: number }
+    sources: unknown[]
+    hosts: NetworkOverheadTopologyHost[]
+    nodes: NetworkOverheadTopologyNode[]
+    changes: NetworkOverheadTopologyChange[]
+    routes: NetworkOverheadTopologyRoute[]
+}
+export interface NetworkOverheadNodeOverrideInput {
+    panel_id: number
+    node_id: number
+    name?: string
+    address?: string
+    port?: number
+    api_port?: number
+    protocol?: string
+    roles?: NetworkOverheadTopologyRole[]
+    route_ids?: string[]
+    reason: string
+}
+export interface NetworkOverheadHostOverrideInput {
+    server_id: number
+    name?: string
+    addresses?: string[]
+    roles?: NetworkOverheadTopologyRole[]
+    route_ids?: string[]
+    reason: string
+}
+export interface NetworkOverheadRouteInput {
+    source_key: string
+    target_key?: string
+    local_port?: number
+    remote_address?: string
+    remote_port?: number
+    protocol?: string
+    reason: string
 }
 
 // Profit page (superadmin)
