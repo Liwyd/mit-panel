@@ -6,6 +6,8 @@ sampled once per hour in the background; no traffic counter is reset here.
 from __future__ import annotations
 
 import asyncio
+import math
+from backend.services.monitoring import attribution
 import time
 from datetime import timedelta
 
@@ -75,10 +77,24 @@ def summary(conn, servers: list[dict], hours: int, at):
     start = end - timedelta(hours=hours)
     start_s, end_s = store.iso(start), store.iso(end)
     configs = {x["server_id"]: x for x in get_config(conn)}
+    _, info = attribution.plan(conn, servers, at, end - timedelta(hours=1))
+    intervals = dict(conn.execute("SELECT server_id,interval_s FROM mon_state"))
     stored_rows = conn.execute("SELECT panel_id,node_id,name,ts,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json FROM mon_overhead_node_hourly WHERE ts>=? AND ts<?", (start_s, end_s)).fetchall()
     expected_by_ts = {}
     for row in stored_rows:
-        expected_by_ts.setdefault(row["ts"], store.loads(row["mapped_coefficients_json"], {}) or {})
+        stamp = row["ts"]
+        snapshot = store.loads(row["mapped_coefficients_json"], {}) or {}
+        if expected_by_ts.setdefault(stamp, snapshot) != snapshot:
+            expected_by_ts[stamp] = {}
+    for snapshot in expected_by_ts.values():
+        seen = set()
+        duplicates = set()
+        for keys in snapshot.values():
+            duplicates.update(seen.intersection(keys))
+            seen.update(keys)
+        for sid in list(snapshot):
+            if duplicates.intersection(snapshot[sid]):
+                del snapshot[sid]
     result = []
     totals = {k: None for k in ("rx_bytes", "tx_bytes", "billed_bytes", "weighted_bytes", "raw_proxy_bytes", "raw_user_bytes", "cost_toman")}
     for server in servers:
@@ -97,9 +113,15 @@ def summary(conn, servers: list[dict], hours: int, at):
                 "user_used_bytes": row["user_used_bytes"],
                 "coefficient": coefficient, "ts": row["ts"]}]
         host_hours = {}
-        for row in conn.execute("SELECT ts,metric,avg FROM mon_rollup WHERE server_id=? AND res=3600 AND metric IN ('net_rx_bytes','net_tx_bytes') AND ts>=? AND ts<?", (sid, start_s, end_s)):
+        minimum = math.ceil(0.90 * 3600 / max(1, intervals.get(sid) or 60))
+        sparse = False
+        for row in conn.execute("SELECT ts,metric,avg,n FROM mon_rollup WHERE server_id=? AND res=3600 AND metric IN ('net_rx_bytes','net_tx_bytes') AND ts>=? AND ts<?", (sid, start_s, end_s)):
+            if row["n"] < minimum:
+                sparse |= row["ts"] in node_hours
+                continue
             host_hours.setdefault(row["ts"], {})[row["metric"]] = row["avg"]
         common_hours = sorted(ts for ts in node_hours if
+                              all(n["user_used_bytes"] is not None and n["coefficient"] > 0 for n in node_hours[ts]) and
                               {f"{n['panel_id']}:{n['node_id']}" for n in node_hours[ts]} == set((expected_by_ts.get(ts, {}).get(str(sid)) or {})) and ts in host_hours and
                               host_hours[ts].get("net_rx_bytes") is not None and host_hours[ts].get("net_tx_bytes") is not None)
         rx = sum(int(host_hours[h]["net_rx_bytes"] or 0) for h in common_hours) if common_hours else None
@@ -134,6 +156,10 @@ def summary(conn, servers: list[dict], hours: int, at):
                     "raw_user_bytes_estimate": (round(n["user_used_bytes"] / n["coefficient"])
                                                 if n["user_used_bytes"] is not None and n["coefficient"] > 0 else None),
                     "usage_bytes": n["user_used_bytes"], "weighted_bytes": n["user_used_bytes"]} for n in nodes], "hourly": []}
+        item.update(info[sid])
+        item["matched_hours"] = len(common_hours)
+        if item["mapping_reason"] == "ready" and not common_hours:
+            item["mapping_reason"] = "insufficient_samples" if sparse else "missing_data"
         result.append(item)
         is_iran_ingress = "iran_ingress" in item["roles"]
         if is_iran_ingress:
@@ -198,16 +224,18 @@ def summary(conn, servers: list[dict], hours: int, at):
     for route, ids in routes.items():
         if len(ids) > 1 and any(configs.get(i, {}).get("route_mode") == "shared" for i in ids):
             recommendations.append({"kind": "double_count_risk", "text": f"مسیر مشترک «{route}» به چند سرور وصل شده است؛ تا زمان روشن شدن مسیر، جمع آن‌ها ممکن است دوباره‌شماری شود.", "confidence": "high"})
-    if any(x["coverage"] == "missing" for x in result):
+    if any(x["coverage"] == "missing" for x in result if "iran_ingress" in x["roles"]):
         recommendations.append({"kind": "missing_data", "text": "برای بعضی سرورها داده هم‌زمان عامل یا مرزبان موجود نیست؛ مقایسه و برآورد هزینه ناقص است.", "confidence": "high"})
     ingress = [x for x in result if "iran_ingress" in x["roles"]]
-    if not ingress or any(x["coverage"] != "measured" for x in ingress):
+    windows = {tuple(p["ts"] for p in x["hourly"]) for x in ingress}
+    complete = len(windows) == 1 and all(x["coverage"] == "measured" for x in ingress)
+    if not complete:
         for key in totals:
             totals[key] = None
     elif any(x["cost_currency"] != "toman" for x in ingress):
         totals["cost_toman"] = None
     return {"generated_at": store.iso(at), "period": {"start": start_s, "end": end_s, "hours": hours},
-            "totals": {**totals, "confidence": "low" if not result else "medium", "coverage": "partial" if any(x["coverage"] == "missing" for x in result) else "measured"},
+            "totals": {**totals, "confidence": "low" if not result else "medium", "coverage": "measured" if complete else "partial"},
             "servers": result, "recommendations": recommendations, "snapshots": snapshot_views}
 
 
@@ -268,16 +296,7 @@ async def poll_nodes(at=None):
         conn.execute("DELETE FROM mon_overhead_snapshots WHERE at < ?", (store.iso(at - timedelta(days=30)),))
         conn.commit()
     with store.connect() as conn:
-        configs = get_config(conn)
-    candidates = {}
-    for cfg in configs:
-        for key, coefficient in (cfg.get("node_coefficients") or {}).items():
-            candidates.setdefault(key, []).append((cfg["server_id"], coefficient))
-    mapped_coefficients = {}
-    for key, owners in candidates.items():
-        if len(owners) == 1:
-            sid, coefficient = owners[0]
-            mapped_coefficients.setdefault(str(sid), {})[key] = coefficient
+        mapped_coefficients, _ = attribution.plan(conn, servers, at, start)
     count = 0
     for panel_id, name, url, username, password in panels:
         if not any(key.startswith(f"{panel_id}:") for values in mapped_coefficients.values() for key in values):
@@ -314,8 +333,10 @@ async def poll_nodes(at=None):
                         rx, tx = int(row.get("downlink") or 0), int(row.get("uplink") or 0)
                     except (TypeError, ValueError):
                         continue
+                    if not any(f"{panel_id}:{node_id}" in keys for keys in mapped_coefficients.values()):
+                        continue
                     user_used = user_by_node.get(node_id) if users is not None else None
-                    conn.execute("INSERT OR REPLACE INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(?,?,?,?,?,?,?,?)",
+                    conn.execute("INSERT OR IGNORE INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(?,?,?,?,?,?,?,?)",
                                  (panel_id, node_id, store.iso(start), row.get("node_name") or name, rx, tx, user_used,
                                   store.dumps(mapped_coefficients)))
                 conn.execute("DELETE FROM mon_overhead_node_hourly WHERE ts < ?", (store.iso(at - timedelta(hours=RETENTION_HOURS)),))
