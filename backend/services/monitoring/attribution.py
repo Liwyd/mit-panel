@@ -106,6 +106,7 @@ def resolve(graph, configs, changed=()):
     for sid, h in hosts.items():
         explicit = manual.get(sid, {})
         keys = set(explicit) or auto[sid]
+        candidate_keys = set(explicit) | set(auto[sid])
         reason = blocked.get(sid)
         mapping = {}
         info[sid] = {"roles": h["roles"], "role": next(iter(h["roles"]), "other")}
@@ -134,8 +135,22 @@ def resolve(graph, configs, changed=()):
             mapping[key] = coeff
         if not reason and mapping:
             mapped[str(sid)] = mapping
+        candidate_coefficients = {}
+        candidate_invalid = False
+        for key in candidate_keys:
+            n = nodes.get(key)
+            coeff = n["discovered"].get("usage_coefficient") if n else explicit.get(key)
+            if isinstance(coeff, (int, float)) and isfinite(coeff) and coeff > 0:
+                candidate_coefficients[key] = coeff
+            else:
+                candidate_coefficients[key] = None
+                candidate_invalid = True
         info[sid].update({"mapping_source": "manual" if explicit else ("auto" if keys else "none"),
-                     "mapping_reason": reason or "ready"})
+                     "mapping_reason": reason or "ready",
+                     # Candidate set is useful for a clearly labeled pooled
+                     # usage view. It must not be used as exclusive attribution.
+                     "candidate_coefficients": candidate_coefficients,
+                     "candidate_invalid": candidate_invalid})
     return mapped, info
 
 

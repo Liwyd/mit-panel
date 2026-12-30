@@ -49,6 +49,56 @@ def test_missing_or_ambiguous_mapping_is_null_not_zero(mon, server, clock):
     assert all(x["raw_proxy_bytes"] is None and x["coverage"] == "missing" for x in body["servers"])
 
 
+def test_host_ingress_hours_remain_visible_without_node_attribution(mon, server, clock):
+    ts = store.iso(clock() - timedelta(hours=1))
+    with store.connect() as conn:
+        overhead.put_config(conn, {"server_id": server.id, "roles": ["iran_ingress"],
+                                   "rx_weight": 1, "tx_weight": 0})
+        conn.execute("INSERT INTO mon_rollup VALUES(?,3600,?,'net_rx_bytes',1200,1200,1200,60)",
+                     (server.id, ts))
+        conn.execute("INSERT INTO mon_rollup VALUES(?,3600,?,'net_tx_bytes',300,300,300,60)",
+                     (server.id, ts))
+        body = overhead.summary(conn, [{"id": server.id, "name": server.name}], 1, clock())
+    row = body["servers"][0]
+    assert row["coverage"] == "missing"  # no comparison can be claimed
+    assert row["host_coverage"] == "measured"
+    assert row["attribution_coverage"] == "missing"
+    assert row["host_hours"] == 1
+    assert row["host_rx_bytes"] == 1200 and row["host_tx_bytes"] == 300
+    assert row["host_billed_bytes"] == 1200
+    assert row["hourly"] == [{"ts": ts, "rx_bytes": 1200, "tx_bytes": 300,
+                              "billed_bytes": 1200, "weighted_bytes": None,
+                              "raw_user_bytes": None, "attribution_matched": False}]
+    assert row["billed_bytes"] is None and body["totals"]["coverage"] == "partial"
+
+
+def test_pooled_ingress_is_unique_node_union_and_separate_from_strict_attribution(mon, server, clock):
+    ts = store.iso(clock() - timedelta(hours=1))
+    with store.connect() as conn:
+        overhead.put_config(conn, {"server_id": server.id, "roles": ["iran_ingress"],
+                                   "rx_weight": 1, "tx_weight": 0,
+                                   "node_coefficients": {"3:25": 1.4}})
+        for metric, value in (("net_rx_bytes", 1000), ("net_tx_bytes", 200)):
+            conn.execute("INSERT INTO mon_rollup VALUES(?,3600,?,?,?, ?, ?,60)",
+                         (server.id, ts, metric, value, value, value))
+        conn.execute("INSERT INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(3,25,?,'x',500,100,700,?)",
+                     (ts, store.dumps({str(server.id): {"3:25": 1.4},
+                                       "__pooled_ingress__": {"coefficients": {"3:25": 1.4}, "invalid": False,
+                                                              "servers": [server.id]}})))
+        body = overhead.summary(conn, [{"id": server.id, "name": server.name}], 1, clock())
+    pooled = body["pooled_ingress"]
+    assert pooled["coverage"] == "measured"
+    assert pooled["node_count"] == pooled["matched_hours"] == 1
+    assert pooled["host_billed_bytes"] == 1000
+    assert pooled["weighted_user_bytes"] == 700
+    assert pooled["raw_user_bytes"] == 500
+    assert pooled["factor"] == 2
+    assert pooled["excess_bytes"] == 500 and pooled["excess_gb"] == 0.0000005
+    # Pooled estimate is explicitly separate from the strict per-server result.
+    assert body["servers"][0]["billed_bytes"] == 1000
+    assert body["servers"][0]["raw_user_bytes"] == 500
+
+
 def test_network_overhead_api_config_and_manual_snapshot_are_superadmin_only(api, server):
     saved = api.put(f"{api.base}/network-overhead/config", json={
         "server_id": server.id, "roles": ["iran_ingress", "gateway"], "route_ids": ["route-1"],
@@ -90,7 +140,11 @@ def test_hourly_poll_checks_sudo_and_stores_raw_proxy_and_weighted_user_usage(mo
     assert __import__("asyncio").run(module.poll_nodes(clock())) == 1
     with store.connect() as conn:
         row = conn.execute("SELECT rx_bytes,tx_bytes,user_used_bytes FROM mon_overhead_node_hourly").fetchone()
+        stored = conn.execute("SELECT mapped_coefficients_json FROM mon_overhead_node_hourly").fetchone()[0]
     assert tuple(row) == (300, 100, 700)
+    assert store.loads(stored)["__pooled_ingress__"] == {
+        "coefficients": {f"{marzban_panel.id}:25": 1.4}, "invalid": False,
+        "servers": [server.id]}
 
 
 def test_parsabr_quota_uses_accumulated_package_additions_and_rejects_resets(mon, server, clock):
@@ -157,6 +211,8 @@ def test_auto_attribution_parallel_paths_shared_nodes_and_changes():
     mapped, info = resolve(graph, [{"server_id": 1, "node_coefficients": {"1:25": 1.4}}])
     assert mapped == {}
     assert info[1]["mapping_reason"] == info[2]["mapping_reason"] == "shared_node"
+    assert info[1]["candidate_coefficients"] == {"1:25": 1.4}
+    assert info[2]["candidate_coefficients"] == {"1:25": 1.4}
 
 
 def test_reject_partial_hour_and_duplicate_snapshot(mon, server, clock):

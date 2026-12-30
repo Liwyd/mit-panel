@@ -20,6 +20,7 @@ POLL_EVERY_S = 3600
 RETENTION_HOURS = 48
 OVERHEAD_ALERT_THRESHOLD = 0.5
 OVERHEAD_ALERT_HOURS = 3
+POOLED_KEY = "__pooled_ingress__"
 
 
 def get_config(conn):
@@ -81,10 +82,15 @@ def summary(conn, servers: list[dict], hours: int, at):
     intervals = dict(conn.execute("SELECT server_id,interval_s FROM mon_state"))
     stored_rows = conn.execute("SELECT panel_id,node_id,name,ts,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json FROM mon_overhead_node_hourly WHERE ts>=? AND ts<?", (start_s, end_s)).fetchall()
     expected_by_ts = {}
+    pooled_by_ts = {}
     for row in stored_rows:
         stamp = row["ts"]
         snapshot = store.loads(row["mapped_coefficients_json"], {}) or {}
-        if expected_by_ts.setdefault(stamp, snapshot) != snapshot:
+        pooled = snapshot.get(POOLED_KEY)
+        if pooled_by_ts.setdefault(stamp, pooled) != pooled:
+            pooled_by_ts[stamp] = None
+        strict_snapshot = {key: value for key, value in snapshot.items() if key != POOLED_KEY}
+        if expected_by_ts.setdefault(stamp, strict_snapshot) != strict_snapshot:
             expected_by_ts[stamp] = {}
     for snapshot in expected_by_ts.values():
         seen = set()
@@ -96,6 +102,9 @@ def summary(conn, servers: list[dict], hours: int, at):
             if duplicates.intersection(snapshot[sid]):
                 del snapshot[sid]
     result = []
+    host_hours_by_server = {}
+    host_values_by_server = {}
+    pool_servers = []
     totals = {k: None for k in ("rx_bytes", "tx_bytes", "billed_bytes", "weighted_bytes", "raw_proxy_bytes", "raw_user_bytes", "cost_toman")}
     for server in servers:
         sid = server["id"]
@@ -120,12 +129,22 @@ def summary(conn, servers: list[dict], hours: int, at):
                 sparse |= row["ts"] in node_hours
                 continue
             host_hours.setdefault(row["ts"], {})[row["metric"]] = row["avg"]
+        measured_host_hours = sorted(
+            ts for ts, values in host_hours.items()
+            if values.get("net_rx_bytes") is not None and values.get("net_tx_bytes") is not None
+        )
+        host_hours_by_server[sid] = measured_host_hours
+        host_values_by_server[sid] = host_hours
+        if "iran_ingress" in (info.get(sid, {}).get("roles") or []) and info.get(sid, {}).get("candidate_coefficients"):
+            pool_servers.append(server)
         common_hours = sorted(ts for ts in node_hours if
                               all(n["user_used_bytes"] is not None and n["coefficient"] > 0 for n in node_hours[ts]) and
                               {f"{n['panel_id']}:{n['node_id']}" for n in node_hours[ts]} == set((expected_by_ts.get(ts, {}).get(str(sid)) or {})) and ts in host_hours and
                               host_hours[ts].get("net_rx_bytes") is not None and host_hours[ts].get("net_tx_bytes") is not None)
         rx = sum(int(host_hours[h]["net_rx_bytes"] or 0) for h in common_hours) if common_hours else None
         tx = sum(int(host_hours[h]["net_tx_bytes"] or 0) for h in common_hours) if common_hours else None
+        host_rx = sum(int(host_hours[h]["net_rx_bytes"] or 0) for h in measured_host_hours) if measured_host_hours else None
+        host_tx = sum(int(host_hours[h]["net_tx_bytes"] or 0) for h in measured_host_hours) if measured_host_hours else None
         nodes = [n for h in common_hours for n in node_hours[h]]
         proxy = sum(n["rx_bytes"] + n["tx_bytes"] for n in nodes) if nodes else None
         user_complete = bool(nodes) and all(n["user_used_bytes"] is not None for n in nodes)
@@ -142,6 +161,13 @@ def summary(conn, servers: list[dict], hours: int, at):
         item = {"server_id": sid, "name": server["name"], "role": cfg.get("role", "other"), "roles": cfg.get("roles", ["other"]),
                 "route": cfg.get("route_id", ""), "route_ids": cfg.get("route_ids", []), "route_mode": cfg.get("route_mode", "shared"),
                 "rx_bytes": rx, "tx_bytes": tx, "billed_bytes": billed, "weighted_bytes": weighted,
+                # Host counters are independently measured and remain useful when
+                # node attribution is unavailable. Comparison totals above stay
+                # restricted to common host/node hours.
+                "host_rx_bytes": host_rx, "host_tx_bytes": host_tx,
+                "host_billed_bytes": (round(host_rx * rx_weight + host_tx * tx_weight)
+                                      if host_rx is not None and host_tx is not None else None),
+                "host_hours": len(measured_host_hours),
                 "raw_proxy_bytes": proxy, "raw_user_bytes": raw_user, "directional_weighted_bytes": billed,
                 "cost_toman": round(cost, 2) if cost is not None else None,
                 "cost_amount": round(cost_estimate, 2) if cost_estimate is not None else None,
@@ -151,12 +177,16 @@ def summary(conn, servers: list[dict], hours: int, at):
                 "overhead_factor": (billed / raw_user) if billed is not None and raw_user else None,
                 "overhead_pct": ((billed / raw_user - 1) * 100) if billed is not None and raw_user else None,
                 "user_usage_coverage": "measured" if user_complete else "missing",
-                "coverage": coverage, "nodes": [{**n, "proxy_bytes": n["rx_bytes"] + n["tx_bytes"],
+                "coverage": coverage,
+                "host_coverage": "measured" if measured_host_hours else "missing",
+                "attribution_coverage": "measured" if common_hours else "missing",
+                "nodes": [{**n, "proxy_bytes": n["rx_bytes"] + n["tx_bytes"],
                     "user_bytes": n["user_used_bytes"],
                     "raw_user_bytes_estimate": (round(n["user_used_bytes"] / n["coefficient"])
                                                 if n["user_used_bytes"] is not None and n["coefficient"] > 0 else None),
                     "usage_bytes": n["user_used_bytes"], "weighted_bytes": n["user_used_bytes"]} for n in nodes], "hourly": []}
-        item.update(info[sid])
+        item.update({key: value for key, value in info[sid].items()
+                     if key != "candidate_coefficients"})
         item["matched_hours"] = len(common_hours)
         if item["mapping_reason"] == "ready" and not common_hours:
             item["mapping_reason"] = "insufficient_samples" if sparse else "missing_data"
@@ -172,10 +202,90 @@ def summary(conn, servers: list[dict], hours: int, at):
                            "tx_bytes": int(host_hours[h]["net_tx_bytes"] or 0),
                            "billed_bytes": round(int(host_hours[h]["net_rx_bytes"] or 0) * rx_weight + int(host_hours[h]["net_tx_bytes"] or 0) * tx_weight),
                            "weighted_bytes": (sum(n["user_used_bytes"] for n in node_hours[h])
-                                              if all(n["user_used_bytes"] is not None for n in node_hours[h]) else None),
+                                              if h in common_hours else None),
                            "raw_user_bytes": (sum(round(n["user_used_bytes"] / n["coefficient"]) for n in node_hours[h])
-                                              if all(n["user_used_bytes"] is not None and n["coefficient"] > 0 for n in node_hours[h]) else None)}
-                          for h in common_hours]
+                                              if h in common_hours else None),
+                           "attribution_matched": h in common_hours}
+                          for h in measured_host_hours]
+    pooled = {"host_billed_bytes": None, "weighted_user_bytes": None,
+              "raw_user_bytes": None, "factor": None, "excess_bytes": None,
+              "excess_gb": None, "matched_hours": 0, "node_count": 0,
+              "coverage": "missing", "servers": [], "hourly": [],
+              "scope_note": "جمع گره‌های یکتای نامزد سرورهای ورودی؛ مصرف کاربر به سرور خاصی نسبت داده نمی‌شود."}
+    pooled_coefficients = {}
+    pooled_invalid = False
+    pooled_invalid |= any(info[server["id"]].get("candidate_invalid") for server in pool_servers)
+    for server in pool_servers:
+        candidate = info[server["id"]].get("candidate_coefficients") or {}
+        for key, coeff in candidate.items():
+            if coeff is None:
+                pooled_coefficients[key] = None
+                pooled_invalid = True
+            elif key in pooled_coefficients and pooled_coefficients[key] != coeff:
+                pooled_coefficients[key] = None
+                pooled_invalid = True
+            elif key not in pooled_coefficients:
+                pooled_coefficients[key] = coeff
+    if pool_servers and pooled_coefficients:
+        pooled["servers"] = [server["id"] for server in pool_servers]
+        pooled["node_count"] = len(pooled_coefficients)
+        matched_pool_hours = []
+        for stamp, snapshot in pooled_by_ts.items():
+            if (not snapshot or snapshot.get("invalid") or
+                    snapshot.get("servers") != pooled["servers"] or
+                    snapshot.get("coefficients") != pooled_coefficients):
+                continue
+            expected_nodes = snapshot["coefficients"]
+            rows_by_key = {}
+            for row in stored_rows:
+                if row["ts"] == stamp:
+                    rows_by_key[f"{row['panel_id']}:{row['node_id']}"] = row
+            if not set(expected_nodes).issubset(rows_by_key):
+                continue
+            rows = [rows_by_key[key] for key in expected_nodes]
+            if any(row["user_used_bytes"] is None or
+                   not isinstance(expected_nodes[key], (int, float)) or expected_nodes[key] <= 0
+                   for key, row in zip(expected_nodes, rows)):
+                continue
+            if any(stamp not in host_hours_by_server.get(server["id"], []) for server in pool_servers):
+                continue
+            matched_pool_hours.append((stamp, rows, expected_nodes))
+        if matched_pool_hours and not pooled_invalid:
+            host_total = weighted_total = raw_total = 0
+            pooled_hourly = []
+            for stamp, rows, expected_nodes in matched_pool_hours:
+                hour_host_total = 0
+                for server in pool_servers:
+                    cfg = configs.get(server["id"], {})
+                    hh = host_values_by_server[server["id"]][stamp]
+                    if hh.get("net_rx_bytes") is None or hh.get("net_tx_bytes") is None:
+                        continue
+                    hour_host_total += int(hh["net_rx_bytes"] or 0) * float(cfg.get("rx_weight", 1)) + int(hh["net_tx_bytes"] or 0) * float(cfg.get("tx_weight", 0))
+                hour_weighted = sum(int(row["user_used_bytes"]) for row in rows)
+                hour_raw = sum(round(int(row["user_used_bytes"]) / expected_nodes[key])
+                               for key, row in zip(expected_nodes, rows))
+                hour_excess = round(hour_host_total - hour_raw)
+                host_total += hour_host_total
+                weighted_total += hour_weighted
+                raw_total += hour_raw
+                pooled_hourly.append({"ts": stamp, "host_billed_bytes": round(hour_host_total),
+                                      "weighted_user_bytes": hour_weighted, "raw_user_bytes": hour_raw,
+                                      "factor": hour_host_total / hour_raw if hour_raw else None,
+                                      "excess_bytes": hour_excess,
+                                      "excess_gb": (hour_host_total - hour_raw) / 1_000_000_000})
+            pooled.update({"host_billed_bytes": round(host_total),
+                           "weighted_user_bytes": weighted_total, "raw_user_bytes": raw_total,
+                           "factor": host_total / raw_total if raw_total else None,
+                           "excess_bytes": round(host_total - raw_total),
+                           "excess_gb": (host_total - raw_total) / 1_000_000_000,
+                           "matched_hours": len(matched_pool_hours), "coverage": "measured",
+                           "hourly": pooled_hourly})
+        elif pooled_invalid:
+            pooled["coverage"] = "ambiguous_coefficients"
+        elif not matched_pool_hours:
+            pooled["coverage"] = "missing_user_or_host_data"
+    elif pool_servers:
+        pooled["coverage"] = "missing_nodes"
     snapshots = [dict(r) for r in conn.execute("SELECT * FROM mon_overhead_snapshots ORDER BY at DESC LIMIT 100")]
     snapshots.reverse()
     previous = {}
@@ -227,7 +337,7 @@ def summary(conn, servers: list[dict], hours: int, at):
     if any(x["coverage"] == "missing" for x in result if "iran_ingress" in x["roles"]):
         recommendations.append({"kind": "missing_data", "text": "برای بعضی سرورها داده هم‌زمان عامل یا مرزبان موجود نیست؛ مقایسه و برآورد هزینه ناقص است.", "confidence": "high"})
     ingress = [x for x in result if "iran_ingress" in x["roles"]]
-    windows = {tuple(p["ts"] for p in x["hourly"]) for x in ingress}
+    windows = {tuple(p["ts"] for p in x["hourly"] if p["attribution_matched"]) for x in ingress}
     complete = len(windows) == 1 and all(x["coverage"] == "measured" for x in ingress)
     if not complete:
         for key in totals:
@@ -236,7 +346,8 @@ def summary(conn, servers: list[dict], hours: int, at):
         totals["cost_toman"] = None
     return {"generated_at": store.iso(at), "period": {"start": start_s, "end": end_s, "hours": hours},
             "totals": {**totals, "confidence": "low" if not result else "medium", "coverage": "measured" if complete else "partial"},
-            "servers": result, "recommendations": recommendations, "snapshots": snapshot_views}
+            "servers": result, "pooled_ingress": pooled,
+            "recommendations": recommendations, "snapshots": snapshot_views}
 
 
 def evaluate_anomalies(conn, servers: list[dict], at) -> int:
@@ -296,10 +407,36 @@ async def poll_nodes(at=None):
         conn.execute("DELETE FROM mon_overhead_snapshots WHERE at < ?", (store.iso(at - timedelta(days=30)),))
         conn.commit()
     with store.connect() as conn:
-        mapped_coefficients, _ = attribution.plan(conn, servers, at, start)
+        mapped_coefficients, mapping_info = attribution.plan(conn, servers, at, start)
+    pooled_coefficients = {}
+    pooled_invalid = any(
+        info.get("candidate_invalid") for info in mapping_info.values()
+        if "iran_ingress" in (info.get("roles") or [])
+    )
+    for info in mapping_info.values():
+        if "iran_ingress" not in (info.get("roles") or []):
+            continue
+        for key, coeff in (info.get("candidate_coefficients") or {}).items():
+            if coeff is None:
+                pooled_coefficients[key] = None
+                pooled_invalid = True
+            elif key in pooled_coefficients and pooled_coefficients[key] != coeff:
+                pooled_coefficients[key] = None
+                pooled_invalid = True
+            elif key not in pooled_coefficients:
+                pooled_coefficients[key] = coeff
+    pooled_server_ids = sorted(
+        sid for sid, info in mapping_info.items()
+        if "iran_ingress" in (info.get("roles") or []) and info.get("candidate_coefficients")
+    )
+    pooled_snapshot = {"coefficients": pooled_coefficients, "invalid": pooled_invalid,
+                       "servers": pooled_server_ids}
     count = 0
     for panel_id, name, url, username, password in panels:
-        if not any(key.startswith(f"{panel_id}:") for values in mapped_coefficients.values() for key in values):
+        strict_nodes = {key for values in mapped_coefficients.values() for key in values
+                        if key.startswith(f"{panel_id}:")}
+        pool_nodes = {key for key in pooled_coefficients if key.startswith(f"{panel_id}:")}
+        if not strict_nodes and not pool_nodes:
             continue
         try:
             from backend.services.marzban.api import APIService
@@ -333,12 +470,16 @@ async def poll_nodes(at=None):
                         rx, tx = int(row.get("downlink") or 0), int(row.get("uplink") or 0)
                     except (TypeError, ValueError):
                         continue
-                    if not any(f"{panel_id}:{node_id}" in keys for keys in mapped_coefficients.values()):
+                    node_key = f"{panel_id}:{node_id}"
+                    if node_key not in strict_nodes and node_key not in pool_nodes:
                         continue
                     user_used = user_by_node.get(node_id) if users is not None else None
+                    stored_mapping = dict(mapped_coefficients)
+                    if pool_nodes:
+                        stored_mapping[POOLED_KEY] = pooled_snapshot
                     conn.execute("INSERT OR IGNORE INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(?,?,?,?,?,?,?,?)",
                                  (panel_id, node_id, store.iso(start), row.get("node_name") or name, rx, tx, user_used,
-                                  store.dumps(mapped_coefficients)))
+                                  store.dumps(stored_mapping)))
                 conn.execute("DELETE FROM mon_overhead_node_hourly WHERE ts < ?", (store.iso(at - timedelta(hours=RETENTION_HOURS)),))
                 conn.commit()
             count += 1
