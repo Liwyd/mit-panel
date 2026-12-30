@@ -24,6 +24,7 @@ def test_comparison_uses_only_explicit_unambiguous_nodes_and_common_hours(mon, s
     assert row["roles"] == ["gateway", "node"] and row["route_ids"] == ["shared-a"]
     assert row["rx_bytes"] == 1000 and row["tx_bytes"] == 2000
     assert row["raw_proxy_bytes"] == 700
+    assert row["raw_node_bytes"] == 700
     assert row["billed_bytes"] == 1000  # host RX only, as configured
     assert row["weighted_bytes"] == 700  # Marzban used_traffic is already coefficient-weighted
     assert row["raw_user_bytes"] == 500
@@ -67,8 +68,10 @@ def test_host_ingress_hours_remain_visible_without_node_attribution(mon, server,
     assert row["host_rx_bytes"] == 1200 and row["host_tx_bytes"] == 300
     assert row["host_billed_bytes"] == 1200
     assert row["hourly"] == [{"ts": ts, "rx_bytes": 1200, "tx_bytes": 300,
-                              "billed_bytes": 1200, "weighted_bytes": None,
-                              "raw_user_bytes": None, "attribution_matched": False}]
+                              "billed_bytes": 1200, "host_billed_bytes": 1200,
+                              "weighted_bytes": None, "weighted_user_bytes": None,
+                              "raw_node_bytes": None, "raw_user_bytes": None,
+                              "attribution_matched": False}]
     assert row["billed_bytes"] is None and body["totals"]["coverage"] == "partial"
 
 
@@ -87,7 +90,8 @@ def test_pooled_ingress_is_unique_node_union_and_separate_from_strict_attributio
                              (ingress.id, ts, metric, value, value, value))
         conn.execute("INSERT INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(3,25,?,'x',500,100,700,?)",
                      (ts, store.dumps({str(server.id): {"3:25": 1.4}, str(other.id): {"3:25": 1.4},
-                                       "__pooled_ingress__": {"coefficients": {"3:25": 1.4}, "invalid": False,
+                                       "__pooled_ingress__": {"coefficients": {"3:25": 1.4},
+                                                              "invalid": True,
                                                               "servers": sorted([server.id, other.id])}})))
         body = overhead.summary(conn, [{"id": other.id, "name": other.name},
                                        {"id": server.id, "name": server.name}], 1, clock())
@@ -96,12 +100,42 @@ def test_pooled_ingress_is_unique_node_union_and_separate_from_strict_attributio
     assert pooled["node_count"] == pooled["matched_hours"] == 1
     assert pooled["host_billed_bytes"] == 2000
     assert pooled["weighted_user_bytes"] == 700
-    assert pooled["raw_user_bytes"] == 500
-    assert pooled["factor"] == 4
+    assert pooled["raw_node_bytes"] == 600
+    assert pooled["weighted_user_bytes"] == 700
+    assert pooled["factor"] == 2000 / 600
+    assert round(pooled["overhead_pct"], 2) == 233.33
     assert pooled["servers"] == [other.id, server.id]
     assert pooled["hourly"][0]["host_billed_bytes"] == 2000
-    assert pooled["excess_bytes"] == 1500 and pooled["excess_gb"] == 0.0000015
+    assert pooled["excess_bytes"] == 1400 and pooled["excess_gb"] == 0.0000014
+    assert pooled["sources"] == {"raw_node_bytes": "marzban_nodes_usage",
+                                  "weighted_user_bytes": "marzban_users_usage",
+                                  "host_billed_bytes": "agent_host_network_rollup"}
     # The shared node appears once in the pooled denominator despite two hosts.
+
+
+def test_pooled_points_keep_window_gaps_and_zero_raw_denominator_null(mon, server, clock):
+    end = clock().replace(minute=0, second=0, microsecond=0)
+    ts = store.iso(end - timedelta(hours=2))
+    with store.connect() as conn:
+        overhead.put_config(conn, {"server_id": server.id, "roles": ["iran_ingress"],
+                                   "node_coefficients": {"3:25": 1.4}})
+        for metric, value in (("net_rx_bytes", 400), ("net_tx_bytes", 0)):
+            conn.execute("INSERT INTO mon_rollup VALUES(?,3600,?,?,?, ?, ?,60)",
+                         (server.id, ts, metric, value, value, value))
+        conn.execute("INSERT INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(3,25,?,'x',0,0,NULL,?)",
+                     (ts, store.dumps({"__pooled_ingress__": {
+                         "nodes": ["3:25"], "servers": [server.id]}})))
+        body = overhead.summary(conn, [{"id": server.id, "name": server.name}], 3, clock())
+    pooled = body["pooled_ingress"]
+    assert len(pooled["hourly"]) == 3
+    point = pooled["hourly"][1]
+    assert point["ts"] == ts and point["coverage"] == "measured"
+    assert point["raw_node_bytes"] == 0 and point["host_billed_bytes"] == 400
+    assert point["weighted_user_bytes"] is None and point["weighted_coverage"] == "missing"
+    assert point["factor"] is None and point["overhead_pct"] is None
+    assert all(pooled["hourly"][i]["coverage"] == "missing" for i in (0, 2))
+    assert pooled["matched_hours"] == 1 and pooled["raw_node_bytes"] == 0
+    assert pooled["factor"] is None and pooled["overhead_pct"] is None
 
 
 def test_network_overhead_api_config_and_manual_snapshot_are_superadmin_only(api, server):
@@ -128,7 +162,8 @@ def test_hourly_poll_checks_sudo_and_stores_raw_proxy_and_weighted_user_usage(mo
 
         async def get_nodes_usage(self, start, end):
             assert end == "2026-12-12T07:59:59"
-            return [{"node_id": 25, "node_name": "node 25", "downlink": 300, "uplink": 100}]
+            return [{"node_id": 25, "node_name": "node 25", "downlink": 300, "uplink": 100},
+                    {"node_id": 26, "node_name": "node 26", "uplink": 50}]
 
         async def get_admins(self):
             return [{"username": "sudo", "is_sudo": True}]
@@ -141,14 +176,17 @@ def test_hourly_poll_checks_sudo_and_stores_raw_proxy_and_weighted_user_usage(mo
     monkeypatch.setattr(module, "_last_poll", 0)
     with store.connect() as conn:
         overhead.put_config(conn, {"server_id": server.id, "roles": ["iran_ingress"],
-                                   "node_coefficients": {f"{marzban_panel.id}:25": 1.4}})
+                                   "node_coefficients": {f"{marzban_panel.id}:25": 1.4,
+                                                         f"{marzban_panel.id}:26": 1.4}})
     assert __import__("asyncio").run(module.poll_nodes(clock())) == 1
     with store.connect() as conn:
-        row = conn.execute("SELECT rx_bytes,tx_bytes,user_used_bytes FROM mon_overhead_node_hourly").fetchone()
-        stored = conn.execute("SELECT mapped_coefficients_json FROM mon_overhead_node_hourly").fetchone()[0]
-    assert tuple(row) == (300, 100, 700)
+        rows = conn.execute("SELECT node_id,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json "
+                            "FROM mon_overhead_node_hourly ORDER BY node_id").fetchall()
+    assert len(rows) == 1 and rows[0]["node_id"] == 25
+    assert tuple(rows[0][k] for k in ("rx_bytes", "tx_bytes", "user_used_bytes")) == (300, 100, 700)
+    stored = rows[0]["mapped_coefficients_json"]
     assert store.loads(stored)["__pooled_ingress__"] == {
-        "coefficients": {f"{marzban_panel.id}:25": 1.4}, "invalid": False,
+        "nodes": [f"{marzban_panel.id}:25", f"{marzban_panel.id}:26"],
         "servers": [server.id]}
 
 
