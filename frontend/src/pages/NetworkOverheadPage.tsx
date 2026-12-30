@@ -204,6 +204,75 @@ function Trend({ servers }: { servers: NetworkOverheadData["servers"] }) {
   );
 }
 
+type PooledIngress = NonNullable<NetworkOverheadData["pooled_ingress"]>;
+
+function PooledTrend({ points }: { points: PooledIngress["hourly"] }) {
+  if (!points.length) {
+    return (
+      <p className="pf-caption py-5 text-center text-muted-foreground">
+        برای نمودار تجمیعی، ساعت‌های منطبق کافی در دسترس نیست.
+      </p>
+    );
+  }
+  const max = Math.max(
+    1,
+    ...points.flatMap((point) => [
+      point.host_billed_bytes,
+      point.weighted_user_bytes,
+      point.raw_user_bytes,
+    ]).filter((value): value is number => value !== null),
+  );
+  const keys = ["host_billed_bytes", "weighted_user_bytes", "raw_user_bytes"] as const;
+  const colors = ["text-sky-500", "text-violet-500", "text-emerald-500"];
+  const line = (key: (typeof keys)[number]) => {
+    let active = false;
+    return points.map((point, index) => {
+      const value = point[key];
+      if (value === null) {
+        active = false;
+        return "";
+      }
+      const x = points.length < 2 ? 50 : (index * 100) / (points.length - 1);
+      const y = 98 - (value / max) * 88;
+      const command = active ? "L" : "M";
+      active = true;
+      return `${command}${x},${y}`;
+    }).filter(Boolean).join(" ");
+  };
+  return (
+    <div className="mt-4 rounded-xl border border-border p-3">
+      <div className="mb-2 flex flex-wrap items-center gap-4 pf-caption">
+        <b>روند ساعتی مجموعه‌ی انتخاب‌شده</b>
+        {keys.map((key, index) => (
+          <span key={key} className="flex items-center gap-1.5">
+            <i className={`h-2 w-5 rounded ${colors[index].replace("text-", "bg-")}`} />
+            {index === 0 ? "حجم تخمینی میزبان" : index === 1 ? "حجم ثبت‌شده‌ی مارزبان (ضریب‌دار)" : "مصرف خام تخمینی"}
+          </span>
+        ))}
+      </div>
+      <div className="mb-1 flex justify-end pf-caption text-muted-foreground">بیشینه‌ی نمودار: {fa(gb(max))} GB</div>
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-36 w-full rounded-xl bg-muted/30 p-2" role="img" aria-label="روند ساعتی برآورد تجمیعی مسیر ورودی">
+        {keys.map((key, index) => (
+          <g key={key} className={colors[index]}>
+            <path d={line(key)} fill="none" stroke="currentColor" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+            {points.map((point, pointIndex) => {
+              const value = point[key];
+              if (value === null) return null;
+              const x = points.length < 2 ? 50 : (pointIndex * 100) / (points.length - 1);
+              const y = 98 - (value / max) * 88;
+              return <circle key={`${point.ts}:${key}`} cx={x} cy={y} r="0.8" fill="currentColor"><title>{new Date(point.ts).toLocaleString("fa-IR")} · {fa(gb(value))} GB</title></circle>;
+            })}
+          </g>
+        ))}
+      </svg>
+      <div className="mt-2 flex justify-between pf-caption text-muted-foreground">
+        <span>{new Date(points[0].ts).toLocaleString("fa-IR")}</span>
+        <span>{new Date(points[points.length - 1].ts).toLocaleString("fa-IR")}</span>
+      </div>
+    </div>
+  );
+}
+
 function emptyConfig(id: number): NetworkOverheadServerConfig {
   return {
     server_id: id,
@@ -304,6 +373,9 @@ export default function NetworkOverheadPage({
     }
   };
   const totals = data?.totals;
+  const pooledServerNames = (data?.pooled_ingress?.servers ?? []).map(
+    (id) => data?.servers.find((server) => server.server_id === id)?.name ?? `سرور ${fa(id)}`,
+  );
   return (
     <PageLayout>
       <main
@@ -407,20 +479,24 @@ export default function NetworkOverheadPage({
             </div>
             <div className="grid gap-4 xl:grid-cols-[1.4fr_1fr]">
               <SectionCard
-                title="برآورد تجمیعی مسیر ورودی"
-                subtitle="مقایسه‌ی حجم میزبان با مصرف خام کاربرانِ مجموعه‌ی نودهای یکتا؛ جدا از اعداد سخت‌گیرانه‌ی ساعات منطبق"
+                title="برآورد تجمیعی مسیر ورودی (تخمینی)"
+                subtitle="مقایسه‌ی حجم تخمینی میزبان با مصرف ثبت‌شده‌ی مارزبان و برآورد خام کاربران؛ جدا از اعداد سخت‌گیرانه‌ی ساعات منطبق"
               >
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">صورتحساب میزبان</span>
+                    <span className="pf-caption text-muted-foreground">حجم تخمینی میزبان</span>
                     <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.host_billed_bytes)} GB</div>
                   </div>
                   <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">مصرف خام کاربران یکتا</span>
+                    <span className="pf-caption text-muted-foreground">مصرف ثبت‌شده‌ی مارزبان (ضریب‌دار)</span>
+                    <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.weighted_user_bytes)} GB</div>
+                  </div>
+                  <div className="rounded-xl bg-muted/40 p-4">
+                    <span className="pf-caption text-muted-foreground">برآورد مصرف خام کاربران یکتا</span>
                     <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.raw_user_bytes)} GB</div>
                   </div>
                   <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">اختلاف میزبان و کاربران</span>
+                    <span className="pf-caption text-muted-foreground">اختلاف تخمینی میزبان و مصرف خام</span>
                     <div className="mt-2 text-xl font-black" dir="ltr">
                       {data?.pooled_ingress?.excess_gb == null
                         ? "—"
@@ -428,17 +504,22 @@ export default function NetworkOverheadPage({
                     </div>
                   </div>
                   <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">نسبت میزبان به مصرف کاربر</span>
-                    <div className="mt-2 text-xl font-black">{data?.pooled_ingress?.factor == null ? "—" : `${fa(data.pooled_ingress.factor)}×`}</div>
+                    <span className="pf-caption text-muted-foreground">نسبت تخمینی به حجم ثبت‌شده‌ی مارزبان</span>
+                    <div className="mt-2 text-xl font-black">{ratioText(data?.pooled_ingress?.host_billed_bytes, data?.pooled_ingress?.weighted_user_bytes)}</div>
+                  </div>
+                  <div className="rounded-xl bg-muted/40 p-4">
+                    <span className="pf-caption text-muted-foreground">نسبت تخمینی به مصرف خام کاربران</span>
+                    <div className="mt-2 text-xl font-black">{ratioText(data?.pooled_ingress?.host_billed_bytes, data?.pooled_ingress?.raw_user_bytes)}</div>
                   </div>
                 </div>
                 <p className="mt-3 pf-caption text-muted-foreground">
-                  پوشش {qualityText(data?.pooled_ingress?.coverage)} · ساعت منطبق {data?.pooled_ingress?.matched_hours == null ? "—" : fa(data.pooled_ingress.matched_hours)} · نود یکتا {data?.pooled_ingress?.node_count == null ? "—" : fa(data.pooled_ingress.node_count)}
+                  پوشش {qualityText(data?.pooled_ingress?.coverage)} · ساعت منطبق {data?.pooled_ingress?.matched_hours == null ? "—" : fa(data.pooled_ingress.matched_hours)} · نود یکتا {data?.pooled_ingress?.node_count == null ? "—" : fa(data.pooled_ingress.node_count)} · سرورها {pooledServerNames.join("، ") || "—"}
                 </p>
                 <p className="mt-2 flex gap-2 pf-caption text-amber-700">
                   <AlertTriangle className="h-4 w-4 shrink-0" />
-                  این عدد یک برآورد تجمیعی برای مشاهده‌ی اختلاف کلی است و به سرور خاصی نسبت داده نمی‌شود؛ تصمیم ضریب یا هزینه بر اساس آن نگیرید. {data?.pooled_ingress?.scope_note ?? "در نبود داده‌ی کامل، مقدار خالی می‌ماند."}
+                  این برآورد برای مجموع ورودی‌هاست. اختلاف می‌تواند شامل ترافیک جانبی باشد و میزان قطعی پکت‌لاس یا مبلغ فاکتور نیست.
                 </p>
+                <PooledTrend points={data?.pooled_ingress?.hourly ?? []} />
               </SectionCard>
               <SectionCard
                 title="روند ترافیک"

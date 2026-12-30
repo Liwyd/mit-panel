@@ -1045,6 +1045,16 @@ export interface NetworkOverheadData {
         node_count: number | null
         coverage: NetworkOverheadQuality
         scope_note: string | null
+        servers: number[]
+        hourly: {
+            ts: string
+            host_billed_bytes: number | null
+            weighted_user_bytes: number | null
+            raw_user_bytes: number | null
+            factor: number | null
+            excess_bytes: number | null
+            excess_gb: number | null
+        }[]
     } | null
     totals: {
         rx_bytes: number | null
