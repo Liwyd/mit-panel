@@ -127,83 +127,79 @@ function Metric({
 }
 
 function Trend({ servers }: { servers: NetworkOverheadData["servers"] }) {
-  const points = useMemo(() => {
-    const all = new Map<string, { billed: number; weighted: number | null }>();
-    for (const s of servers)
-      for (const p of s.hourly ?? []) {
-        const v = all.get(p.ts) ?? { billed: 0, weighted: 0 };
-        v.billed += p.billed_bytes;
-        if (p.weighted_bytes === null) v.weighted = null;
-        else if (v.weighted !== null) v.weighted += p.weighted_bytes;
-        all.set(p.ts, v);
-      }
-    return [...all.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(-48);
-  }, [servers]);
-  if (!points.length)
-    return (
-      <p className="pf-caption py-10 text-center text-muted-foreground">
-        هنوز داده‌ی روندی برای این بازه ثبت نشده است.
-      </p>
-    );
-  const weightedComplete = points.every(([, v]) => v.weighted !== null);
-  const max = Math.max(
-    1,
-    ...points.flatMap(([, v]) => [
-      v.billed,
-      ...(v.weighted === null ? [] : [v.weighted]),
-    ]),
+  const [serverId, setServerId] = useState<number | null>(null);
+  const selected = servers.find((server) => server.server_id === serverId)
+    ?? servers.find((server) => server.roles.includes("iran_ingress"))
+    ?? servers[0];
+  const points = useMemo(
+    () => [...(selected?.hourly ?? [])].sort((a, b) => a.ts.localeCompare(b.ts)),
+    [selected],
   );
-  const poly = (key: "billed" | "weighted") =>
-    points
-      .map(
-        ([, v], i) =>
-          `${points.length < 2 ? 50 : (i * 100) / (points.length - 1)},${98 - ((v[key] ?? 0) / max) * 88}`,
-      )
-      .join(" ");
+  const max = Math.max(1, ...points.flatMap((p) =>
+    [p.rx_bytes, p.tx_bytes, p.billed_bytes, p.weighted_bytes]
+      .filter((v): v is number => v !== null && v !== undefined),
+  ));
+  const line = (key: "rx_bytes" | "tx_bytes" | "billed_bytes" | "weighted_bytes") => {
+    let active = false;
+    return points.map((point, i) => {
+      const value = point[key];
+      if (value === null || value === undefined) {
+        active = false;
+        return "";
+      }
+      const x = points.length < 2 ? 50 : (i * 100) / (points.length - 1);
+      const y = 98 - (value / max) * 88;
+      const command = active ? "L" : "M";
+      active = true;
+      return `${command}${x},${y}`;
+    }).filter(Boolean).join(" ");
+  };
   return (
     <div>
-      <div className="mb-3 flex gap-4 pf-caption">
-        <span className="flex items-center gap-1.5">
-          <i className="h-2 w-5 rounded bg-sky-500" />
-          خام صورتحسابی
-        </span>
-        <span className="flex items-center gap-1.5">
-          <i className="h-2 w-5 rounded bg-violet-500" />
-          وزن‌دار{weightedComplete ? "" : " · داده ناقص"}
-        </span>
+      <div className="mb-3 flex flex-wrap items-center gap-4 pf-caption">
+        <label className="flex items-center gap-2">
+          سرور
+          <select aria-label="سرور روند ترافیک" className="rounded border border-input bg-card px-2 py-1" value={selected?.server_id ?? ""} onChange={(e) => setServerId(Number(e.target.value))}>
+            {servers.map((server) => <option key={server.server_id} value={server.server_id}>{server.name}</option>)}
+          </select>
+        </label>
+        <span className="flex items-center gap-1.5"><i className="h-2 w-5 rounded bg-sky-500" />ورودی خام</span>
+        <span className="flex items-center gap-1.5"><i className="h-2 w-5 rounded bg-emerald-500" />خروجی خام</span>
+        <span className="flex items-center gap-1.5"><i className="h-2 w-5 rounded bg-amber-500" />صورتحسابی</span>
+        <span className="flex items-center gap-1.5"><i className="h-2 w-5 rounded bg-violet-500" />وزن‌دار</span>
       </div>
+      <p className="mb-2 pf-caption text-muted-foreground">ترافیک خام از شمارنده‌ی همان میزبان است. خط وزن‌دار فقط در ساعت‌های دارای انتساب کامل نمایش داده می‌شود؛ فاصله‌ی خط یعنی داده‌ی آن ساعت اندازه‌گیری یا محاسبه نشده است.</p>
+      {!points.length ? (
+        <p className="pf-caption py-10 text-center text-muted-foreground">برای این سرور در بازه‌ی انتخاب‌شده داده‌ی ساعتی موجود نیست.</p>
+      ) : <>
+      <div className="mb-1 flex justify-end pf-caption text-muted-foreground">بیشینه‌ی نمودار: {fa(gb(max))} GB</div>
       <svg
         viewBox="0 0 100 100"
         preserveAspectRatio="none"
         className="h-48 w-full overflow-visible rounded-xl bg-muted/30 p-2"
         role="img"
-        aria-label="روند ترافیک خام صورتحسابی و وزن‌دار"
+        aria-label={`روند ساعتی ترافیک سرور ${selected?.name ?? ""}`}
       >
-        <polyline
-          points={poly("billed")}
-          fill="none"
-          stroke="currentColor"
-          className="text-sky-500"
-          strokeWidth="1.6"
-          vectorEffect="non-scaling-stroke"
-        />
-        {weightedComplete && (
-          <polyline
-            points={poly("weighted")}
-            fill="none"
-            stroke="currentColor"
-            className="text-violet-500"
-            strokeWidth="1.6"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
+        {(["rx_bytes", "tx_bytes", "billed_bytes", "weighted_bytes"] as const).map((key, index) => (
+          <g key={key} className={["text-sky-500", "text-emerald-500", "text-amber-500", "text-violet-500"][index]}>
+            <path d={line(key)} fill="none" stroke="currentColor" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+            {points.map((point, i) => {
+              const value = point[key];
+              if (value === null || value === undefined) return null;
+              const x = points.length < 2 ? 50 : (i * 100) / (points.length - 1);
+              const y = 98 - (value / max) * 88;
+              return <circle key={`${point.ts}:${key}`} cx={x} cy={y} r="0.8" fill="currentColor"><title>{new Date(point.ts).toLocaleString("fa-IR")} · {fa(gb(value))} GB</title></circle>;
+            })}
+          </g>
+        ))}
       </svg>
       <div className="mt-2 flex justify-between pf-caption text-muted-foreground">
-        <span>{new Date(points[0][0]).toLocaleString("fa-IR")}</span>
+        <span>{new Date(points[0].ts).toLocaleString("fa-IR")}</span>
         <span>
-          {new Date(points[points.length - 1][0]).toLocaleString("fa-IR")}
+          {new Date(points[points.length - 1].ts).toLocaleString("fa-IR")}
         </span>
       </div>
+      </>}
     </div>
   );
 }
@@ -411,8 +407,42 @@ export default function NetworkOverheadPage({
             </div>
             <div className="grid gap-4 xl:grid-cols-[1.4fr_1fr]">
               <SectionCard
+                title="برآورد تجمیعی مسیر ورودی"
+                subtitle="مقایسه‌ی حجم میزبان با مصرف خام کاربرانِ مجموعه‌ی نودهای یکتا؛ جدا از اعداد سخت‌گیرانه‌ی ساعات منطبق"
+              >
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-xl bg-muted/40 p-4">
+                    <span className="pf-caption text-muted-foreground">صورتحساب میزبان</span>
+                    <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.host_billed_bytes)} GB</div>
+                  </div>
+                  <div className="rounded-xl bg-muted/40 p-4">
+                    <span className="pf-caption text-muted-foreground">مصرف خام کاربران یکتا</span>
+                    <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.raw_user_bytes)} GB</div>
+                  </div>
+                  <div className="rounded-xl bg-muted/40 p-4">
+                    <span className="pf-caption text-muted-foreground">اختلاف میزبان و کاربران</span>
+                    <div className="mt-2 text-xl font-black" dir="ltr">
+                      {data?.pooled_ingress?.excess_gb == null
+                        ? "—"
+                        : `${data.pooled_ingress.excess_gb > 0 ? "+" : ""}${fa(data.pooled_ingress.excess_gb)} GB`}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-muted/40 p-4">
+                    <span className="pf-caption text-muted-foreground">نسبت میزبان به مصرف کاربر</span>
+                    <div className="mt-2 text-xl font-black">{data?.pooled_ingress?.factor == null ? "—" : `${fa(data.pooled_ingress.factor)}×`}</div>
+                  </div>
+                </div>
+                <p className="mt-3 pf-caption text-muted-foreground">
+                  پوشش {qualityText(data?.pooled_ingress?.coverage)} · ساعت منطبق {data?.pooled_ingress?.matched_hours == null ? "—" : fa(data.pooled_ingress.matched_hours)} · نود یکتا {data?.pooled_ingress?.node_count == null ? "—" : fa(data.pooled_ingress.node_count)}
+                </p>
+                <p className="mt-2 flex gap-2 pf-caption text-amber-700">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  این عدد یک برآورد تجمیعی برای مشاهده‌ی اختلاف کلی است و به سرور خاصی نسبت داده نمی‌شود؛ تصمیم ضریب یا هزینه بر اساس آن نگیرید. {data?.pooled_ingress?.scope_note ?? "در نبود داده‌ی کامل، مقدار خالی می‌ماند."}
+                </p>
+              </SectionCard>
+              <SectionCard
                 title="روند ترافیک"
-                subtitle="مجموعه‌ی داده‌های سرورها در بازه‌ی انتخاب‌شده"
+                subtitle="داده‌ی ساعتی سرور انتخاب‌شده؛ برای جلوگیری از جمع‌زدن شمارنده‌های هم‌پوشان"
               >
                 <Trend servers={data?.servers ?? []} />
               </SectionCard>
@@ -495,13 +525,13 @@ export default function NetworkOverheadPage({
                     <tr className="border-b border-border text-muted-foreground">
                       <th className="p-3">سرور / مسیر</th>
                       <th>نقش</th>
-                      <th>ورودی خام</th>
+                      <th>ورودی خام میزبان</th>
                       <th>خام نود پروکسی</th>
                       <th>خام مصرف کاربران</th>
                       <th>سربار صورتحسابی / کاربران</th>
                       <th>هزینه / حجم وزن‌دار</th>
-                      <th>خروجی خام</th>
-                      <th>صورتحسابی</th>
+                      <th>خروجی خام میزبان</th>
+                      <th>صورتحسابیِ ساعت منطبق</th>
                       <th>وزن‌دار</th>
                       <th>اطمینان</th>
                       <th>پوشش مصرف کاربران</th>
@@ -524,8 +554,12 @@ export default function NetworkOverheadPage({
                               <span className="font-bold">وضعیت انتساب: </span>
                               {mappingReasonText(s.mapping_reason)}
                               <div className="mt-1 text-muted-foreground">
+                                پوشش میزبان: {qualityText(s.host_coverage)} ·
+                                ساعت دارای شمارنده {s.host_hours == null ? "—" : fa(s.host_hours)}
+                              </div>
+                              <div className="mt-1 text-muted-foreground">
                                 منبع {mappingSourceText(s.mapping_source)} ·
-                                ساعت کامل منطبق{" "}
+                                ساعت منطبق برای انتساب{" "}
                                 {s.matched_hours == null
                                   ? "—"
                                   : fa(s.matched_hours)}
@@ -549,7 +583,7 @@ export default function NetworkOverheadPage({
                             .map((r) => roleNames[r])
                             .join("، ") || roleNames.other}
                         </td>
-                        <td dir="ltr">{gbText(s.rx_bytes)} GB</td>
+                        <td dir="ltr">{gbText(s.host_rx_bytes)} GB</td>
                         <td dir="ltr">{gbText(s.raw_proxy_bytes)} GB</td>
                         <td dir="ltr">{gbText(s.raw_user_bytes)} GB</td>
                         <td dir="ltr">
@@ -563,7 +597,7 @@ export default function NetworkOverheadPage({
                             ? `${fa(s.cost_amount / gb(s.weighted_bytes))} ${s.cost_currency}/GB`
                             : "—"}
                         </td>
-                        <td dir="ltr">{gbText(s.tx_bytes)} GB</td>
+                        <td dir="ltr">{gbText(s.host_tx_bytes)} GB</td>
                         <td dir="ltr">{gbText(s.billed_bytes)} GB</td>
                         <td dir="ltr">{gbText(s.weighted_bytes)} GB</td>
                         <td>

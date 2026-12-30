@@ -978,9 +978,9 @@ export interface NetworkOverheadNode {
 }
 export interface NetworkOverheadPoint {
     ts: string
-    rx_bytes: number
-    tx_bytes: number
-    billed_bytes: number
+    rx_bytes: number | null
+    tx_bytes: number | null
+    billed_bytes: number | null
     weighted_bytes: number | null
     raw_user_bytes?: number | null
 }
@@ -994,6 +994,9 @@ export interface NetworkOverheadServer {
     rx_bytes: number | null
     tx_bytes: number | null
     billed_bytes: number | null
+    host_rx_bytes?: number | null
+    host_tx_bytes?: number | null
+    host_billed_bytes?: number | null
     weighted_bytes: number | null
     raw_proxy_bytes: number | null
     raw_user_bytes?: number | null
@@ -1001,7 +1004,10 @@ export interface NetworkOverheadServer {
     overhead_pct?: number | null
     mapping_reason?: string | null
     mapping_source?: string | null
+    host_hours?: number | null
     matched_hours?: number | null
+    host_coverage?: NetworkOverheadQuality
+    attribution_coverage?: NetworkOverheadQuality
     weighted_vs_billed_ratio?: number | null
     user_usage_coverage?: NetworkOverheadQuality
     cost_toman: number | null
@@ -1028,6 +1034,18 @@ export interface NetworkOverheadSnapshot {
 export interface NetworkOverheadData {
     generated_at: string
     period: { start: string; end: string; hours: number }
+    pooled_ingress?: {
+        host_billed_bytes: number | null
+        weighted_user_bytes: number | null
+        raw_user_bytes: number | null
+        factor: number | null
+        excess_bytes: number | null
+        excess_gb: number | null
+        matched_hours: number | null
+        node_count: number | null
+        coverage: NetworkOverheadQuality
+        scope_note: string | null
+    } | null
     totals: {
         rx_bytes: number | null
         tx_bytes: number | null
