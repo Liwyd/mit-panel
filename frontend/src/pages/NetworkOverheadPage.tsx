@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -41,6 +41,7 @@ const qualityText = (value: number | string | null | undefined) => {
   if (value === "measured") return "اندازه‌گیری‌شده";
   if (value === "partial") return "ناقص";
   if (value === "missing") return "داده موجود نیست";
+  if (value === "missing_nodes_or_host_data") return "داده‌ی نود یا میزبان ناقص است";
   return "—";
 };
 const mappingReasonText = (value: string | null | undefined) => {
@@ -205,8 +206,36 @@ function Trend({ servers }: { servers: NetworkOverheadData["servers"] }) {
 }
 
 type PooledIngress = NonNullable<NetworkOverheadData["pooled_ingress"]>;
+type PooledPoint = PooledIngress["hourly"][number];
 
-function PooledTrend({ points }: { points: PooledIngress["hourly"] }) {
+const tehranTime = (ts: string) =>
+  new Date(ts).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" });
+const pctText = (value: number | null | undefined) =>
+  value == null ? "—" : `${value > 0 ? "+" : ""}${fa(value)}٪`;
+const factorText = (value: number | null | undefined) =>
+  value == null ? "—" : new Intl.NumberFormat("fa-IR", { minimumFractionDigits: 2, maximumFractionDigits: 3 }).format(value);
+const sourceLabel = (value: string | null | undefined) => {
+  const labels: Record<string, string> = {
+    marzban_nodes_usage: "Marzban · شمارنده‌ی RX + TX نودهای یکتا",
+    marzban_users_usage: "Marzban · مصرف کاربر با ضریب ثبت‌شده",
+    agent_host_network_rollup: "عامل مانیتورینگ · شمارنده‌ی RX/TX میزبان",
+  };
+  return value ? (labels[value] ?? value) : "منبع ثبت نشده";
+};
+
+function PooledTrend({ points, windowHours }: { points: PooledPoint[]; windowHours: number }) {
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const chartRef = useRef<HTMLDivElement>(null);
+  const [chartWidth, setChartWidth] = useState(0);
+  useEffect(() => {
+    const element = chartRef.current;
+    if (!element) return;
+    const measure = () => setChartWidth(element.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [points.length]);
   if (!points.length) {
     return (
       <p className="pf-caption py-5 text-center text-muted-foreground">
@@ -217,58 +246,92 @@ function PooledTrend({ points }: { points: PooledIngress["hourly"] }) {
   const max = Math.max(
     1,
     ...points.flatMap((point) => [
-      point.host_billed_bytes,
+      point.raw_node_bytes,
       point.weighted_user_bytes,
-      point.raw_user_bytes,
-    ]).filter((value): value is number => value !== null),
+      point.host_billed_bytes,
+    ]).filter((value): value is number => value !== null && value !== undefined),
   );
-  const keys = ["host_billed_bytes", "weighted_user_bytes", "raw_user_bytes"] as const;
-  const colors = ["text-sky-500", "text-violet-500", "text-emerald-500"];
+  const maxPct = Math.max(1, ...points.flatMap((point) => point.overhead_pct == null ? [] : [Math.abs(point.overhead_pct)]));
+  const keys = ["raw_node_bytes", "weighted_user_bytes", "host_billed_bytes", "overhead_pct"] as const;
+  const labels = ["ترافیک خام نودهای Marzban", "مصرف وزن‌دار کاربران", "حجم تخمینی مرکز داده", "سربار نسبت به خام"];
+  const colors = ["text-sky-500", "text-violet-500", "text-emerald-500", "text-rose-500"];
+  const width = chartWidth || 800;
+  const plotLeft = 8;
+  const plotRight = Math.max(plotLeft + 1, width - 58);
+  const xFor = (index: number) => points.length < 2
+    ? (plotLeft + plotRight) / 2
+    : plotLeft + (index * (plotRight - plotLeft)) / (points.length - 1);
+  const formatMetric = (value: number | null, percent = false) =>
+    value === null ? "—" : percent ? pctText(value) : `${fa(gb(value))} GB`;
+  const tooltip = (point: PooledPoint) =>
+    `${tehranTime(point.ts)} · خام ${formatMetric(point.raw_node_bytes)} · وزن‌دار ${formatMetric(point.weighted_user_bytes)} · مرکز داده ${formatMetric(point.host_billed_bytes)} · اختلاف ${formatMetric(point.excess_bytes)} · سربار ${pctText(point.overhead_pct)} · ضریب ${point.factor == null ? "—" : `${factorText(point.factor)}×`}`;
+  const lastMeasuredIndex = points.map((point) => point.raw_node_bytes !== null).lastIndexOf(true);
+  const activePoint = points[Math.min(selectedIndex ?? Math.max(0, lastMeasuredIndex), points.length - 1)];
   const line = (key: (typeof keys)[number]) => {
     let active = false;
     return points.map((point, index) => {
       const value = point[key];
-      if (value === null) {
+      if (value === null || value === undefined) {
         active = false;
         return "";
       }
-      const x = points.length < 2 ? 50 : (index * 100) / (points.length - 1);
-      const y = 98 - (value / max) * 88;
+      const x = xFor(index);
+      const y = key === "overhead_pct" ? 54 - (value / maxPct) * 42 : 98 - (value / max) * 88;
       const command = active ? "L" : "M";
       active = true;
       return `${command}${x},${y}`;
     }).filter(Boolean).join(" ");
   };
   return (
-    <div className="mt-4 rounded-xl border border-border p-3">
+    <div className="mt-4 rounded-xl border border-border p-3 sm:p-4">
       <div className="mb-2 flex flex-wrap items-center gap-4 pf-caption">
-        <b>روند ساعتی مجموعه‌ی انتخاب‌شده</b>
+        <b>مقایسه‌ی ساعتی؛ چهار سنجه روی یک محور زمان</b>
         {keys.map((key, index) => (
           <span key={key} className="flex items-center gap-1.5">
             <i className={`h-2 w-5 rounded ${colors[index].replace("text-", "bg-")}`} />
-            {index === 0 ? "حجم تخمینی میزبان" : index === 1 ? "حجم ثبت‌شده‌ی مارزبان (ضریب‌دار)" : "مصرف خام تخمینی"}
+            {labels[index]}
           </span>
         ))}
       </div>
-      <div className="mb-1 flex justify-end pf-caption text-muted-foreground">بیشینه‌ی نمودار: {fa(gb(max))} GB</div>
-      <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-36 w-full rounded-xl bg-muted/30 p-2" role="img" aria-label="روند ساعتی برآورد تجمیعی مسیر ورودی">
+      <div className="mb-1 flex justify-between gap-3 pf-caption text-muted-foreground">
+        <span>حجم · محور چپ · بیشینه {fa(gb(max))} GB</span>
+        <span>سربار · محور راست · ±{fa(maxPct)}٪</span>
+      </div>
+      <div ref={chartRef}>
+      <svg viewBox={`0 0 ${width} 100`} preserveAspectRatio="none" className="h-44 w-full rounded-xl bg-muted/30 p-2 sm:h-52" role="img" aria-label="روند ساعتی ترافیک خام، مصرف وزن‌دار، حجم تخمینی مرکز داده و درصد سربار">
+        <path d={`M${plotLeft},10 H${plotRight} M${plotLeft},54 H${plotRight} M${plotLeft},98 H${plotRight}`} fill="none" stroke="currentColor" className="text-border" strokeWidth="0.35" vectorEffect="non-scaling-stroke" />
+        <text x={plotRight + 8} y="12" fontSize="5" fill="currentColor" className="text-muted-foreground" direction="ltr" textAnchor="start">+{fa(maxPct)}٪</text>
+        <text x={plotRight + 8} y="55" fontSize="5" fill="currentColor" className="text-muted-foreground" direction="ltr" textAnchor="start">۰٪</text>
+        <text x={plotRight + 8} y="98" fontSize="5" fill="currentColor" className="text-muted-foreground" direction="ltr" textAnchor="start">−{fa(maxPct)}٪</text>
         {keys.map((key, index) => (
           <g key={key} className={colors[index]}>
             <path d={line(key)} fill="none" stroke="currentColor" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
             {points.map((point, pointIndex) => {
               const value = point[key];
-              if (value === null) return null;
-              const x = points.length < 2 ? 50 : (pointIndex * 100) / (points.length - 1);
-              const y = 98 - (value / max) * 88;
-              return <circle key={`${point.ts}:${key}`} cx={x} cy={y} r="0.8" fill="currentColor"><title>{new Date(point.ts).toLocaleString("fa-IR")} · {fa(gb(value))} GB</title></circle>;
+              if (value === null || value === undefined) return null;
+              const x = xFor(pointIndex);
+              const y = key === "overhead_pct" ? 54 - (value / maxPct) * 42 : 98 - (value / max) * 88;
+              return <circle key={`${point.ts}:${key}`} cx={x} cy={y} r="1" fill="currentColor" tabIndex={0} role="button" aria-label={tooltip(point)} onPointerEnter={() => setSelectedIndex(pointIndex)} onFocus={() => setSelectedIndex(pointIndex)} onClick={() => setSelectedIndex(pointIndex)}><title>{tooltip(point)}</title></circle>;
             })}
           </g>
         ))}
       </svg>
-      <div className="mt-2 flex justify-between pf-caption text-muted-foreground">
-        <span>{new Date(points[0].ts).toLocaleString("fa-IR")}</span>
-        <span>{new Date(points[points.length - 1].ts).toLocaleString("fa-IR")}</span>
       </div>
+      <div className="mt-2 flex justify-between pf-caption text-muted-foreground">
+        <span>{tehranTime(points[0].ts)}</span>
+        <span>{tehranTime(points[points.length - 1].ts)}</span>
+      </div>
+      <div className="mt-2 rounded-lg bg-muted/40 px-3 py-2 pf-caption" aria-live="polite">
+        <b>{tehranTime(activePoint.ts)}</b>
+        <span className="ms-2">خام {formatMetric(activePoint.raw_node_bytes)} · وزن‌دار {formatMetric(activePoint.weighted_user_bytes)} · مرکز داده {formatMetric(activePoint.host_billed_bytes)} · اختلاف {formatMetric(activePoint.excess_bytes)} · سربار {pctText(activePoint.overhead_pct)} · ضریب {activePoint.factor == null ? "—" : `${factorText(activePoint.factor)}×`}</span>
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {keys.map((key, index) => {
+          const present = points.filter((point) => point[key] !== null && point[key] !== undefined).length;
+          return <div key={key} className="rounded-lg bg-muted/30 px-2.5 py-2 pf-caption"><span className={colors[index]}>{labels[index]}</span><div className="mt-0.5 font-bold tabular-nums">{fa(present)} از {fa(windowHours)} ساعت</div></div>;
+        })}
+      </div>
+      <p className="mt-2 pf-caption text-muted-foreground">ساعت‌های بدون داده با فاصله در خط دیده می‌شوند؛ درصد سربار با محور راست محاسبه شده است. ساعت‌ها به وقت تهران نمایش داده می‌شوند.</p>
     </div>
   );
 }
@@ -477,50 +540,49 @@ export default function NetworkOverheadPage({
                 tone="text-rose-500"
               />
             </div>
+            <SectionCard
+              title="مقایسه‌ی تجمیعی ترافیک (برآورد)"
+              subtitle="چهار سنجه‌ی هم‌زمان در بازه‌ی انتخاب‌شده؛ برای مقایسه‌ی مجموعه‌ی نودهای یکتا و سرورهای ورودی"
+            >
+              <div className="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-4">
+                <Card className="min-w-0 border-sky-500/20 bg-sky-500/[0.03] p-4">
+                  <span className="pf-caption text-muted-foreground">ترافیک خام نودهای Marzban</span>
+                  <div className="mt-2 text-xl font-black tabular-nums" dir="ltr">{gbText(data?.pooled_ingress?.raw_node_bytes)} GB</div>
+                  <div className="mt-1 pf-caption text-muted-foreground">RX + TX نودهای یکتا · {sourceLabel(data?.pooled_ingress?.sources?.raw_node_bytes)}</div>
+                </Card>
+                <Card className="min-w-0 border-violet-500/20 bg-violet-500/[0.03] p-4">
+                  <span className="pf-caption text-muted-foreground">مصرف وزن‌دار کاربران</span>
+                  <div className="mt-2 text-xl font-black tabular-nums" dir="ltr">{gbText(data?.pooled_ingress?.weighted_user_bytes)} GB</div>
+                  <div className="mt-1 pf-caption text-muted-foreground">حجم ثبت‌شده با ضریب کاربر · {sourceLabel(data?.pooled_ingress?.sources?.weighted_user_bytes)}</div>
+                </Card>
+                <Card className="min-w-0 border-emerald-500/20 bg-emerald-500/[0.03] p-4">
+                  <span className="pf-caption text-muted-foreground">حجم تخمینی پرداخت دیتاسنتر</span>
+                  <div className="mt-2 text-xl font-black tabular-nums" dir="ltr">{gbText(data?.pooled_ingress?.host_billed_bytes)} GB</div>
+                  <div className="mt-1 pf-caption text-muted-foreground">RX/TX میزبان × ضرایب مسیر · {sourceLabel(data?.pooled_ingress?.sources?.host_billed_bytes)}</div>
+                </Card>
+                <Card className="min-w-0 border-rose-500/20 bg-rose-500/[0.03] p-4">
+                  <span className="pf-caption text-muted-foreground">سربار تخمینی نسبت به ترافیک خام</span>
+                  <div className="mt-2 text-xl font-black tabular-nums">{pctText(data?.pooled_ingress?.overhead_pct)}</div>
+                  <div className="mt-1 pf-caption text-muted-foreground">
+                    اختلاف {data?.pooled_ingress?.excess_gb == null ? "—" : `${data.pooled_ingress.excess_gb > 0 ? "+" : ""}${fa(data.pooled_ingress.excess_gb)} GB`}
+                    {" · "}ضریب {data?.pooled_ingress?.factor == null ? "—" : `${factorText(data.pooled_ingress.factor)}×`}
+                  </div>
+                </Card>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 pf-caption text-muted-foreground">
+                <span>پوشش خام + میزبان: {data?.pooled_ingress?.matched_hours == null ? "—" : `${fa(data.pooled_ingress.matched_hours)} از ${fa(data?.period.hours ?? hours)} ساعت`}</span>
+                <span>نود یکتا: {data?.pooled_ingress?.node_count == null ? "—" : fa(data.pooled_ingress.node_count)}</span>
+                <span>وضعیت خام + میزبان: {qualityText(data?.pooled_ingress?.coverage)}</span>
+                <span>وضعیت مصرف وزن‌دار: {qualityText(data?.pooled_ingress?.weighted_coverage)}</span>
+                <span>سرورها: {pooledServerNames.join("، ") || "—"}</span>
+              </div>
+              <p className="mt-2 flex gap-2 pf-caption text-amber-700">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                این برآورد برای مجموع ورودی‌هاست. اختلاف می‌تواند شامل ترافیک جانبی باشد و میزان قطعی پکت‌لاس یا مبلغ فاکتور نیست.
+              </p>
+              <PooledTrend points={data?.pooled_ingress?.hourly ?? []} windowHours={data?.period.hours ?? hours} />
+            </SectionCard>
             <div className="grid gap-4 xl:grid-cols-[1.4fr_1fr]">
-              <SectionCard
-                title="برآورد تجمیعی مسیر ورودی (تخمینی)"
-                subtitle="مقایسه‌ی حجم تخمینی میزبان با مصرف ثبت‌شده‌ی مارزبان و برآورد خام کاربران؛ جدا از اعداد سخت‌گیرانه‌ی ساعات منطبق"
-              >
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                  <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">حجم تخمینی میزبان</span>
-                    <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.host_billed_bytes)} GB</div>
-                  </div>
-                  <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">مصرف ثبت‌شده‌ی مارزبان (ضریب‌دار)</span>
-                    <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.weighted_user_bytes)} GB</div>
-                  </div>
-                  <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">برآورد مصرف خام کاربران یکتا</span>
-                    <div className="mt-2 text-xl font-black" dir="ltr">{gbText(data?.pooled_ingress?.raw_user_bytes)} GB</div>
-                  </div>
-                  <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">اختلاف تخمینی میزبان و مصرف خام</span>
-                    <div className="mt-2 text-xl font-black" dir="ltr">
-                      {data?.pooled_ingress?.excess_gb == null
-                        ? "—"
-                        : `${data.pooled_ingress.excess_gb > 0 ? "+" : ""}${fa(data.pooled_ingress.excess_gb)} GB`}
-                    </div>
-                  </div>
-                  <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">نسبت تخمینی به حجم ثبت‌شده‌ی مارزبان</span>
-                    <div className="mt-2 text-xl font-black">{ratioText(data?.pooled_ingress?.host_billed_bytes, data?.pooled_ingress?.weighted_user_bytes)}</div>
-                  </div>
-                  <div className="rounded-xl bg-muted/40 p-4">
-                    <span className="pf-caption text-muted-foreground">نسبت تخمینی به مصرف خام کاربران</span>
-                    <div className="mt-2 text-xl font-black">{ratioText(data?.pooled_ingress?.host_billed_bytes, data?.pooled_ingress?.raw_user_bytes)}</div>
-                  </div>
-                </div>
-                <p className="mt-3 pf-caption text-muted-foreground">
-                  پوشش {qualityText(data?.pooled_ingress?.coverage)} · ساعت منطبق {data?.pooled_ingress?.matched_hours == null ? "—" : fa(data.pooled_ingress.matched_hours)} · نود یکتا {data?.pooled_ingress?.node_count == null ? "—" : fa(data.pooled_ingress.node_count)} · سرورها {pooledServerNames.join("، ") || "—"}
-                </p>
-                <p className="mt-2 flex gap-2 pf-caption text-amber-700">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  این برآورد برای مجموع ورودی‌هاست. اختلاف می‌تواند شامل ترافیک جانبی باشد و میزان قطعی پکت‌لاس یا مبلغ فاکتور نیست.
-                </p>
-                <PooledTrend points={data?.pooled_ingress?.hourly ?? []} />
-              </SectionCard>
               <SectionCard
                 title="روند ترافیک"
                 subtitle="داده‌ی ساعتی سرور انتخاب‌شده؛ برای جلوگیری از جمع‌زدن شمارنده‌های هم‌پوشان"

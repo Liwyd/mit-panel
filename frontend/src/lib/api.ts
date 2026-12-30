@@ -1036,24 +1036,34 @@ export interface NetworkOverheadData {
     period: { start: string; end: string; hours: number }
     pooled_ingress?: {
         host_billed_bytes: number | null
+        raw_node_bytes: number | null
         weighted_user_bytes: number | null
-        raw_user_bytes: number | null
         factor: number | null
         excess_bytes: number | null
         excess_gb: number | null
+        overhead_pct: number | null
         matched_hours: number | null
         node_count: number | null
+        weighted_coverage: 'missing' | 'partial' | 'measured'
         coverage: NetworkOverheadQuality
         scope_note: string | null
+        sources: {
+            raw_node_bytes: string
+            weighted_user_bytes: string
+            host_billed_bytes: string
+        }
         servers: number[]
         hourly: {
             ts: string
             host_billed_bytes: number | null
+            raw_node_bytes: number | null
             weighted_user_bytes: number | null
-            raw_user_bytes: number | null
             factor: number | null
             excess_bytes: number | null
             excess_gb: number | null
+            overhead_pct: number | null
+            coverage: 'measured' | 'missing'
+            weighted_coverage: 'missing' | 'measured'
         }[]
     } | null
     totals: {
