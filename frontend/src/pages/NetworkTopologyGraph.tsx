@@ -1,4 +1,9 @@
-import { useMemo } from "react";
+/*
+ * Adapted from the network graph in Liwyd's bull-Tunnel control panel.
+ * Copyright (c) 2026 Liwyd. Licensed under the MIT License.
+ * See NetworkTopologyGraph.LICENSE for the notice and permission terms.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type {
@@ -68,6 +73,22 @@ type EdgeGroup = {
   target: GraphNode;
   routes: NetworkOverheadTopologyRoute[];
 };
+type Camera = { x: number; y: number; z: number };
+type PointerPoint = { x: number; y: number };
+type WireGeometry = EdgeGroup & {
+  sx: number;
+  sy: number;
+  tx: number;
+  ty: number;
+  path: string;
+  badgeX: number;
+  badgeY: number;
+};
+
+const NODE_WIDTH = 200;
+const NODE_HEIGHT = 68;
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 2.5;
 
 export function NetworkTopologyGraph({
   hosts,
@@ -84,6 +105,42 @@ export function NetworkTopologyGraph({
   onSelectRoute: (id: string | null) => void;
   onDeleteRoute: (route: NetworkOverheadTopologyRoute) => void;
 }) {
+  const [savedPositions, setSavedPositions] = useState<
+    Record<string, PointerPoint>
+  >(() => {
+    try {
+      const parsed = JSON.parse(
+        localStorage.getItem("mit-panel.network-topology.positions.v1") || "{}",
+      ) as Record<string, unknown>;
+      return Object.fromEntries(
+        Object.entries(parsed)
+          .slice(0, 300)
+          .flatMap(([key, value]) => {
+            if (!value || typeof value !== "object") return [];
+            const { x, y } = value as { x?: unknown; y?: unknown };
+            return typeof x === "number" &&
+              typeof y === "number" &&
+              Number.isFinite(x) &&
+              Number.isFinite(y) &&
+              Math.abs(x) < 100_000 &&
+              Math.abs(y) < 100_000
+              ? [[key, { x, y }]]
+              : [];
+          }),
+      );
+    } catch {
+      return {};
+    }
+  });
+  const dragRef = useRef<{
+    key: string;
+    pointerId: number;
+    clientX: number;
+    clientY: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const suppressNodeClick = useRef(false);
   const { graphNodes, disconnected } = useMemo(() => {
     const rawHosts: GraphNode[] = hosts.map((host) => {
       const roles = host.roles ?? [];
@@ -173,7 +230,7 @@ export function NetworkTopologyGraph({
       (a, b) => a - b,
     );
     const laneX = new Map(
-      activeLaneIds.map((lane, index) => [lane, 115 + index * 250]),
+      activeLaneIds.map((lane, index) => [lane, 150 + index * 300]),
     );
     const placed = activeLaneIds.flatMap((lane) =>
       active
@@ -182,14 +239,28 @@ export function NetworkTopologyGraph({
         .map((node, row) => ({
           ...node,
           x: laneX.get(lane)!,
-          y: 100 + row * 92,
+          y: 120 + row * 96,
         })),
     );
     return {
-      graphNodes: placed,
+      graphNodes: placed.map((node) => ({
+        ...node,
+        ...(savedPositions[node.key] || {}),
+      })),
       disconnected: detached,
     };
-  }, [hosts, nodes, routes]);
+  }, [hosts, nodes, routes, savedPositions]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "mit-panel.network-topology.positions.v1",
+        JSON.stringify(savedPositions),
+      );
+    } catch {
+      // Private browsing and storage limits should not block graph interaction.
+    }
+  }, [savedPositions]);
 
   const lanes = useMemo(() => {
     const ids = [...new Set(graphNodes.map((node) => node.lane))].sort(
@@ -222,13 +293,554 @@ export function NetworkTopologyGraph({
     }
     return [...groups.values()];
   }, [graphNodes, routes]);
-  const height = Math.max(320, ...graphNodes.map((node) => node.y + 100));
+  const height = Math.max(
+    460,
+    ...graphNodes.map((node) => node.y + NODE_HEIGHT / 2 + 120),
+  );
+  const stageHeight = Math.min(1200, Math.max(560, height + 40));
+  const worldWidth = Math.max(
+    580,
+    lanes.length * 300 + 40,
+    ...graphNodes.map((node) => node.x + NODE_WIDTH / 2 + 120),
+  );
+  const topologyKey = graphNodes.map((node) => node.key).join("|");
   const focusedGroup = edgeGroups.find((group) =>
     group.routes.some((route) => route.id === selectedRoute),
   );
   const disconnectedHosts = disconnected.filter((node) => node.lane < 3);
   const disconnectedNodes = disconnected.filter((node) => node.lane === 3);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [camera, setCamera] = useState<Camera>({ x: 0, y: 0, z: 1 });
+  const cameraRef = useRef(camera);
+  const [graphActive, setGraphActive] = useState(false);
+  const [hoveredGroup, setHoveredGroup] = useState<string | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<string | null>(null);
+  const pointerPoints = useRef(new Map<number, PointerPoint>());
+  const panStart = useRef<{
+    pointer: PointerPoint;
+    camera: Camera;
+  } | null>(null);
+  const pinchStart = useRef<{
+    distance: number;
+    zoom: number;
+    worldX: number;
+    worldY: number;
+  } | null>(null);
 
+  const updateCamera = useCallback((next: Camera) => {
+    cameraRef.current = next;
+    setCamera(next);
+  }, []);
+  const fitCamera = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const bounds = stage.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const zoom = Math.min(
+      (bounds.width - 44) / worldWidth,
+      (bounds.height - 44) / height,
+      1.25,
+    );
+    updateCamera({
+      x: (bounds.width - worldWidth * zoom) / 2,
+      y: (bounds.height - height * zoom) / 2,
+      z: Math.max(MIN_ZOOM, zoom),
+    });
+  }, [height, updateCamera, worldWidth]);
+  const fitCameraRef = useRef(fitCamera);
+  useEffect(() => {
+    fitCameraRef.current = fitCamera;
+  }, [fitCamera]);
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const fit = () => fitCameraRef.current();
+    const frame = requestAnimationFrame(fit);
+    const observer = new ResizeObserver(fit);
+    observer.observe(stage);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [topologyKey]);
+  useEffect(() => {
+    const deactivate = (event: PointerEvent) => {
+      if (!stageRef.current?.contains(event.target as Node)) {
+        setGraphActive(false);
+      }
+    };
+    document.addEventListener("pointerdown", deactivate);
+    return () => document.removeEventListener("pointerdown", deactivate);
+  }, []);
+
+  const zoomAt = useCallback(
+    (clientX: number, clientY: number, factor: number) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const bounds = stage.getBoundingClientRect();
+      const localX = clientX - bounds.left;
+      const localY = clientY - bounds.top;
+      const current = cameraRef.current;
+      const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current.z * factor));
+      const worldX = (localX - current.x) / current.z;
+      const worldY = (localY - current.y) / current.z;
+      updateCamera({
+        x: localX - worldX * zoom,
+        y: localY - worldY * zoom,
+        z: zoom,
+      });
+    },
+    [updateCamera],
+  );
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const bounds = stage.getBoundingClientRect();
+      zoomAt(
+        bounds.left + bounds.width / 2,
+        bounds.top + bounds.height / 2,
+        factor,
+      );
+    },
+    [zoomAt],
+  );
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    setGraphActive(true);
+    const target = event.target as HTMLElement;
+    if (target.closest(".graph-tools, .graph-node, .graph-wire-hit, button"))
+      return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    stage.setPointerCapture(event.pointerId);
+    pointerPoints.current.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+    });
+    if (pointerPoints.current.size === 1) {
+      panStart.current = {
+        pointer: { x: event.clientX, y: event.clientY },
+        camera: cameraRef.current,
+      };
+      pinchStart.current = null;
+    } else if (pointerPoints.current.size === 2) {
+      const [a, b] = [...pointerPoints.current.values()];
+      const stageBounds = stage.getBoundingClientRect();
+      const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const current = cameraRef.current;
+      pinchStart.current = {
+        distance: Math.hypot(a.x - b.x, a.y - b.y),
+        zoom: current.z,
+        worldX: (midpoint.x - stageBounds.left - current.x) / current.z,
+        worldY: (midpoint.y - stageBounds.top - current.y) / current.z,
+      };
+      panStart.current = null;
+    }
+  };
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!pointerPoints.current.has(event.pointerId)) return;
+    pointerPoints.current.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+    });
+    const points = [...pointerPoints.current.values()];
+    const stage = stageRef.current;
+    if (!stage) return;
+    if (points.length === 2 && pinchStart.current) {
+      const [a, b] = points;
+      const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const bounds = stage.getBoundingClientRect();
+      const pinch = pinchStart.current;
+      const zoom = Math.min(
+        MAX_ZOOM,
+        Math.max(
+          MIN_ZOOM,
+          pinch.zoom * (Math.hypot(a.x - b.x, a.y - b.y) / pinch.distance),
+        ),
+      );
+      updateCamera({
+        x: midpoint.x - bounds.left - pinch.worldX * zoom,
+        y: midpoint.y - bounds.top - pinch.worldY * zoom,
+        z: zoom,
+      });
+    } else if (panStart.current) {
+      const start = panStart.current;
+      updateCamera({
+        ...start.camera,
+        x: start.camera.x + event.clientX - start.pointer.x,
+        y: start.camera.y + event.clientY - start.pointer.y,
+      });
+    }
+  };
+  const handlePointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+    pointerPoints.current.delete(event.pointerId);
+    if (pointerPoints.current.size < 2) pinchStart.current = null;
+    if (!pointerPoints.current.size) panStart.current = null;
+  };
+  const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (!graphActive && !event.ctrlKey) return;
+    event.preventDefault();
+    zoomAt(
+      event.clientX,
+      event.clientY,
+      Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015)),
+    );
+  };
+
+  const handleNodePointerDown = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    node: GraphNode,
+  ) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressNodeClick.current = false;
+    suppressNodeClick.current = false;
+    setGraphActive(true);
+    dragRef.current = {
+      key: node.key,
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      x: node.x,
+      y: node.y,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const handleNodePointerMove = (
+    event: React.PointerEvent<HTMLButtonElement>,
+  ) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const zoom = cameraRef.current.z || 1;
+    const x = Math.max(
+      NODE_WIDTH / 2 + 20,
+      drag.x + (event.clientX - drag.clientX) / zoom,
+    );
+    const y = Math.max(
+      NODE_HEIGHT / 2 + 30,
+      drag.y + (event.clientY - drag.clientY) / zoom,
+    );
+    if (
+      Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) > 4
+    )
+      suppressNodeClick.current = true;
+    setSavedPositions((previous) => ({ ...previous, [drag.key]: { x, y } }));
+  };
+  const handleNodePointerEnd = (
+    event: React.PointerEvent<HTMLButtonElement>,
+  ) => {
+    if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null;
+  };
+
+  const wireGeometry = useMemo<WireGeometry[]>(() => {
+    type Side = "left" | "right" | "top" | "bottom";
+    type Point = { x: number; y: number };
+    type Segment = { a: Point; b: Point };
+    type Anchor = Point & { side: Side };
+    const endpointSides = new Map<
+      string,
+      Array<{
+        group: EdgeGroup;
+        end: "source" | "target";
+        other: Point;
+        side: Side;
+      }>
+    >();
+    const sideFor = (group: EdgeGroup, end: "source" | "target"): Side => {
+      const own = group[end];
+      const other = group[end === "source" ? "target" : "source"];
+      if (group.source.key === group.target.key) {
+        return end === "source" ? "left" : "right";
+      }
+      if (Math.abs(other.x - own.x) >= Math.abs(other.y - own.y)) {
+        return other.x > own.x ? "right" : "left";
+      }
+      return other.y > own.y ? "bottom" : "top";
+    };
+    for (const group of edgeGroups) {
+      for (const end of ["source", "target"] as const) {
+        const node = group[end];
+        const side = sideFor(group, end);
+        const key = `${node.key}:${side}`;
+        const list = endpointSides.get(key) ?? [];
+        list.push({
+          group,
+          end,
+          side,
+          other: group[end === "source" ? "target" : "source"],
+        });
+        endpointSides.set(key, list);
+      }
+    }
+    const anchors = new Map<string, Anchor>();
+    for (const list of endpointSides.values()) {
+      const verticalEdge = list[0].side === "left" || list[0].side === "right";
+      list.sort((a, b) =>
+        verticalEdge ? a.other.y - b.other.y : a.other.x - b.other.x,
+      );
+      const node = list[0].group[list[0].end];
+      list.forEach((item, index) => {
+        const offset =
+          ((index + 1) / (list.length + 1) - 0.5) *
+          (verticalEdge ? NODE_HEIGHT - 24 : NODE_WIDTH - 24);
+        const point: Anchor = verticalEdge
+          ? {
+              x:
+                node.x +
+                (item.side === "right" ? NODE_WIDTH / 2 : -NODE_WIDTH / 2),
+              y: node.y + offset,
+              side: item.side,
+            }
+          : {
+              x: node.x + offset,
+              y:
+                node.y +
+                (item.side === "bottom" ? NODE_HEIGHT / 2 : -NODE_HEIGHT / 2),
+              side: item.side,
+            };
+        anchors.set(`${item.group.key}:${item.end}`, point);
+      });
+    }
+    const nodesForRouting = graphNodes;
+    const usedSegments: Segment[] = [];
+    const obstacles = (_group: EdgeGroup) =>
+      nodesForRouting.map((node) => ({
+        left: node.x - NODE_WIDTH / 2 - 10,
+        right: node.x + NODE_WIDTH / 2 + 10,
+        top: node.y - NODE_HEIGHT / 2 - 10,
+        bottom: node.y + NODE_HEIGHT / 2 + 10,
+      }));
+    const blocked = (
+      a: Point,
+      b: Point,
+      groupObstacles: ReturnType<typeof obstacles>,
+    ) => {
+      for (const box of groupObstacles) {
+        if (a.x === b.x) {
+          if (
+            a.x > box.left &&
+            a.x < box.right &&
+            Math.max(Math.min(a.y, b.y), box.top) <
+              Math.min(Math.max(a.y, b.y), box.bottom)
+          )
+            return true;
+        } else if (
+          a.y > box.top &&
+          a.y < box.bottom &&
+          Math.max(Math.min(a.x, b.x), box.left) <
+            Math.min(Math.max(a.x, b.x), box.right)
+        )
+          return true;
+      }
+      return false;
+    };
+    const segmentCrosses = (first: Segment, second: Segment) => {
+      const firstVertical = first.a.x === first.b.x;
+      const secondVertical = second.a.x === second.b.x;
+      if (firstVertical === secondVertical) {
+        if (firstVertical && first.a.x !== second.a.x) return false;
+        if (!firstVertical && first.a.y !== second.a.y) return false;
+        const firstStart = firstVertical
+          ? Math.min(first.a.y, first.b.y)
+          : Math.min(first.a.x, first.b.x);
+        const firstEnd = firstVertical
+          ? Math.max(first.a.y, first.b.y)
+          : Math.max(first.a.x, first.b.x);
+        const secondStart = firstVertical
+          ? Math.min(second.a.y, second.b.y)
+          : Math.min(second.a.x, second.b.x);
+        const secondEnd = firstVertical
+          ? Math.max(second.a.y, second.b.y)
+          : Math.max(second.a.x, second.b.x);
+        return (
+          Math.max(firstStart, secondStart) < Math.min(firstEnd, secondEnd)
+        );
+      }
+      const vertical = firstVertical ? first : second;
+      const horizontal = firstVertical ? second : first;
+      return (
+        vertical.a.x > Math.min(horizontal.a.x, horizontal.b.x) &&
+        vertical.a.x < Math.max(horizontal.a.x, horizontal.b.x) &&
+        horizontal.a.y > Math.min(vertical.a.y, vertical.b.y) &&
+        horizontal.a.y < Math.max(vertical.a.y, vertical.b.y)
+      );
+    };
+    const pathFor = (group: EdgeGroup) => {
+      const start = anchors.get(`${group.key}:source`)!;
+      const end = anchors.get(`${group.key}:target`)!;
+      const normal = (point: Anchor, distance: number): Point => ({
+        x:
+          point.x +
+          (point.side === "right"
+            ? distance
+            : point.side === "left"
+              ? -distance
+              : 0),
+        y:
+          point.y +
+          (point.side === "bottom"
+            ? distance
+            : point.side === "top"
+              ? -distance
+              : 0),
+      });
+      const from = normal(start, 24);
+      const to = normal(end, 24);
+      const snap = (value: number) => Math.round(value / 24) * 24;
+      const boxes = obstacles(group);
+      const xChannels = new Set<number>([
+        from.x,
+        to.x,
+        snap((from.x + to.x) / 2),
+      ]);
+      const yChannels = new Set<number>([
+        from.y,
+        to.y,
+        snap((from.y + to.y) / 2),
+      ]);
+      for (const node of nodesForRouting) {
+        xChannels.add(snap(node.x - NODE_WIDTH / 2 - 24));
+        xChannels.add(snap(node.x + NODE_WIDTH / 2 + 24));
+        yChannels.add(snap(node.y - NODE_HEIGHT / 2 - 24));
+        yChannels.add(snap(node.y + NODE_HEIGHT / 2 + 24));
+      }
+      yChannels.add(
+        snap(
+          Math.min(...nodesForRouting.map((node) => node.y - NODE_HEIGHT / 2)) -
+            40,
+        ),
+      );
+      yChannels.add(
+        snap(
+          Math.max(...nodesForRouting.map((node) => node.y + NODE_HEIGHT / 2)) +
+            40,
+        ),
+      );
+      const candidates: Point[][] = [];
+      if (from.x === to.x || from.y === to.y) candidates.push([from, to]);
+      for (const x of xChannels)
+        candidates.push([from, { x, y: from.y }, { x, y: to.y }, to]);
+      for (const y of yChannels)
+        candidates.push([from, { x: from.x, y }, { x: to.x, y }, to]);
+      const cleanPoints = (points: Point[]) =>
+        points.filter(
+          (point, index) =>
+            index === 0 ||
+            point.x !== points[index - 1].x ||
+            point.y !== points[index - 1].y,
+        );
+      const segmentsOf = (points: Point[]): Segment[] =>
+        points.slice(1).map((point, index) => ({ a: points[index], b: point }));
+      const scored = candidates
+        .map((candidate) => {
+          const points = cleanPoints(candidate);
+          const segments = segmentsOf(points);
+          if (segments.some((segment) => blocked(segment.a, segment.b, boxes)))
+            return null;
+          let score =
+            segments.reduce(
+              (sum, segment) =>
+                sum +
+                Math.abs(segment.a.x - segment.b.x) +
+                Math.abs(segment.a.y - segment.b.y),
+              0,
+            ) +
+            segments.length * 22;
+          for (const segment of segments) {
+            for (const prior of usedSegments)
+              if (segmentCrosses(segment, prior)) score += 240;
+          }
+          return { points, segments, score };
+        })
+        .filter(
+          (
+            candidate,
+          ): candidate is {
+            points: Point[];
+            segments: Segment[];
+            score: number;
+          } => candidate !== null,
+        );
+      scored.sort((a, b) => a.score - b.score);
+      const middle = scored[0]?.points || [
+        from,
+        {
+          x: from.x,
+          y: Math.min(...nodesForRouting.map((node) => node.y)) - 40,
+        },
+        { x: to.x, y: Math.min(...nodesForRouting.map((node) => node.y)) - 40 },
+        to,
+      ];
+      const points = cleanPoints([
+        start,
+        from,
+        ...middle.slice(1, -1),
+        to,
+        end,
+      ]);
+      usedSegments.push(...segmentsOf(points));
+      const d = points
+        .map((point, index) => `${index ? "L" : "M"} ${point.x} ${point.y}`)
+        .join(" ");
+      const segments = segmentsOf(points);
+      const totalLength = segments.reduce(
+        (sum, segment) =>
+          sum +
+          Math.abs(segment.a.x - segment.b.x) +
+          Math.abs(segment.a.y - segment.b.y),
+        0,
+      );
+      let remaining = totalLength / 2;
+      let badge = points[0];
+      for (const segment of segments) {
+        const length =
+          Math.abs(segment.a.x - segment.b.x) +
+          Math.abs(segment.a.y - segment.b.y);
+        if (remaining <= length) {
+          const ratio = length ? remaining / length : 0;
+          badge = {
+            x: segment.a.x + (segment.b.x - segment.a.x) * ratio,
+            y: segment.a.y + (segment.b.y - segment.a.y) * ratio,
+          };
+          break;
+        }
+        remaining -= length;
+      }
+      return { d, points, badge };
+    };
+    const result: WireGeometry[] = [];
+    const order = [...edgeGroups].sort(
+      (a, b) =>
+        Math.abs(b.source.x - b.target.x) - Math.abs(a.source.x - a.target.x),
+    );
+    for (const group of order) {
+      const { d, badge } = pathFor(group);
+      const start = anchors.get(`${group.key}:source`)!;
+      const end = anchors.get(`${group.key}:target`)!;
+      result.push({
+        ...group,
+        sx: start.x,
+        sy: start.y,
+        tx: end.x,
+        ty: end.y,
+        path: d,
+        badgeX: badge.x,
+        badgeY: badge.y,
+      });
+    }
+    const orderIndex = new Map(order.map((group, index) => [group.key, index]));
+    return result.sort(
+      (a, b) =>
+        (orderIndex.get(
+          edgeGroups.find((group) => group.key === a.key)?.key || "",
+        ) ?? 0) -
+        (orderIndex.get(
+          edgeGroups.find((group) => group.key === b.key)?.key || "",
+        ) ?? 0),
+    );
+  }, [edgeGroups, graphNodes]);
   const edgeDetails = (group: EdgeGroup) => {
     const selected = group.routes.some((route) => route.id === selectedRoute);
     const protocols = [
@@ -318,9 +930,22 @@ export function NetworkTopologyGraph({
           <span>{fa(nodes.length)} نود</span>
           <span>{fa(edgeGroups.length)} اتصال گروه‌بندی‌شده</span>
         </div>
-        <span className="text-muted-foreground">
-          {fa(disconnected.length)} گره بدون مسیر
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-muted-foreground">
+            {fa(disconnected.length)} گره بدون مسیر
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-[11px]"
+            onClick={() => {
+              setSavedPositions({});
+              requestAnimationFrame(() => requestAnimationFrame(fitCamera));
+            }}
+          >
+            بازنشانی چیدمان
+          </Button>
+        </div>
       </div>
       <div className="space-y-2 sm:hidden">
         {edgeGroups.map((group) => (
@@ -410,12 +1035,63 @@ export function NetworkTopologyGraph({
       </div>
       {graphNodes.length > 0 && (
         <div
+          ref={stageRef}
           dir="ltr"
-          className="hidden overflow-x-auto rounded-2xl border border-border bg-background sm:block"
+          className={`relative hidden min-h-[480px] overflow-hidden rounded-2xl border border-border bg-background sm:block ${graphActive ? "ring-1 ring-primary/40" : ""}`}
+          style={{ height: `${stageHeight}px`, touchAction: "none" }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onWheel={handleWheel}
         >
+          <div className="graph-tools absolute left-3 top-3 z-30 flex items-center gap-1 rounded-xl border border-border bg-background/95 p-1 shadow-lg backdrop-blur">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 w-8 px-0"
+              aria-label="بزرگ‌نمایی"
+              title="بزرگ‌نمایی"
+              onClick={() => zoomBy(1.2)}
+            >
+              +
+            </Button>
+            <span className="min-w-12 text-center text-[11px] tabular-nums text-muted-foreground">
+              {fa(Math.round(camera.z * 100))}٪
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 w-8 px-0"
+              aria-label="کوچک‌نمایی"
+              title="کوچک‌نمایی"
+              onClick={() => zoomBy(1 / 1.2)}
+            >
+              −
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 px-2 text-[11px]"
+              onClick={fitCamera}
+            >
+              جای‌گیری
+            </Button>
+          </div>
+          <div className="pointer-events-none absolute bottom-3 left-3 z-20 rounded-lg border border-border/70 bg-background/90 px-2 py-1 text-[10px] text-muted-foreground">
+            فضای خالی را بکشید تا جابه‌جا شود · چرخ ماوس برای بزرگ‌نمایی
+          </div>
           <div
-            className="relative mx-auto"
-            style={{ width: Math.max(680, lanes.length * 250 + 30), height }}
+            className="absolute left-0 top-0 will-change-transform"
+            style={{
+              width: worldWidth,
+              height,
+              transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.z})`,
+              transformOrigin: "0 0",
+              backgroundImage:
+                "radial-gradient(hsl(var(--border)) 1px, transparent 1px)",
+              backgroundSize: "24px 24px",
+            }}
           >
             <div
               className="absolute inset-x-0 top-3 flex justify-around text-center pf-caption font-black text-muted-foreground"
@@ -428,16 +1104,17 @@ export function NetworkTopologyGraph({
               ))}
             </div>
             <svg
-              className="pointer-events-none absolute inset-0 h-full w-full"
-              viewBox={`0 0 ${Math.max(680, lanes.length * 250 + 30)} ${height}`}
+              className="absolute inset-0 h-full w-full overflow-visible"
+              viewBox={`0 0 ${worldWidth} ${height}`}
               preserveAspectRatio="none"
               aria-label="نمودار جهت‌دار توپولوژی"
             >
               <defs>
                 <marker
                   id="topology-route-arrow"
-                  markerWidth="8"
-                  markerHeight="8"
+                  markerUnits="userSpaceOnUse"
+                  markerWidth="7"
+                  markerHeight="7"
                   refX="6"
                   refY="3"
                   orient="auto"
@@ -450,8 +1127,9 @@ export function NetworkTopologyGraph({
                 </marker>
                 <marker
                   id="topology-route-arrow-active"
-                  markerWidth="8"
-                  markerHeight="8"
+                  markerUnits="userSpaceOnUse"
+                  markerWidth="7"
+                  markerHeight="7"
                   refX="6"
                   refY="3"
                   orient="auto"
@@ -463,12 +1141,15 @@ export function NetworkTopologyGraph({
                   />
                 </marker>
               </defs>
-              {edgeGroups.map((group) => {
-                const { source, target, routes: members } = group;
-                const forward = source.x <= target.x;
-                const sx = source.x + (forward ? 100 : -100);
-                const tx = target.x + (forward ? -100 : 100);
-                const mid = (sx + tx) / 2;
+              {wireGeometry.map((geometry) => {
+                const {
+                  source,
+                  target,
+                  routes: members,
+                  path,
+                  badgeX,
+                  badgeY,
+                } = geometry;
                 const route =
                   members.find((item) => item.id === selectedRoute) ||
                   members[0];
@@ -476,26 +1157,37 @@ export function NetworkTopologyGraph({
                   (item) => item.id === selectedRoute,
                 );
                 const stale = members.some((item) => item.stale);
-                const bend = Math.max(
-                  -35,
-                  Math.min(35, (target.y - source.y) * 0.18),
-                );
-                const path = `M ${sx} ${source.y} C ${mid} ${source.y + bend}, ${mid} ${target.y - bend}, ${tx} ${target.y}`;
+                const highlighted =
+                  hoveredGroup === geometry.key ||
+                  (hoveredNode !== null &&
+                    (source.key === hoveredNode ||
+                      target.key === hoveredNode)) ||
+                  (!hoveredGroup &&
+                    !hoveredNode &&
+                    focusedGroup?.key === geometry.key);
+                const dimmed =
+                  (hoveredGroup !== null ||
+                    hoveredNode !== null ||
+                    focusedGroup !== undefined) &&
+                  !highlighted;
                 return (
-                  <g key={group.key}>
+                  <g
+                    key={geometry.key}
+                    className={dimmed ? "opacity-20" : "opacity-100"}
+                  >
                     <path
                       d={path}
                       fill="none"
                       stroke="currentColor"
                       className={
-                        selected
+                        selected || hoveredGroup === geometry.key
                           ? "text-amber-500"
                           : stale
                             ? "text-amber-500/50"
                             : "text-primary/45"
                       }
                       strokeWidth={
-                        selected
+                        selected || hoveredGroup === geometry.key
                           ? 4
                           : Math.min(
                               3.2,
@@ -504,21 +1196,25 @@ export function NetworkTopologyGraph({
                       }
                       strokeDasharray={
                         members.every((item) => item.mode === "manual")
-                          ? "7 5"
-                          : undefined
+                          ? "7 4"
+                          : "4 4"
                       }
-                      markerEnd={`url(#topology-route-arrow${selected ? "-active" : ""})`}
+                      markerEnd={`url(#topology-route-arrow${selected || hoveredGroup === geometry.key ? "-active" : ""})`}
                       vectorEffect="non-scaling-stroke"
                     />
                     <path
                       d={path}
                       fill="none"
                       stroke="transparent"
-                      strokeWidth="16"
-                      className="pointer-events-auto cursor-pointer"
+                      strokeWidth="18"
+                      className="graph-wire-hit pointer-events-auto cursor-pointer focus:outline-none"
                       role="button"
                       tabIndex={0}
                       aria-label={`${members.length} مسیر از ${source.name} به ${target.name}`}
+                      onMouseEnter={() => setHoveredGroup(geometry.key)}
+                      onMouseLeave={() => setHoveredGroup(null)}
+                      onFocus={() => setHoveredGroup(geometry.key)}
+                      onBlur={() => setHoveredGroup(null)}
                       onClick={() => onSelectRoute(selected ? null : route.id)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
@@ -532,22 +1228,23 @@ export function NetworkTopologyGraph({
                         {route.protocol || "انتقال نامشخص"}
                       </title>
                     </path>
-                    {members.length > 1 && (
+                    {(selected || hoveredGroup === geometry.key) && (
                       <g
-                        transform={`translate(${mid} ${(source.y + target.y) / 2})`}
+                        transform={`translate(${badgeX} ${badgeY})`}
                         aria-hidden="true"
                       >
                         <circle
-                          r="12"
-                          className="fill-background stroke-border"
+                          r="13"
+                          className="fill-background stroke-primary/50"
+                          strokeWidth="1.5"
                         />
                         <text
                           textAnchor="middle"
                           dominantBaseline="central"
-                          className="fill-foreground"
-                          fontSize="10"
+                          className="fill-foreground font-bold"
+                          fontSize="11"
                         >
-                          {fa(members.length)}
+                          {members.length > 1 ? fa(members.length) : "•"}
                         </text>
                       </g>
                     )}
@@ -557,23 +1254,51 @@ export function NetworkTopologyGraph({
             </svg>
             {graphNodes.map((node) => {
               const involved =
+                hoveredNode === node.key ||
                 focusedGroup?.source.key === node.key ||
-                focusedGroup?.target.key === node.key;
+                focusedGroup?.target.key === node.key ||
+                (hoveredGroup !== null &&
+                  edgeGroups.some(
+                    (group) =>
+                      group.key === hoveredGroup &&
+                      (group.source.key === node.key ||
+                        group.target.key === node.key),
+                  ));
+              const dimmed =
+                (hoveredNode !== null ||
+                  hoveredGroup !== null ||
+                  focusedGroup !== undefined) &&
+                !involved;
               const tone = {
-                sky: "border-sky-500/40 bg-sky-500/5",
-                violet: "border-violet-500/40 bg-violet-500/5",
+                sky: "border-sky-500/50 bg-card",
+                violet: "border-violet-500/50 bg-card",
                 slate: "border-border bg-card",
-                green: "border-emerald-500/40 bg-emerald-500/5",
-                amber: "border-amber-500/40 bg-amber-500/5",
+                green: "border-emerald-500/50 bg-card",
+                amber: "border-amber-500/50 bg-card",
               }[node.tone];
               return (
                 <button
                   key={node.key}
                   type="button"
-                  className={`absolute z-10 flex h-[68px] w-[200px] flex-col justify-center rounded-xl border px-3 text-left shadow-sm transition hover:shadow-md ${tone} ${involved ? "ring-2 ring-amber-500/50" : ""}`}
-                  style={{ left: node.x - 100, top: node.y - 34 }}
+                  className={`graph-node absolute z-10 flex h-[68px] w-[200px] cursor-grab touch-none flex-col justify-center rounded-xl border px-3 text-left shadow-md transition hover:shadow-lg active:cursor-grabbing ${tone} ${involved ? "ring-2 ring-amber-500/50" : ""} ${dimmed ? "opacity-35" : "opacity-100"}`}
+                  style={{
+                    left: node.x - NODE_WIDTH / 2,
+                    top: node.y - NODE_HEIGHT / 2,
+                  }}
                   aria-label={`${node.name}، ${node.detail}`}
+                  onMouseEnter={() => setHoveredNode(node.key)}
+                  onMouseLeave={() => setHoveredNode(null)}
+                  onFocus={() => setHoveredNode(node.key)}
+                  onBlur={() => setHoveredNode(null)}
+                  onPointerDown={(event) => handleNodePointerDown(event, node)}
+                  onPointerMove={handleNodePointerMove}
+                  onPointerUp={handleNodePointerEnd}
+                  onPointerCancel={handleNodePointerEnd}
                   onClick={() => {
+                    if (suppressNodeClick.current) {
+                      suppressNodeClick.current = false;
+                      return;
+                    }
                     const group = edgeGroups.find(
                       (item) =>
                         item.source.key === node.key ||
