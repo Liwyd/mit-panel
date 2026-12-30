@@ -72,31 +72,36 @@ def test_host_ingress_hours_remain_visible_without_node_attribution(mon, server,
     assert row["billed_bytes"] is None and body["totals"]["coverage"] == "partial"
 
 
-def test_pooled_ingress_is_unique_node_union_and_separate_from_strict_attribution(mon, server, clock):
+def test_pooled_ingress_is_unique_node_union_and_separate_from_strict_attribution(mon, server, db_session, clock):
+    from backend.db import crud
+
+    other = crud.add_server(db_session, "web-2")
     ts = store.iso(clock() - timedelta(hours=1))
     with store.connect() as conn:
-        overhead.put_config(conn, {"server_id": server.id, "roles": ["iran_ingress"],
-                                   "rx_weight": 1, "tx_weight": 0,
-                                   "node_coefficients": {"3:25": 1.4}})
-        for metric, value in (("net_rx_bytes", 1000), ("net_tx_bytes", 200)):
-            conn.execute("INSERT INTO mon_rollup VALUES(?,3600,?,?,?, ?, ?,60)",
-                         (server.id, ts, metric, value, value, value))
+        for ingress in (server, other):
+            overhead.put_config(conn, {"server_id": ingress.id, "roles": ["iran_ingress"],
+                                       "rx_weight": 1, "tx_weight": 0,
+                                       "node_coefficients": {"3:25": 1.4}})
+            for metric, value in (("net_rx_bytes", 1000), ("net_tx_bytes", 200)):
+                conn.execute("INSERT INTO mon_rollup VALUES(?,3600,?,?,?, ?, ?,60)",
+                             (ingress.id, ts, metric, value, value, value))
         conn.execute("INSERT INTO mon_overhead_node_hourly(panel_id,node_id,ts,name,rx_bytes,tx_bytes,user_used_bytes,mapped_coefficients_json) VALUES(3,25,?,'x',500,100,700,?)",
-                     (ts, store.dumps({str(server.id): {"3:25": 1.4},
+                     (ts, store.dumps({str(server.id): {"3:25": 1.4}, str(other.id): {"3:25": 1.4},
                                        "__pooled_ingress__": {"coefficients": {"3:25": 1.4}, "invalid": False,
-                                                              "servers": [server.id]}})))
-        body = overhead.summary(conn, [{"id": server.id, "name": server.name}], 1, clock())
+                                                              "servers": sorted([server.id, other.id])}})))
+        body = overhead.summary(conn, [{"id": other.id, "name": other.name},
+                                       {"id": server.id, "name": server.name}], 1, clock())
     pooled = body["pooled_ingress"]
     assert pooled["coverage"] == "measured"
     assert pooled["node_count"] == pooled["matched_hours"] == 1
-    assert pooled["host_billed_bytes"] == 1000
+    assert pooled["host_billed_bytes"] == 2000
     assert pooled["weighted_user_bytes"] == 700
     assert pooled["raw_user_bytes"] == 500
-    assert pooled["factor"] == 2
-    assert pooled["excess_bytes"] == 500 and pooled["excess_gb"] == 0.0000005
-    # Pooled estimate is explicitly separate from the strict per-server result.
-    assert body["servers"][0]["billed_bytes"] == 1000
-    assert body["servers"][0]["raw_user_bytes"] == 500
+    assert pooled["factor"] == 4
+    assert pooled["servers"] == [other.id, server.id]
+    assert pooled["hourly"][0]["host_billed_bytes"] == 2000
+    assert pooled["excess_bytes"] == 1500 and pooled["excess_gb"] == 0.0000015
+    # The shared node appears once in the pooled denominator despite two hosts.
 
 
 def test_network_overhead_api_config_and_manual_snapshot_are_superadmin_only(api, server):

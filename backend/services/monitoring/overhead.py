@@ -232,7 +232,7 @@ def summary(conn, servers: list[dict], hours: int, at):
         matched_pool_hours = []
         for stamp, snapshot in pooled_by_ts.items():
             if (not snapshot or snapshot.get("invalid") or
-                    snapshot.get("servers") != pooled["servers"] or
+                    sorted(snapshot.get("servers") or []) != sorted(pooled["servers"]) or
                     snapshot.get("coefficients") != pooled_coefficients):
                 continue
             expected_nodes = snapshot["coefficients"]
